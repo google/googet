@@ -19,8 +19,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -262,23 +264,25 @@ func uninstallPkg(ctx context.Context, pi goolib.PackageInfo, mode Mode, downloa
 // DepMap is a map of packages to dependant packages.
 type DepMap map[string][]string
 
+// remove deletes name from the map and from every list of dependents.
 func (deps DepMap) remove(name string) {
 	for dep, s := range deps {
-		for i, d := range s {
-			if d == name {
-				s[i] = s[len(s)-1]
-				s = s[:len(s)-1]
-				deps[dep] = s
-				break
-			}
-		}
+		deps[dep] = slices.DeleteFunc(s, func(d string) bool { return d == name })
 	}
 	delete(deps, name)
 }
 
+// build adds name.arch and, transitively, every installed package that
+// depends on it. Each package is visited once, so a dependency cycle ends,
+// and each dependent is listed once per package even if it names the
+// package by more than one dependency key.
 func (deps DepMap) build(name, arch string, state client.GooGetState) {
+	key := name + "." + arch
+	if _, ok := deps[key]; ok {
+		return
+	}
 	logger.Infof("Building dependency map for %q", name)
-	deps[name+"."+arch] = nil
+	deps[key] = nil
 	for _, p := range state {
 		if p.PackageSpec.Name == name && p.PackageSpec.Arch == arch {
 			continue
@@ -287,11 +291,110 @@ func (deps DepMap) build(name, arch string, state client.GooGetState) {
 			di := goolib.PkgNameSplit(d)
 			if di.Name == name && (di.Arch == arch || di.Arch == "") {
 				n, a := p.PackageSpec.Name, p.PackageSpec.Arch
-				deps[name+"."+arch] = append(deps[name+"."+arch], n+"."+a)
+				if dep := n + "." + a; !slices.Contains(deps[key], dep) {
+					deps[key] = append(deps[key], dep)
+				}
 				deps.build(n, a, state)
 			}
 		}
 	}
+}
+
+// removalOrder returns the packages in deps other than root, ordered so that
+// each one comes after every package that depends on it. deps maps each
+// package to its dependents, starting from root, so these are root's
+// transitive dependents. Root is removed last by contract, so a dependent of
+// root that root also depends on is removed before root; rootCycle lists the
+// dependents that root depends on directly. If the remaining packages depend
+// on each other in a cycle that doesn't include root, removalOrder returns an
+// error naming the packages on the cycle, and nothing should be removed. deps
+// is not modified.
+func removalOrder(deps DepMap, root string) (order, rootCycle []string, err error) {
+	pending := make(DepMap, len(deps))
+	for pkg, dependents := range deps {
+		pending[pkg] = slices.Clone(dependents)
+		// A dependent that isn't a key would otherwise never be removed.
+		for _, d := range dependents {
+			if _, ok := deps[d]; !ok {
+				pending[d] = nil
+			}
+		}
+	}
+	if _, ok := pending[root]; ok {
+		for _, pkg := range slices.Sorted(maps.Keys(pending)) {
+			if slices.Contains(pending[pkg], root) {
+				rootCycle = append(rootCycle, pkg)
+			}
+		}
+		pending.remove(root)
+	}
+	for len(pending) > 0 {
+		var ready []string
+		for pkg, dependents := range pending {
+			if len(dependents) == 0 {
+				ready = append(ready, pkg)
+			}
+		}
+		if len(ready) == 0 {
+			return nil, nil, fmt.Errorf("cannot remove %s: these packages depend on each other in a cycle: %s; remove one of them first", root, strings.Join(cycleMembers(pending), ", "))
+		}
+		slices.Sort(ready)
+		for _, pkg := range ready {
+			pending.remove(pkg)
+		}
+		order = append(order, ready...)
+	}
+	return order, rootCycle, nil
+}
+
+// cycleMembers returns, sorted, the packages in deps that are on a
+// dependency cycle: the members of each strongly connected component with
+// more than one package, found with Tarjan's algorithm, and any package that
+// lists itself as a dependent.
+// Packages that are only blocked by a cycle, without being on one, are left
+// out. Dependents that aren't keys are ignored.
+func cycleMembers(deps DepMap) []string {
+	index := make(map[string]int, len(deps))
+	low := make(map[string]int, len(deps))
+	onStack := make(map[string]bool, len(deps))
+	var stack, members []string
+	var visit func(pkg string)
+	visit = func(pkg string) {
+		index[pkg] = len(index)
+		low[pkg] = index[pkg]
+		stack = append(stack, pkg)
+		onStack[pkg] = true
+		for _, d := range deps[pkg] {
+			if _, ok := deps[d]; !ok {
+				continue
+			}
+			if _, seen := index[d]; !seen {
+				visit(d)
+				low[pkg] = min(low[pkg], low[d])
+			} else if onStack[d] {
+				low[pkg] = min(low[pkg], index[d])
+			}
+		}
+		if low[pkg] != index[pkg] {
+			return
+		}
+		i := slices.Index(stack, pkg)
+		component := stack[i:]
+		stack = stack[:i]
+		for _, c := range component {
+			onStack[c] = false
+		}
+		if len(component) > 1 || slices.Contains(deps[pkg], pkg) {
+			members = append(members, component...)
+		}
+	}
+	for _, pkg := range slices.Sorted(maps.Keys(deps)) {
+		if _, seen := index[pkg]; !seen {
+			visit(pkg)
+		}
+	}
+	slices.Sort(members)
+	return members
 }
 
 // EnumerateDeps returns a DepMap and list of dependencies for a package.
@@ -315,7 +418,9 @@ func EnumerateDeps(pi goolib.PackageInfo, db *googetdb.GooDB) (DepMap, []string,
 }
 
 // All removes a package and all dependent packages, each as mode describes.
-// Packages with no dependent packages will be removed first.
+// Packages with no dependent packages will be removed first. The removal
+// order is worked out before anything is removed, so a dependency cycle that
+// prevents it fails without removing anything. deps is not modified.
 func All(ctx context.Context, pi goolib.PackageInfo, deps DepMap, mode Mode, downloader *client.Downloader, db *googetdb.GooDB) error {
 	if !mode.valid() {
 		return fmt.Errorf("invalid removal mode %v", mode)
@@ -323,18 +428,19 @@ func All(ctx context.Context, pi goolib.PackageInfo, deps DepMap, mode Mode, dow
 	if goolib.Interrupted() != nil {
 		return goolib.ErrInterrupted
 	}
-	// deps includes an entry for pi itself, but we don't need to iterate over it
+	// deps includes an entry for pi itself, which removalOrder leaves out
 	// because pi is always uninstalled at the end.
-	delete(deps, pi.Name+"."+pi.Arch)
-	for len(deps) > 0 {
-		for dep := range deps {
-			if len(deps[dep]) == 0 {
-				di := goolib.PkgNameSplit(dep)
-				if err := uninstallPkg(ctx, di, mode, downloader, db); err != nil {
-					return err
-				}
-				deps.remove(dep)
-			}
+	root := pi.Name + "." + pi.Arch
+	order, rootCycle, err := removalOrder(deps, root)
+	if err != nil {
+		return err
+	}
+	for _, pkg := range rootCycle {
+		logger.Infof("%s, which %s depends on, also depends on %s; removing %s first", pkg, root, root, pkg)
+	}
+	for _, dep := range order {
+		if err := uninstallPkg(ctx, goolib.PkgNameSplit(dep), mode, downloader, db); err != nil {
+			return err
 		}
 	}
 	return uninstallPkg(ctx, pi, mode, downloader, db)

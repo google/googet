@@ -1,0 +1,383 @@
+/*
+Copyright 2026 Google Inc. All Rights Reserved.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+    http://www.apache.org/licenses/LICENSE-2.0
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package install
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/google/googet/v2/goolib"
+)
+
+// repo returns the URL of the fixture's only repo.
+func (f *relFixture) repo(t *testing.T) string {
+	t.Helper()
+	if len(f.rm) != 1 {
+		t.Fatalf("fixture has %d repos, want 1", len(f.rm))
+	}
+	for r := range f.rm {
+		return r
+	}
+	return ""
+}
+
+// listDeps returns the dependency listing for A.noarch.1, as name.arch.version
+// strings in the order ListDeps returns them.
+func (f *relFixture) listDeps(t *testing.T, archs ...string) []string {
+	t.Helper()
+	dl, err := ListDeps(goolib.PackageInfo{Name: "A", Arch: "noarch", Ver: "1"}, f.rm, f.repo(t), archs, f.db)
+	if err != nil {
+		t.Fatalf("ListDeps(A): %v", err)
+	}
+	var got []string
+	for _, d := range dl {
+		got = append(got, d.String())
+	}
+	return got
+}
+
+// TestListDepsListsEachPackageOnce checks that the dependency listing shown
+// before an install names each package once, for a shared dependency and for
+// a dependency cycle.
+func TestListDepsListsEachPackageOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		packages []goolib.PkgSpec
+		want     []string
+	}{
+		{
+			name: "shared dependency",
+			packages: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"B": "1", "C": "1"}},
+				{Name: "B", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"D": "1"}},
+				{Name: "C", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"D": "1"}},
+				{Name: "D", Arch: "noarch", Version: "1"},
+			},
+			want: []string{"A.noarch.1", "B.noarch.1", "C.noarch.1", "D.noarch.1"},
+		},
+		{
+			name: "cycle",
+			packages: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"B": "1"}},
+				{Name: "B", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"A": "1"}},
+			},
+			want: []string{"A.noarch.1", "B.noarch.1"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRelFixture(t, nil, tc.packages)
+			got := f.listDeps(t, "noarch")
+			if diff := cmp.Diff(tc.want, got, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+				t.Errorf("ListDeps(A) (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestCharacterizeReplaceCycleWithoutArch pins that replacing a package that
+// is in a dependency cycle fails, removing nothing, when the Replaces entry
+// doesn't name an arch. The replace path enumerates dependents under the
+// arch-less key "P.", while the cycle comes back to P under "P.noarch", so
+// the cycle isn't recognized as passing through the package being replaced.
+//
+// Known wrong: a fix should resolve P to its installed arch first, so that D
+// is removed and then P, as googet remove P does.
+func TestCharacterizeReplaceCycleWithoutArch(t *testing.T) {
+	f := newRelFixture(t,
+		[]goolib.PkgSpec{
+			{Name: "P", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"D": "1"}},
+			{Name: "D", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"P": "1"}},
+		},
+		[]goolib.PkgSpec{{Name: "R", Arch: "noarch", Version: "1", Replaces: []string{"P"}}})
+	err := f.install(t, "R")
+	if want := "D.noarch, P.noarch"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("install R = %v, want a cycle error naming %q", err, want)
+	}
+	if diff := cmp.Diff([]string{"D.noarch.1", "P.noarch.1"}, f.installed(t)); diff != "" {
+		t.Errorf("installed packages (-want +got):\n%s", diff)
+	}
+}
+
+// fromRepoWithTimeout runs FromRepo for name, with arch if it isn't empty,
+// and fails the test instead of hanging if FromRepo doesn't return.
+func fromRepoWithTimeout(t *testing.T, f *relFixture, name, arch string) error {
+	t.Helper()
+	return fromRepoInfoWithTimeout(t, f, goolib.PackageInfo{Name: name, Arch: arch}, "")
+}
+
+// fromRepoInfoWithTimeout calls FromRepo for pi from repo, failing the test
+// if it doesn't return within 30 seconds. A version in pi needs a repo.
+func fromRepoInfoWithTimeout(t *testing.T, f *relFixture, pi goolib.PackageInfo, repo string) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		done <- FromRepo(t.Context(), pi, repo, f.cache, f.rm, []string{"noarch", "x86_64"}, false, false, f.downloader, f.db)
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(30 * time.Second):
+		t.Fatalf("FromRepo(%s) didn't return", pi.Name)
+		return nil
+	}
+}
+
+// downloadedArchives returns the base names of the archives in the cache.
+func (f *relFixture) downloadedArchives(t *testing.T) []string {
+	t.Helper()
+	goos, err := filepath.Glob(filepath.Join(f.cache, "*.goo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, g := range goos {
+		names = append(names, filepath.Base(g))
+	}
+	return names
+}
+
+// TestFromRepoAnnouncesResolvedPackages checks that FromRepo announces each
+// package with its resolved version, and doesn't announce the package that
+// closes a dependency cycle.
+func TestFromRepoAnnouncesResolvedPackages(t *testing.T) {
+	f := newRelFixture(t, nil, []goolib.PkgSpec{
+		{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"B": "1"}},
+		{Name: "B", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"A": "1"}},
+	})
+	var err error
+	out := captureStdout(t, func() { err = fromRepoWithTimeout(t, f, "A", "") })
+	if err == nil || !strings.Contains(err.Error(), "dependency cycle") {
+		t.Fatalf("install A = %v, want a dependency cycle error", err)
+	}
+	var got []string
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, "Installing ") {
+			got = append(got, l)
+		}
+	}
+	want := []string{"Installing A.noarch.1 and dependencies...", "Installing B.noarch.1 and dependencies..."}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("FromRepo announcements mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestFromRepoDependencyCycles checks that cycles back to the package being
+// installed, longer cycles, cycles through a Provides entry, cycles that
+// don't pass through the package being installed, cycles that come back
+// through an arch-less dependency, and dependencies back to a different
+// version of the package being installed all fail with an error naming the
+// packages and versions, before any package is downloaded or installed.
+func TestFromRepoDependencyCycles(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		packages []goolib.PkgSpec
+		arch     string // arch passed to FromRepo for A.
+		version  string // version passed to FromRepo for A.
+		want     string
+	}{
+		{
+			name: "two packages",
+			packages: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"B": "1"}},
+				{Name: "B", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"A": "1"}},
+			},
+			want: "cannot install A.noarch: dependency cycle A.noarch.1 -> B.noarch.1 -> A.noarch.1",
+		},
+		{
+			name: "three packages",
+			packages: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"B": "1"}},
+				{Name: "B", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"C": "1"}},
+				{Name: "C", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"A": "1"}},
+			},
+			want: "cannot install A.noarch: dependency cycle A.noarch.1 -> B.noarch.1 -> C.noarch.1 -> A.noarch.1",
+		},
+		{
+			name: "through a provider",
+			packages: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"virt": "1"}},
+				{Name: "P", Arch: "noarch", Version: "1", Provides: []string{"virt=1"}, PkgDependencies: map[string]string{"A": "1"}},
+			},
+			want: "cannot install A.noarch: dependency cycle A.noarch.1 -> P.noarch.1 -> A.noarch.1",
+		},
+		{
+			name: "not through the installed package",
+			packages: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"B": "1"}},
+				{Name: "B", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"C": "1"}},
+				{Name: "C", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"B": "1"}},
+			},
+			want: "cannot install A.noarch: dependency cycle B.noarch.1 -> C.noarch.1 -> B.noarch.1",
+		},
+		{
+			name: "back to the root through an arch-less dependency",
+			packages: []goolib.PkgSpec{
+				{Name: "A", Arch: "x86_64", Version: "1", PkgDependencies: map[string]string{"B": "1"}},
+				{Name: "B", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"A": "1"}},
+			},
+			want: "cannot install A.x86_64: dependency cycle A.x86_64.1 -> B.noarch.1 -> A.x86_64.1",
+		},
+		{
+			// B's arch-less dependency on A resolves to the preferred
+			// A.noarch, not to the A.x86_64 being installed.
+			name: "arch-less dependency resolving to another arch",
+			packages: []goolib.PkgSpec{
+				{Name: "A", Arch: "x86_64", Version: "1", PkgDependencies: map[string]string{"B": "1"}},
+				{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"B": "1"}},
+				{Name: "B", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"A": "1"}},
+			},
+			arch: "x86_64",
+			want: "cannot install A.x86_64: dependency cycle B.noarch.1 -> A.noarch.1 -> B.noarch.1",
+		},
+		{
+			// B needs a newer A than the one being installed, so both
+			// versions of A would have to be installed at once.
+			name: "back to a different version of the installed package",
+			packages: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "2", PkgDependencies: map[string]string{"B": "1"}},
+				{Name: "A", Arch: "noarch", Version: "3"},
+				{Name: "B", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"A": "3"}},
+			},
+			arch:    "noarch",
+			version: "2",
+			want:    "cannot install A.noarch: dependency cycle A.noarch.2 -> B.noarch.1 -> A.noarch.3",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRelFixture(t, nil, tc.packages)
+			// A version needs the repo to install it from.
+			repo := ""
+			if tc.version != "" {
+				repo = f.repo(t)
+			}
+			err := fromRepoInfoWithTimeout(t, f, goolib.PackageInfo{Name: "A", Arch: tc.arch, Ver: tc.version}, repo)
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("install A = %v, want %q", err, tc.want)
+			}
+			if got := f.installed(t); len(got) != 0 {
+				t.Errorf("installed packages = %v, want none", got)
+			}
+			if got := f.downloadedArchives(t); len(got) != 0 {
+				t.Errorf("downloaded archives = %v, want none", got)
+			}
+			for _, ps := range tc.packages {
+				if f.fileExists(ps.Name) {
+					t.Errorf("%s's file is installed, want it not installed", ps.Name)
+				}
+			}
+		})
+	}
+}
+
+// TestFromRepoSharedAndSatisfiedDependencies checks that a dependency shared
+// by two packages is installed once and that an installed dependency that
+// meets the required version isn't upgraded, now that FromRepo tracks the
+// packages above it.
+func TestFromRepoSharedAndSatisfiedDependencies(t *testing.T) {
+	f := newRelFixture(t,
+		[]goolib.PkgSpec{{Name: "E", Arch: "noarch", Version: "1"}},
+		[]goolib.PkgSpec{
+			{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"B": "1", "C": "1", "E": "1"}},
+			{Name: "B", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"D": "1"}},
+			{Name: "C", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"D": "1"}},
+			{Name: "D", Arch: "noarch", Version: "1"},
+			{Name: "E", Arch: "noarch", Version: "2"},
+		})
+	if err := fromRepoWithTimeout(t, f, "A", ""); err != nil {
+		t.Fatalf("install A: %v", err)
+	}
+	want := []string{"A.noarch.1", "B.noarch.1", "C.noarch.1", "D.noarch.1", "E.noarch.1"}
+	if diff := cmp.Diff(want, f.installed(t)); diff != "" {
+		t.Errorf("installed packages (-want +got):\n%s", diff)
+	}
+}
+
+// TestListDepsCycleNotThroughRoot checks that the dependency listing ends on
+// a cycle that doesn't include the package being installed, and lists that
+// package first.
+func TestListDepsCycleNotThroughRoot(t *testing.T) {
+	f := newRelFixture(t, nil, []goolib.PkgSpec{
+		{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"B": "1"}},
+		{Name: "B", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"C": "1"}},
+		{Name: "C", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"B": "1"}},
+	})
+	if diff := cmp.Diff([]string{"A.noarch.1", "B.noarch.1", "C.noarch.1"}, f.listDeps(t, "noarch")); diff != "" {
+		t.Errorf("ListDeps(A) (-want +got):\n%s", diff)
+	}
+}
+
+// TestListDepsKeepsEachArch checks that the dependency listing keys packages
+// by name and arch, so a dependency on two arches of one package lists both.
+func TestListDepsKeepsEachArch(t *testing.T) {
+	f := newRelFixture(t, nil, []goolib.PkgSpec{
+		{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"B.noarch": "1", "B.x86_64": "1"}},
+		{Name: "B", Arch: "noarch", Version: "1"},
+		{Name: "B", Arch: "x86_64", Version: "1"},
+	})
+	if diff := cmp.Diff([]string{"A.noarch.1", "B.noarch.1", "B.x86_64.1"}, f.listDeps(t, "noarch", "x86_64"), cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+		t.Errorf("ListDeps(A) (-want +got):\n%s", diff)
+	}
+}
+
+// TestPreviewDoesNotDetectCycle pins that the install preview (ListDeps,
+// used for the prompt and -dry_run) of a package on a dependency cycle
+// succeeds, while the install itself refuses the cycle.
+//
+// Known gap: a fix should make the preview report the cycle error that the
+// install returns.
+func TestPreviewDoesNotDetectCycle(t *testing.T) {
+	f := newRelFixture(t, nil, []goolib.PkgSpec{
+		{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"B": "1"}},
+		{Name: "B", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"A": "1"}},
+	})
+	if _, err := ListDeps(goolib.PackageInfo{Name: "A", Arch: "noarch", Ver: "1"}, f.rm, f.repo(t), []string{"noarch"}, f.db); err != nil {
+		t.Errorf("ListDeps(A) = %v, want no error", err)
+	}
+	if err := fromRepoWithTimeout(t, f, "A", ""); err == nil || !strings.Contains(err.Error(), "dependency cycle") {
+		t.Errorf("install A = %v, want a dependency cycle error", err)
+	}
+}
+
+// TestCharacterizeCycleLeavesOffCycleDependencies pins that an install that
+// fails on a dependency cycle never installs a package on the cycle, but may
+// already have installed dependencies that aren't on it. Whether L is
+// installed depends on the order in which A's dependencies are visited, so
+// the test only checks that nothing other than L is installed.
+//
+// Known wrong: a fix should detect the cycle before installing anything, and
+// then assert that nothing is installed.
+func TestCharacterizeCycleLeavesOffCycleDependencies(t *testing.T) {
+	f := newRelFixture(t, nil, []goolib.PkgSpec{
+		{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"L": "1", "B": "1"}},
+		{Name: "B", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"A": "1"}},
+		{Name: "L", Arch: "noarch", Version: "1"},
+	})
+	if err := fromRepoWithTimeout(t, f, "A", ""); err == nil || !strings.Contains(err.Error(), "dependency cycle A.noarch.1 -> B.noarch.1 -> A.noarch.1") {
+		t.Fatalf("install A = %v, want a dependency cycle error", err)
+	}
+	for _, p := range f.installed(t) {
+		if p != "L.noarch.1" {
+			t.Errorf("installed %s, want at most L.noarch.1 installed", p)
+		}
+	}
+	for _, name := range []string{"A", "B"} {
+		if f.fileExists(name) {
+			t.Errorf("%s's file is installed, want it not installed", name)
+		}
+	}
+}
