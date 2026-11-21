@@ -29,12 +29,14 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/googet/v2/cli"
 	"github.com/google/googet/v2/client"
 	"github.com/google/googet/v2/googetdb"
 	"github.com/google/googet/v2/goolib"
 	"github.com/google/googet/v2/oswrap"
 	"github.com/google/googet/v2/settings"
 	"github.com/google/googet/v2/system"
+	"github.com/google/subcommands"
 )
 
 func TestRotateLog(t *testing.T) {
@@ -251,6 +253,11 @@ type runResult struct {
 	trace []string
 }
 
+// output returns everything the child wrote, stdout first.
+func (r runResult) output() string {
+	return r.stdout + r.stderr
+}
+
 // runGoogetSplit runs googet with args in a child process like runGooget,
 // but keeps stdout and stderr apart and returns the child's trace.
 func runGoogetSplit(t *testing.T, admin bool, args ...string) runResult {
@@ -346,9 +353,11 @@ func TestRunUnelevatedWithEmptyRoot(t *testing.T) {
 		args     []string
 		wantCode int
 	}{
-		// installed needs googet.db, which an unelevated run must not create.
+		// Unelevated runs need googet.db, which an unelevated run must not
+		// create, so both commands take the privileged path and fail the admin
+		// check.
 		{desc: "installed", args: []string{"installed"}, wantCode: 1},
-		{desc: "listrepos", args: []string{"listrepos"}, wantCode: 0},
+		{desc: "listrepos", args: []string{"listrepos"}, wantCode: 1},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
 			root := t.TempDir()
@@ -430,7 +439,7 @@ func TestRunUnreadableSettings(t *testing.T) {
 		wantOut string
 	}{
 		{desc: "conf is a directory, elevated", admin: true, setup: confDirRoot, wantOut: settingsErr},
-		{desc: "conf is a directory, unelevated listrepos", admin: false, setup: confDirRoot, wantOut: settingsErr},
+		{desc: "conf is a directory, unelevated listrepos", admin: false, setup: confDirRootWithDB, wantOut: settingsErr},
 		// A root that isn't a directory doesn't count as an existing root,
 		// so it fails before googet.conf is read.
 		{desc: "root is a file, elevated", admin: true, setup: fileRoot, wantOut: "Unable to prepare the googet root"},
@@ -459,6 +468,15 @@ func confDirRoot(t *testing.T) string {
 	if err := os.Mkdir(filepath.Join(root, "googet.conf"), 0755); err != nil {
 		t.Fatal(err)
 	}
+	return root
+}
+
+// confDirRootWithDB is confDirRoot with an empty googet.db, so that
+// unelevated runs can use it.
+func confDirRootWithDB(t *testing.T) string {
+	t.Helper()
+	root := confDirRoot(t)
+	createTestDB(t, root)
 	return root
 }
 
@@ -580,6 +598,7 @@ func TestRunDefaultOwner(t *testing.T) {
 func TestRunUnelevatedSkipsPrepareRoot(t *testing.T) {
 	t.Run("listrepos with existing root", func(t *testing.T) {
 		root := t.TempDir()
+		createTestDB(t, root)
 		trace := filepath.Join(t.TempDir(), "trace.txt")
 		code, out := runGoogetEnv(t, false, []string{
 			childTraceEnv + "=" + trace,
@@ -842,30 +861,107 @@ func installed(t *testing.T, root, name string) bool {
 	return ps.PackageSpec != nil
 }
 
-// TestIsUnprivilegedRemove checks the command name and database conditions.
-// The remove flag combinations are covered by remove.TestDryRunRequested.
-func TestIsUnprivilegedRemove(t *testing.T) {
+// TestClassifyCommands pins each registered command's unelevated policy:
+// which of its flags make cli.Classify return UnelevatedRun. How Classify
+// parses flags is tested in package cli.
+func TestClassifyCommands(t *testing.T) {
 	for _, tc := range []struct {
-		cmd      string
-		args     string
-		dbExists bool
-		want     bool
+		args string
+		want cli.Class
 	}{
-		{"remove", "-dry_run pkg", true, true},
-		{"remove", "pkg", true, false},
-		{"remove", "-dry_run pkg", false, false},
-		{"install", "-dry_run pkg", true, false},
+		{"installed", cli.UnelevatedRun},
+		{"installed -info A", cli.UnelevatedRun},
+		{"listrepos", cli.UnelevatedRun},
+		{"remove -dry_run pkg", cli.UnelevatedRun},
+		{"remove pkg", cli.Privileged},
+		{"install -dry_run pkg", cli.Privileged},
 	} {
-		t.Run(fmt.Sprintf("%s %s dbExists=%v", tc.cmd, tc.args, tc.dbExists), func(t *testing.T) {
-			if got := isUnprivilegedRemove(tc.cmd, strings.Fields(tc.args), tc.dbExists); got != tc.want {
-				t.Errorf("isUnprivilegedRemove(%q, %q, %v) = %v, want %v", tc.cmd, tc.args, tc.dbExists, got, tc.want)
+		t.Run(tc.args, func(t *testing.T) {
+			if got, _, _ := cli.Classify(subcommands.DefaultCommander, strings.Fields(tc.args)); got != tc.want {
+				t.Errorf("Classify(%q) = %v, want %v", tc.args, got, tc.want)
 			}
 		})
 	}
 }
 
+// TestAllowUnelevatedAllowlist pins the sets of registered commands that
+// implement cli.AllowUnelevated and cli.LockFree, so adding one is a visible,
+// reviewed change.
+func TestAllowUnelevatedAllowlist(t *testing.T) {
+	wantAllow := []string{"installed", "listrepos", "remove"}
+	wantLockFree := []string{"installed", "listrepos"}
+	var gotAllow, gotLockFree []string
+	subcommands.DefaultCommander.VisitCommands(func(_ *subcommands.CommandGroup, c subcommands.Command) {
+		if _, ok := c.(cli.AllowUnelevated); ok {
+			gotAllow = append(gotAllow, c.Name())
+		}
+		if _, ok := c.(cli.LockFree); ok {
+			gotLockFree = append(gotLockFree, c.Name())
+		}
+	})
+	slices.Sort(gotAllow)
+	slices.Sort(gotLockFree)
+	if !slices.Equal(gotAllow, wantAllow) {
+		t.Errorf("commands implementing cli.AllowUnelevated = %q, want %q", gotAllow, wantAllow)
+	}
+	if !slices.Equal(gotLockFree, wantLockFree) {
+		t.Errorf("commands implementing cli.LockFree = %q, want %q", gotLockFree, wantLockFree)
+	}
+}
+
+// TestRunUsageOnly checks that runs that can only print usage or a parse
+// error exit with a usage error before the root check, the admin check and
+// the lock, with or without a googet root.
+func TestRunUsageOnly(t *testing.T) {
+	for _, tc := range [][]string{
+		{"install", "-h"},
+		{"install", "-help"},
+		{"install", "-bogus"},
+		{"remove", "-dry_run=maybe", "A"},
+		{"nosuchcmd"},
+		{"REMOVE", "-dry_run", "A"},
+	} {
+		t.Run(strings.Join(tc, " "), func(t *testing.T) {
+			check := func(t *testing.T, res runResult) {
+				t.Helper()
+				if res.code != int(subcommands.ExitUsageError) {
+					t.Errorf("googet %q exit code = %d, want %d; output:\n%s", tc, res.code, subcommands.ExitUsageError, res.output())
+				}
+				if len(res.trace) != 0 {
+					t.Errorf("googet %q called run() steps %v, want none", tc, res.trace)
+				}
+				if res.stderr == "" {
+					t.Errorf("googet %q printed nothing on stderr, want usage or a parse error", tc)
+				}
+			}
+			t.Run("no root", func(t *testing.T) {
+				check(t, runGoogetSplit(t, false, tc...))
+			})
+			t.Run("missing root", func(t *testing.T) {
+				root := filepath.Join(t.TempDir(), "googet")
+				check(t, runGoogetSplit(t, false, append([]string{"-root", root}, tc...)...))
+				if _, err := os.Lstat(root); !os.IsNotExist(err) {
+					t.Errorf("googet %q created the root %q (Lstat error: %v)", tc, root, err)
+				}
+			})
+			t.Run("existing root", func(t *testing.T) {
+				root := fixtureRoot(t)
+				before := snapshotRoot(t, root)
+				check(t, runGoogetSplit(t, false, append([]string{"-root", root}, tc...)...))
+				after := snapshotRoot(t, root)
+				if !slices.Equal(after.names, before.names) {
+					t.Errorf("root files changed from %q to %q", before.names, after.names)
+				}
+				if !bytes.Equal(after.db, before.db) || !after.dbMtime.Equal(before.dbMtime) {
+					t.Error("googet.db changed, want its bytes and mtime unchanged")
+				}
+			})
+		})
+	}
+}
+
 // TestRunRemoveDryRunUnprivileged checks that remove -dry_run runs without
-// the admin check or the lock and leaves the googet root untouched.
+// the lock when the admin check fails, and leaves the googet root untouched.
 func TestRunRemoveDryRunUnprivileged(t *testing.T) {
 	root := fixtureRoot(t)
 	before := snapshotRoot(t, root)
@@ -882,8 +978,8 @@ func TestRunRemoveDryRunUnprivileged(t *testing.T) {
 	if res.stderr != "" {
 		t.Errorf("googet remove -dry_run A wrote %q to stderr, want nothing without -verbose", res.stderr)
 	}
-	if len(res.trace) != 0 {
-		t.Errorf("run() steps called: %v, want none", res.trace)
+	if diff := cmp.Diff([]string{"isAdmin"}, res.trace); diff != "" {
+		t.Errorf("run() steps mismatch (-want +got), want only the failed admin check:\n%s", diff)
 	}
 	after := snapshotRoot(t, root)
 	if !slices.Equal(after.names, before.names) {
@@ -928,5 +1024,63 @@ func TestRunRemovePrivileged(t *testing.T) {
 	}
 	if installed(t, root, "B") {
 		t.Error("package B is still installed, want it removed")
+	}
+}
+
+// TestRunElevatedAllowUnelevated checks elevated runs of commands that may
+// run unelevated. A cli.LockFree command still runs without the admin check,
+// the lock and googet.log. Any other command takes the privileged path, so
+// the admin check passes, it takes the lock and it writes googet.log.
+func TestRunElevatedAllowUnelevated(t *testing.T) {
+	privilegedSteps := []string{"isAdmin", "setDefaultOwner", "prepareRoot:repos,cache", "obtainLock"}
+	for _, tc := range []struct {
+		args       []string
+		wantOut    string
+		privileged bool
+	}{
+		{args: []string{"remove", "-dry_run", "A"}, wantOut: "Dry run", privileged: true},
+		{args: []string{"installed"}, wantOut: "A.noarch"},
+		{args: []string{"listrepos"}, wantOut: "test"},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			root := fixtureRoot(t)
+			if err := os.Mkdir(filepath.Join(root, "repos"), 0774); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "repos", "test.repo"), []byte("- name: test\n  url: https://example.com/repo\n"), 0664); err != nil {
+				t.Fatal(err)
+			}
+			res := runGoogetSplit(t, true, append([]string{"-root", root, "-noconfirm", "-system_log=false"}, tc.args...)...)
+			if res.code != 0 {
+				t.Errorf("elevated googet %q exit code = %d, want 0; output:\n%s", tc.args, res.code, res.output())
+			}
+			if !strings.Contains(res.stdout, tc.wantOut) {
+				t.Errorf("elevated googet %q printed %q, want it to contain %q", tc.args, res.stdout, tc.wantOut)
+			}
+			var wantSteps []string
+			if tc.privileged {
+				wantSteps = privilegedSteps
+			}
+			if diff := cmp.Diff(wantSteps, res.trace); diff != "" {
+				t.Errorf("elevated googet %q run() steps mismatch (-want +got):\n%s", tc.args, diff)
+			}
+			_, err := os.Stat(filepath.Join(root, "googet.log"))
+			if gotLog := err == nil; gotLog != tc.privileged {
+				t.Errorf("elevated googet %q wrote googet.log: %v (Stat error: %v), want %v", tc.args, gotLog, err, tc.privileged)
+			}
+		})
+	}
+}
+
+// createTestDB creates an empty googet.db in root, which unelevated runs
+// need.
+func createTestDB(t *testing.T, root string) {
+	t.Helper()
+	db, err := googetdb.NewDB(filepath.Join(root, "googet.db"))
+	if err != nil {
+		t.Fatalf("creating test db: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("closing test db: %v", err)
 	}
 }
