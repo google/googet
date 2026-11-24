@@ -20,6 +20,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/google/googet/v2/googetdb"
 	"github.com/google/googet/v2/progress"
@@ -48,6 +49,8 @@ const (
 	envVar = "GooGetRoot"
 	// logSize is the max allowed size of the log file.
 	logSize = 10 * 1024 * 1024
+	// rootDBName is the database file name in the googet root.
+	rootDBName = "googet.db"
 )
 
 var (
@@ -61,6 +64,9 @@ var (
 	// obtainLock takes the googet lock file. It is a variable so that tests
 	// can replace it.
 	obtainLock = system.ObtainLock
+	// prepareRoot creates or checks the googet root. It is a variable so that
+	// tests can replace it.
+	prepareRoot = system.PrepareRoot
 )
 
 func rotateLog(logPath string, ls int64) error {
@@ -86,7 +92,7 @@ func main() {
 }
 
 func run(ctx context.Context) int {
-	rootDir := flag.String("root", os.Getenv(envVar), "googet root directory")
+	rootDir := flag.String("root", os.Getenv(envVar), "googet root directory; on Windows, it must be on a volume that supports file permissions, and no part of its path may be a junction or symbolic link")
 	noConfirm := flag.Bool("noconfirm", false, "skip confirmation")
 	verbose := flag.Bool("verbose", false, "print info level logs to stdout")
 	systemLog := flag.Bool("system_log", true, "log to Linux Syslog or Windows Event Log")
@@ -123,10 +129,6 @@ func run(ctx context.Context) int {
 		logger.Errorf("The environment variable %q is not defined and no '-root' flag passed", envVar)
 		return 1
 	}
-	if err := settings.Initialize(*rootDir, !*noConfirm); err != nil {
-		logger.Errorf("Unable to initialize settings: %v", err)
-		return 1
-	}
 
 	// Commands that skip the admin check must not create anything under the
 	// root, so they only skip it if the root already exists. Otherwise they
@@ -136,14 +138,20 @@ func run(ctx context.Context) int {
 	// "googet listrepos" may execute without a lock if the root directory
 	// exists.
 	if rootExists && cmdName == "listrepos" {
+		if err := settings.Initialize(*rootDir, !*noConfirm); err != nil {
+			logger.Errorf("Unable to initialize settings: %v", err)
+			return 1
+		}
 		return (int(cmdr.Execute(context.Background())))
 	}
 
-	dbFile := settings.DBFile()
-
 	// "googet installed" is allowed to execute without a lock if the googet
 	// database has already been created.
-	if rootExists && googetdb.Exists(dbFile) && cmdName == "installed" {
+	if rootExists && cmdName == "installed" && googetdb.Exists(filepath.Join(*rootDir, rootDBName)) {
+		if err := settings.Initialize(*rootDir, !*noConfirm); err != nil {
+			logger.Errorf("Unable to initialize settings: %v", err)
+			return 1
+		}
 		return int(cmdr.Execute(ctx))
 	}
 
@@ -157,10 +165,17 @@ func run(ctx context.Context) int {
 	// The root is created only after the admin check, so an unelevated run
 	// never creates it. system.IsAdmin always returns nil on Linux and macOS,
 	// so there this holds only for the commands that skip the admin check
-	// above. The root is created before the lock so that it gets this mode
-	// rather than the one obtainLock uses for the lock file's directory.
-	if err := os.MkdirAll(*rootDir, 0774); err != nil {
-		logger.Errorf("Unable to create root directory: %v", err)
+	// above. The root is created, or on Windows checked and repaired, before
+	// settings.Initialize so that googet.conf isn't read from an unchecked or
+	// restricted-ACL root, and before the lock so that it gets its own mode
+	// or ACL rather than the ones obtainLock gives the lock file's directory.
+	rootReport, err := prepareRoot(*rootDir, rootSubdirs())
+	if err != nil {
+		logger.Errorf("Unable to prepare the googet root: %v", err)
+		return 1
+	}
+	if err := settings.Initialize(*rootDir, !*noConfirm); err != nil {
+		logger.Errorf("Unable to initialize settings: %v", err)
 		return 1
 	}
 	cleanup, err := obtainLock(settings.LockFile(), settings.LockFileMaxAge)
@@ -185,6 +200,12 @@ func run(ctx context.Context) int {
 	defer lf.Close()
 	logger.Init("GooGet", *verbose, *systemLog, lf)
 	defer logger.Close()
+	if rootReport.Changed() {
+		logger.Warningf("Reset the permissions of the googet root %q: %s", *rootDir, rootReport.Summary())
+	}
+	for _, w := range rootReport.Warnings {
+		logger.Warning(w)
+	}
 
 	progressSet := false
 	flag.Visit(func(f *flag.Flag) {
@@ -194,7 +215,7 @@ func run(ctx context.Context) int {
 	})
 	progress.Init(wantProgress(settings.Progress, progressSet, *progressFlag, *verbose))
 
-	if err := googetdb.CreateIfMissing(dbFile); err != nil {
+	if err := googetdb.CreateIfMissing(settings.DBFile()); err != nil {
 		logger.Errorf("Unable to create initial db file; if db is not created, run again as admin: %v", err)
 		return 1
 	}
@@ -207,6 +228,12 @@ func run(ctx context.Context) int {
 		return 1
 	}
 	return int(cmdr.Execute(ctx))
+}
+
+// rootSubdirs returns the names of the directories in the root that
+// system.PrepareRoot checks.
+func rootSubdirs() []string {
+	return []string{"repos", "cache"}
 }
 
 // isDir reports whether path exists and is a directory. Any error, including
