@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -40,6 +41,7 @@ import (
 	"github.com/google/googet/v2/googetdb"
 	"github.com/google/googet/v2/goolib"
 	"github.com/google/googet/v2/oswrap"
+	"github.com/google/googet/v2/repo"
 	"github.com/google/googet/v2/settings"
 	"github.com/google/googet/v2/system"
 	"github.com/google/googet/v2/testutil"
@@ -234,12 +236,19 @@ func TestRunElevatedCreatesRoot(t *testing.T) {
 func TestRunUnreadableSettings(t *testing.T) {
 	const settingsErr = "Unable to initialize settings"
 	for _, tc := range []struct {
-		desc    string
-		admin   bool
-		setup   func(t *testing.T) string
-		wantOut string
+		desc     string
+		admin    bool
+		extraEnv []string
+		setup    func(t *testing.T) string
+		wantOut  string
 	}{
-		{desc: "conf is a directory, elevated", admin: true, setup: confDirRoot, wantOut: settingsErr},
+		{
+			desc:     "conf is a directory, elevated",
+			admin:    true,
+			extraEnv: []string{childPrepareModeEnv + "=created", childCheckModeEnv + "=ok"},
+			setup:    confDirRoot,
+			wantOut:  settingsErr,
+		},
 		{desc: "conf is a directory, unelevated listrepos", admin: false, setup: confDirRootWithDB, wantOut: settingsErr},
 		// A root that isn't a directory doesn't count as an existing root,
 		// so it fails before googet.conf is read.
@@ -247,8 +256,11 @@ func TestRunUnreadableSettings(t *testing.T) {
 		{desc: "root is a file, unelevated", admin: false, setup: fileRoot, wantOut: "doesn't exist, run googet elevated first"},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
+			if tc.admin && len(tc.extraEnv) == 0 {
+				skipUnlessElevatedOnWindows(t)
+			}
 			root := tc.setup(t)
-			code, out := runGooget(t, tc.admin, "-root", root, "-system_log=false", "-noconfirm", "listrepos")
+			code, out := runGoogetEnv(t, tc.admin, tc.extraEnv, "-root", root, "-system_log=false", "-noconfirm", "listrepos")
 			if code != 1 {
 				t.Errorf("googet listrepos exit code = %d, want 1; output:\n%s", code, out)
 			}
@@ -326,7 +338,20 @@ func TestRunPrepareRootOrder(t *testing.T) {
 	if res.code != 0 {
 		t.Fatalf("elevated googet listrepos exit code = %d, want 0; output:\n%s", res.code, res.output())
 	}
-	want := []string{"isAdmin", "setDefaultOwner", "prepareRoot:repos,cache", "obtainLock"}
+	want := []string{
+		"isAdmin",
+		"setDefaultOwner",
+		"prepareRoot:repos,cache",
+		"checkEntries:pre-lock",
+		"loadConf",
+		"obtainLock",
+		"checkEntries:post-lock",
+		"rotateLog",
+		"createDB",
+		"mkdirAll:cache",
+		"mkdirAll:repos",
+		"execute",
+	}
 	if diff := cmp.Diff(want, res.trace); diff != "" {
 		t.Errorf("call order mismatch (-want +got):\n%s", diff)
 	}
@@ -373,6 +398,7 @@ func TestRunDefaultOwner(t *testing.T) {
 	})
 
 	t.Run("warning reaches googet.log", func(t *testing.T) {
+		skipUnlessElevatedOnWindows(t)
 		root := filepath.Join(t.TempDir(), "googet")
 		code, out := runGoogetEnv(t, true, []string{
 			childOwnerModeEnv + "=warn",
@@ -398,8 +424,8 @@ func TestRunUnelevatedSkipsPrepareRoot(t *testing.T) {
 		if res.code != 0 {
 			t.Fatalf("exit code = %d, want 0; output:\n%s", res.code, res.output())
 		}
-		if len(res.trace) != 0 {
-			t.Errorf("trace = %v, want no privileged hooks called", res.trace)
+		if diff := cmp.Diff([]string{"loadConf", "execute"}, res.trace); diff != "" {
+			t.Errorf("trace mismatch (-want +got):\n%s", diff)
 		}
 	})
 
@@ -414,8 +440,8 @@ func TestRunUnelevatedSkipsPrepareRoot(t *testing.T) {
 		if res.code != 0 {
 			t.Fatalf("exit code = %d, want 0; output:\n%s", res.code, res.output())
 		}
-		if len(res.trace) != 0 {
-			t.Errorf("trace = %v, want no privileged hooks called", res.trace)
+		if diff := cmp.Diff([]string{"loadConf", "execute"}, res.trace); diff != "" {
+			t.Errorf("trace mismatch (-want +got):\n%s", diff)
 		}
 	})
 
@@ -477,16 +503,13 @@ func TestRunLogsPrepareRootReportToLogFile(t *testing.T) {
 	})
 }
 
-func TestRootPathsMatchSettings(t *testing.T) {
+func TestRootSubdirsMatchSettings(t *testing.T) {
 	orig := settings.RootDir
 	t.Cleanup(func() { settings.RootDir = orig })
 	settings.RootDir = filepath.Join(t.TempDir(), "googet")
 	want := []string{filepath.Base(settings.RepoDir()), filepath.Base(settings.CacheDir())}
 	if diff := cmp.Diff(want, rootSubdirs()); diff != "" {
 		t.Errorf("rootSubdirs() mismatch (-want +got):\n%s", diff)
-	}
-	if got, want := settings.DBFile(), filepath.Join(settings.RootDir, rootDBName); got != want {
-		t.Errorf("settings.DBFile() = %q, want %q", got, want)
 	}
 }
 
@@ -513,13 +536,14 @@ func TestRunPrepareRootBeforeSettingsInit(t *testing.T) {
 		}
 	})
 
-	t.Run("prepareRoot repairs root before settings.Initialize reads googet.conf", func(t *testing.T) {
+	t.Run("prepareRoot repairs root before loadConf reads googet.conf", func(t *testing.T) {
 		root := t.TempDir()
 		if err := os.Mkdir(filepath.Join(root, "googet.conf"), 0755); err != nil {
 			t.Fatal(err)
 		}
 		code, out := runGoogetEnv(t, true, []string{
 			childPrepareModeEnv + "=repair_conf",
+			childCheckModeEnv + "=ok",
 		}, "-root", root, "-system_log=false", "-noconfirm", "installed", "-format=json")
 		if code != 0 {
 			t.Fatalf("exit code = %d, want 0; output:\n%s", code, out)
@@ -567,6 +591,331 @@ func TestRunRejectsMisplacedFlags(t *testing.T) {
 			}
 			if _, err := os.Lstat(root); !os.IsNotExist(err) {
 				t.Errorf("googet %q created the root %q (Lstat error: %v), want it untouched", tc.args, root, err)
+			}
+		})
+	}
+}
+
+func TestRunCallOrder(t *testing.T) {
+	for _, tc := range []struct {
+		desc     string
+		admin    bool
+		root     func(t *testing.T) string
+		args     []string
+		elevated bool
+		wantCode int
+		want     []string
+	}{
+		{
+			desc:     "privileged path loads googet.conf after the checks",
+			admin:    true,
+			root:     func(t *testing.T) string { return filepath.Join(t.TempDir(), "googet") },
+			args:     []string{"listrepos"},
+			elevated: true,
+			wantCode: 0,
+			want: []string{
+				"isAdmin",
+				"setDefaultOwner",
+				"prepareRoot:repos,cache",
+				"checkEntries:pre-lock",
+				"loadConf",
+				"obtainLock",
+				"checkEntries:post-lock",
+				"rotateLog",
+				"createDB",
+				"mkdirAll:cache",
+				"mkdirAll:repos",
+				"execute",
+			},
+		},
+		{
+			desc: "listrepos without the admin check loads googet.conf first",
+			root: func(t *testing.T) string {
+				root := t.TempDir()
+				createTestDB(t, root)
+				return root
+			},
+			args:     []string{"listrepos"},
+			wantCode: 0,
+			want:     []string{"loadConf", "execute"},
+		},
+		{
+			desc: "installed without the admin check loads googet.conf first",
+			root: func(t *testing.T) string {
+				root := t.TempDir()
+				createTestDB(t, root)
+				return root
+			},
+			args:     []string{"installed", "-format=json"},
+			wantCode: 0,
+			want:     []string{"loadConf", "execute"},
+		},
+		{
+			desc:  "elevated installed uses lock-free read-only path",
+			admin: true,
+			root: func(t *testing.T) string {
+				root := t.TempDir()
+				createTestDB(t, root)
+				return root
+			},
+			args:     []string{"installed", "-format=json"},
+			wantCode: 0,
+			want:     []string{"loadConf", "execute"},
+		},
+		{
+			desc:     "failed admin check doesn't load googet.conf",
+			root:     func(t *testing.T) string { return t.TempDir() },
+			args:     []string{"install", "foo"},
+			wantCode: 1,
+			want:     []string{"isAdmin"},
+		},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			if tc.elevated {
+				skipUnlessElevatedOnWindows(t)
+			}
+			trace := filepath.Join(t.TempDir(), "trace.txt")
+			args := append([]string{"-root", tc.root(t), "-system_log=false", "-noconfirm"}, tc.args...)
+			code, out := runGoogetEnv(t, tc.admin, []string{childTraceEnv + "=" + trace}, args...)
+			if code != tc.wantCode {
+				t.Errorf("googet %q exit code = %d, want %d; output:\n%s", tc.args, code, tc.wantCode, out)
+			}
+			if diff := cmp.Diff(tc.want, readTrace(t, trace)); diff != "" {
+				t.Errorf("googet %q calls mismatch (-want +got):\n%s\noutput:\n%s", tc.args, diff, out)
+			}
+		})
+	}
+}
+
+func TestRunQuarantinesUntrustedConfAndRepo(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("googet checks the files in its root only on Windows")
+	}
+	if system.IsAdmin() != nil {
+		if os.Getenv("GITHUB_ACTIONS") != "" {
+			t.Fatal("this test needs an elevated process")
+		}
+		t.Skip("this test needs an elevated process")
+	}
+	root := filepath.Join(t.TempDir(), "googet")
+	args := []string{"-root", root, "-system_log=false", "-noconfirm", "clean"}
+	if code, out := runGooget(t, true, args...); code != 0 {
+		t.Fatalf("googet clean on a new root exit code = %d, want 0; output:\n%s", code, out)
+	}
+	conf := filepath.Join(root, "googet.conf")
+	repos := filepath.Join(root, "repos")
+	repoFile := filepath.Join(repos, "x.repo")
+	for p, data := range map[string]string{conf: "lockfilemaxage: 1h\n", repoFile: "- name: x\n  url: https://example.com/x\n"} {
+		if err := os.WriteFile(p, []byte(data), 0666); err != nil {
+			t.Fatal(err)
+		}
+		// icacls enables the restore privilege to set another owner.
+		if out, err := exec.Command("icacls", p, "/setowner", "*S-1-5-32-545").CombinedOutput(); err != nil {
+			t.Fatalf("icacls %q /setowner: %v\n%s", p, err, out)
+		}
+	}
+	if rfs, err := repo.ConfigFiles(repos); err != nil || len(rfs) != 1 {
+		t.Fatalf("precondition: repo.ConfigFiles(%q) = %v, %v; want x.repo", repos, rfs, err)
+	}
+
+	trace := filepath.Join(t.TempDir(), "trace.txt")
+	code, out := runGoogetEnv(t, true, []string{childTraceEnv + "=" + trace}, args...)
+	if code != 1 {
+		t.Errorf("googet clean with untrusted files exit code = %d, want 1; output:\n%s", code, out)
+	}
+	calls := readTrace(t, trace)
+	for _, forbidden := range []string{"loadConf", "createDB", "mkdirAll:cache", "mkdirAll:repos", "execute"} {
+		for _, got := range calls {
+			if got == forbidden {
+				t.Errorf("googet clean with untrusted conf called %q, want it skipped; calls: %q", forbidden, calls)
+			}
+		}
+	}
+	for _, p := range []string{conf, repoFile} {
+		if !strings.Contains(out, p) {
+			t.Errorf("googet clean output doesn't mention %q:\n%s", p, out)
+		}
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Errorf("%q still exists (Lstat error: %v)", p, err)
+		}
+		if m, _ := filepath.Glob(p + ".untrusted-*"); len(m) != 1 {
+			t.Errorf("renamed copies of %q = %q, want one", p, m)
+		}
+	}
+	if rfs, err := repo.ConfigFiles(repos); err != nil || len(rfs) != 0 {
+		t.Errorf("repo.ConfigFiles(%q) = %v, %v; want no repo files", repos, rfs, err)
+	}
+	if log, err := os.ReadFile(filepath.Join(root, "googet.log")); err != nil || !strings.Contains(string(log), conf) {
+		t.Errorf("googet.log = %q, %v; want it to mention %q", log, err, conf)
+	}
+
+	if code, out := runGooget(t, true, args...); code != 0 {
+		t.Errorf("googet clean after the files were renamed exit code = %d, want 0; output:\n%s", code, out)
+	}
+}
+
+func recordedLockAge(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), lockAgePrefix); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+func TestRunConfQuarantineSkipsLoadConfAndLogsFailure(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "googet")
+	if err := os.MkdirAll(root, 0774); err != nil {
+		t.Fatal(err)
+	}
+	// Leave a googet.conf with a custom lockfilemaxage in place; because
+	// checkEntries reports a pre-lock failure, LoadConf must not be called.
+	if err := os.WriteFile(filepath.Join(root, "googet.conf"), []byte("lockfilemaxage: 1m\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	trace := filepath.Join(t.TempDir(), "trace.txt")
+	code, out := runGoogetEnv(t, true, []string{
+		childPrepareModeEnv + "=created",
+		childCheckModeEnv + "=lock-fail",
+		childTraceEnv + "=" + trace,
+		childRecordLockAgeEnv + "=1",
+	}, "-root", root, "-system_log=false", "-noconfirm", "clean")
+	if code != 1 {
+		t.Errorf("exit code = %d, want 1; output:\n%s", code, out)
+	}
+	wantCalls := []string{
+		"isAdmin",
+		"setDefaultOwner",
+		"prepareRoot:repos,cache",
+		"checkEntries:pre-lock",
+		"obtainLock",
+		"checkEntries:post-lock",
+		"rotateLog",
+	}
+	if diff := cmp.Diff(wantCalls, readTrace(t, trace)); diff != "" {
+		t.Errorf("call order mismatch (-want +got):\n%s\noutput:\n%s", diff, out)
+	}
+	if got := recordedLockAge(out); got != (24 * time.Hour).String() {
+		t.Errorf("obtainLock maxAge = %q, want default %q when conf failed check", got, (24 * time.Hour).String())
+	}
+	logBytes, err := os.ReadFile(filepath.Join(root, "googet.log"))
+	if err != nil {
+		t.Fatalf("reading googet.log: %v", err)
+	}
+	logText := string(logBytes)
+	if !strings.Contains(logText, "Removed or renamed entries in the googet root") {
+		t.Errorf("googet.log missing change warning; got:\n%s", logText)
+	}
+	if !strings.Contains(logText, "googet.conf.untrusted-1") {
+		t.Errorf("googet.log missing quarantine failure; got:\n%s", logText)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "googet.db")); !os.IsNotExist(err) {
+		t.Errorf("googet.db was created after pre-lock entry check failure (Lstat error: %v)", err)
+	}
+}
+
+func TestRunHonorsLockFileMaxAgeFromTrustedConf(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "googet")
+	if err := os.MkdirAll(root, 0774); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "googet.conf"), []byte("lockfilemaxage: 42m\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	code, out := runGoogetEnv(t, true, []string{
+		childPrepareModeEnv + "=created",
+		childCheckModeEnv + "=ok",
+		childRecordLockAgeEnv + "=1",
+	}, "-root", root, "-system_log=false", "-noconfirm", "clean")
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; output:\n%s", code, out)
+	}
+	if got := recordedLockAge(out); got != (42 * time.Minute).String() {
+		t.Errorf("obtainLock maxAge = %q, want %q from googet.conf", got, (42 * time.Minute).String())
+	}
+}
+
+func TestRunPostLockFailureAndCheckErrorsStopEarly(t *testing.T) {
+	for _, tc := range []struct {
+		desc        string
+		prepareMode string
+		mode        string
+		wantCalls   []string
+		wantLog     string
+		wantOut     string
+	}{
+		{
+			desc:        "post-lock failure logs error and exits before createDB",
+			prepareMode: "created",
+			mode:        "post-fail",
+			wantCalls: []string{
+				"isAdmin",
+				"setDefaultOwner",
+				"prepareRoot:repos,cache",
+				"checkEntries:pre-lock",
+				"loadConf",
+				"obtainLock",
+				"checkEntries:post-lock",
+				"rotateLog",
+			},
+			wantLog: "has an untrusted owner",
+		},
+		{
+			desc:        "pre-lock check error stops before loadConf and obtainLock and still logs root repair",
+			prepareMode: "repaired",
+			mode:        "lock-err",
+			wantCalls: []string{
+				"isAdmin",
+				"setDefaultOwner",
+				"prepareRoot:repos,cache",
+				"checkEntries:pre-lock",
+			},
+			wantOut: "Reset the permissions of the googet root",
+		},
+		{
+			desc:        "post-lock check error stops before rotateLog and createDB and still logs root repair",
+			prepareMode: "repaired",
+			mode:        "post-err",
+			wantCalls: []string{
+				"isAdmin",
+				"setDefaultOwner",
+				"prepareRoot:repos,cache",
+				"checkEntries:pre-lock",
+				"loadConf",
+				"obtainLock",
+				"checkEntries:post-lock",
+			},
+			wantOut: "Reset the permissions of the googet root",
+		},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "googet")
+			trace := filepath.Join(t.TempDir(), "trace.txt")
+			code, out := runGoogetEnv(t, true, []string{
+				childPrepareModeEnv + "=" + tc.prepareMode,
+				childCheckModeEnv + "=" + tc.mode,
+				childTraceEnv + "=" + trace,
+			}, "-root", root, "-system_log=false", "-noconfirm", "listrepos")
+			if code != 1 {
+				t.Errorf("exit code = %d, want 1; output:\n%s", code, out)
+			}
+			if diff := cmp.Diff(tc.wantCalls, readTrace(t, trace)); diff != "" {
+				t.Errorf("call order mismatch (-want +got):\n%s\noutput:\n%s", diff, out)
+			}
+			if tc.wantLog != "" {
+				logBytes, err := os.ReadFile(filepath.Join(root, "googet.log"))
+				if err != nil {
+					t.Fatalf("reading googet.log: %v", err)
+				}
+				if !strings.Contains(string(logBytes), tc.wantLog) {
+					t.Errorf("googet.log = %q, want it to contain %q", logBytes, tc.wantLog)
+				}
+			}
+			if tc.wantOut != "" && !strings.Contains(out, tc.wantOut) {
+				t.Errorf("output = %q, want it to contain %q", out, tc.wantOut)
+			}
+			if _, err := os.Lstat(filepath.Join(root, "googet.db")); !os.IsNotExist(err) {
+				t.Errorf("googet.db was created despite %s (Lstat error: %v)", tc.mode, err)
 			}
 		})
 	}
@@ -788,8 +1137,8 @@ func TestRunRemoveDryRunUnprivileged(t *testing.T) {
 	if res.stderr != "" {
 		t.Errorf("googet remove -dry_run A wrote %q to stderr, want nothing without -verbose", res.stderr)
 	}
-	if diff := cmp.Diff([]string{"isAdmin"}, res.trace); diff != "" {
-		t.Errorf("run() steps mismatch (-want +got), want only the failed admin check:\n%s", diff)
+	if diff := cmp.Diff([]string{"isAdmin", "loadConf", "execute"}, res.trace); diff != "" {
+		t.Errorf("run() steps mismatch (-want +got), want only the failed admin check and unelevated run:\n%s", diff)
 	}
 	after := snapshotRoot(t, root)
 	if !slices.Equal(after.names, before.names) {
@@ -829,8 +1178,22 @@ func TestRunRemovePrivileged(t *testing.T) {
 	if res.code != 0 {
 		t.Errorf("googet remove -db_only B with privileges exited %d, want 0; stderr:\n%s", res.code, res.stderr)
 	}
-	if want := []string{"isAdmin", "setDefaultOwner", "prepareRoot:repos,cache", "obtainLock"}; !cmp.Equal(want, res.trace) {
-		t.Errorf("run() steps = %v, want %v", res.trace, want)
+	want := []string{
+		"isAdmin",
+		"setDefaultOwner",
+		"prepareRoot:repos,cache",
+		"checkEntries:pre-lock",
+		"loadConf",
+		"obtainLock",
+		"checkEntries:post-lock",
+		"rotateLog",
+		"createDB",
+		"mkdirAll:cache",
+		"mkdirAll:repos",
+		"execute",
+	}
+	if diff := cmp.Diff(want, res.trace); diff != "" {
+		t.Errorf("run() steps mismatch (-want +got):\n%s", diff)
 	}
 	if installed(t, root, "B") {
 		t.Error("package B is still installed, want it removed")
@@ -1043,9 +1406,9 @@ func TestRunUnelevatedReadsLeaveRootUnchanged(t *testing.T) {
 			if !strings.Contains(res.stdout, tc.wantOut) {
 				t.Errorf("unelevated googet %q printed %q, want it to contain %q", tc.args, res.stdout, tc.wantOut)
 			}
-			var wantSteps []string
-			if !tc.lockFree {
-				wantSteps = []string{"isAdmin"}
+			wantSteps := []string{"isAdmin", "loadConf", "execute"}
+			if tc.lockFree {
+				wantSteps = []string{"loadConf", "execute"}
 			}
 			if diff := cmp.Diff(wantSteps, res.trace); diff != "" {
 				t.Errorf("unelevated googet %q run() steps mismatch (-want +got):\n%s", tc.args, diff)
@@ -1111,7 +1474,20 @@ func TestRunUnelevatedWritesStayPrivileged(t *testing.T) {
 // passes, it takes the lock, writes googet.log and, if it reads the index,
 // refreshes the stale cache.
 func TestRunElevatedAllowUnelevated(t *testing.T) {
-	privilegedSteps := []string{"isAdmin", "setDefaultOwner", "prepareRoot:repos,cache", "obtainLock"}
+	privilegedSteps := []string{
+		"isAdmin",
+		"setDefaultOwner",
+		"prepareRoot:repos,cache",
+		"checkEntries:pre-lock",
+		"loadConf",
+		"obtainLock",
+		"checkEntries:post-lock",
+		"rotateLog",
+		"createDB",
+		"mkdirAll:cache",
+		"mkdirAll:repos",
+		"execute",
+	}
 	for _, tc := range []struct {
 		args        []string
 		wantOut     string
@@ -1127,6 +1503,9 @@ func TestRunElevatedAllowUnelevated(t *testing.T) {
 		{args: []string{"listrepos"}, wantOut: "test"},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			if tc.privileged {
+				skipUnlessElevatedOnWindows(t)
+			}
 			root := readOnlyRoot(t)
 			res := runGoogetSplit(t, true, append([]string{"-root", root, "-noconfirm", "-system_log=false"}, tc.args...)...)
 			if res.code != 0 {
@@ -1135,7 +1514,7 @@ func TestRunElevatedAllowUnelevated(t *testing.T) {
 			if !strings.Contains(res.stdout, tc.wantOut) {
 				t.Errorf("elevated googet %q printed %q, want it to contain %q", tc.args, res.stdout, tc.wantOut)
 			}
-			var wantSteps []string
+			wantSteps := []string{"loadConf", "execute"}
 			if tc.privileged {
 				wantSteps = privilegedSteps
 			}
@@ -1249,8 +1628,8 @@ func TestRunHotJournal(t *testing.T) {
 			if !strings.Contains(res.output(), "googet update -dry_run") || !strings.Contains(res.output(), "lock") {
 				t.Errorf("googet installed with a hot journal printed %q, want the hint to run a command that takes the lock", res.output())
 			}
-			if len(res.trace) != 0 {
-				t.Errorf("googet installed run() steps = %v, want none", res.trace)
+			if diff := cmp.Diff([]string{"loadConf", "execute"}, res.trace); diff != "" {
+				t.Errorf("googet installed run() steps mismatch (-want +got):\n%s", diff)
 			}
 			if diff := cmp.Diff(before, testutil.TreeSnapshot(t, root)); diff != "" {
 				t.Errorf("googet installed changed the root (-before +after):\n%s", diff)
@@ -1258,6 +1637,7 @@ func TestRunHotJournal(t *testing.T) {
 			if !admin {
 				return
 			}
+			skipUnlessElevatedOnWindows(t)
 			if res := runGoogetSplit(t, true, append(args, "update", "-dry_run")...); res.code != 0 {
 				t.Fatalf("elevated googet update -dry_run exit code = %d, want 0; output:\n%s", res.code, res.output())
 			}
@@ -1329,6 +1709,52 @@ func TestRunUnelevatedMissingDB(t *testing.T) {
 			}
 			if diff := cmp.Diff(before, testutil.TreeSnapshot(t, root)); diff != "" {
 				t.Errorf("unelevated googet %q changed the root (-before +after):\n%s", args, diff)
+			}
+		})
+	}
+}
+
+func TestRunUntrustedStateFailsBeforeCreateDB(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("googet checks the files in its root only on Windows")
+	}
+	if system.IsAdmin() != nil {
+		if os.Getenv("GITHUB_ACTIONS") != "" {
+			t.Fatal("this test needs an elevated process")
+		}
+		t.Skip("this test needs an elevated process")
+	}
+	for _, name := range []string{"googet.state", "googet.state.bak"} {
+		t.Run(name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "googet")
+			if _, err := system.PrepareRoot(root, []string{"repos", "cache"}); err != nil {
+				t.Fatalf("PrepareRoot(%q): %v", root, err)
+			}
+			stateFile := filepath.Join(root, name)
+			if err := os.WriteFile(stateFile, []byte("[]"), 0666); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := exec.Command("icacls", stateFile, "/setowner", "*S-1-5-32-545").CombinedOutput(); err != nil {
+				t.Fatalf("icacls %q /setowner: %v\n%s", stateFile, err, out)
+			}
+			trace := filepath.Join(t.TempDir(), "trace.txt")
+			code, out := runGoogetEnv(t, true, []string{childTraceEnv + "=" + trace}, "-root", root, "-system_log=false", "-noconfirm", "clean")
+			if code != 1 {
+				t.Errorf("exit code = %d, want 1; output:\n%s", code, out)
+			}
+			calls := readTrace(t, trace)
+			for _, forbidden := range []string{"createDB", "mkdirAll:cache", "mkdirAll:repos", "execute"} {
+				for _, got := range calls {
+					if got == forbidden {
+						t.Errorf("run with untrusted %s called %q, want it skipped; calls: %q", name, forbidden, calls)
+					}
+				}
+			}
+			if _, err := os.Lstat(filepath.Join(root, "googet.db")); !os.IsNotExist(err) {
+				t.Errorf("googet.db was created from untrusted %s (Lstat error: %v)", name, err)
+			}
+			if got, err := os.ReadFile(stateFile); err != nil || string(got) != "[]" {
+				t.Errorf("%s = %q, %v; want it left untouched", name, got, err)
 			}
 		})
 	}
