@@ -124,8 +124,12 @@ const (
 	// "fail" returns an error, "repaired" creates the root and returns a
 	// repair report with a warning, "repair_conf" replaces an unreadable
 	// googet.conf entry with a valid file, and "created" creates the root and
-	// returns Created only.
+	// returns Created with a warning.
 	childPrepareModeEnv = "GOOGET_TEST_CHILD_PREPARE_MODE"
+	// childOwnerModeEnv overrides setDefaultOwner in the child process:
+	// "fail" returns an error and "warn" returns a warning. Otherwise it
+	// succeeds without changing the process token.
+	childOwnerModeEnv = "GOOGET_TEST_CHILD_OWNER_MODE"
 )
 
 func TestMain(m *testing.M) {
@@ -164,6 +168,16 @@ func runChild() int {
 			return errors.New("test process is not elevated")
 		}
 	}
+	setDefaultOwner = func() (string, error) {
+		appendTrace("setDefaultOwner")
+		switch os.Getenv(childOwnerModeEnv) {
+		case "fail":
+			return "", errors.New("injected default owner failure")
+		case "warn":
+			return "injected default owner warning", nil
+		}
+		return "", nil
+	}
 	prepareRoot = func(root string, subdirs []string) (system.RootReport, error) {
 		appendTrace("prepareRoot:" + strings.Join(subdirs, ","))
 		switch os.Getenv(childPrepareModeEnv) {
@@ -193,7 +207,7 @@ func runChild() int {
 			if err := os.MkdirAll(root, 0774); err != nil {
 				return system.RootReport{}, err
 			}
-			return system.RootReport{Created: true}, nil
+			return system.RootReport{Created: true, Warnings: []string{"parent directory warning"}}, nil
 		default:
 			return system.PrepareRoot(root, subdirs)
 		}
@@ -449,7 +463,7 @@ func TestRunPrepareRootOrder(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("elevated googet listrepos exit code = %d, want 0; output:\n%s", code, out)
 	}
-	want := []string{"isAdmin", "prepareRoot:repos,cache", "obtainLock"}
+	want := []string{"isAdmin", "setDefaultOwner", "prepareRoot:repos,cache", "obtainLock"}
 	if diff := cmp.Diff(want, readTrace(t, trace)); diff != "" {
 		t.Errorf("call order mismatch (-want +got):\n%s", diff)
 	}
@@ -468,13 +482,53 @@ func TestRunPrepareRootFailureStopsBeforeLock(t *testing.T) {
 	if !strings.Contains(out, "injected prepareRoot failure") {
 		t.Errorf("output = %q, want it to contain the prepareRoot error", out)
 	}
-	want := []string{"isAdmin", "prepareRoot:repos,cache"}
+	want := []string{"isAdmin", "setDefaultOwner", "prepareRoot:repos,cache"}
 	if diff := cmp.Diff(want, readTrace(t, trace)); diff != "" {
 		t.Errorf("call order mismatch (-want +got):\n%s", diff)
 	}
 	if _, err := os.Lstat(root); !os.IsNotExist(err) {
 		t.Errorf("root %q exists after prepareRoot failure (Lstat error: %v)", root, err)
 	}
+}
+
+func TestRunDefaultOwner(t *testing.T) {
+	t.Run("failure stops before the root is created", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "googet")
+		trace := filepath.Join(t.TempDir(), "trace.txt")
+		code, out := runGoogetEnv(t, true, []string{
+			childTraceEnv + "=" + trace,
+			childOwnerModeEnv + "=fail",
+		}, "-root", root, "-system_log=false", "-noconfirm", "listrepos")
+		if code != 1 {
+			t.Errorf("exit code = %d, want 1; output:\n%s", code, out)
+		}
+		if !strings.Contains(out, "injected default owner failure") {
+			t.Errorf("output = %q, want it to contain the setDefaultOwner error", out)
+		}
+		if diff := cmp.Diff([]string{"isAdmin", "setDefaultOwner"}, readTrace(t, trace)); diff != "" {
+			t.Errorf("call order mismatch (-want +got):\n%s", diff)
+		}
+		if _, err := os.Lstat(root); !os.IsNotExist(err) {
+			t.Errorf("root %q exists after a setDefaultOwner failure (Lstat error: %v)", root, err)
+		}
+	})
+
+	t.Run("warning reaches googet.log", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "googet")
+		code, out := runGoogetEnv(t, true, []string{
+			childOwnerModeEnv + "=warn",
+		}, "-root", root, "-system_log=false", "-noconfirm", "listrepos")
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; output:\n%s", code, out)
+		}
+		logBytes, err := os.ReadFile(filepath.Join(root, "googet.log"))
+		if err != nil {
+			t.Fatalf("reading googet.log: %v", err)
+		}
+		if !strings.Contains(string(logBytes), "injected default owner warning") {
+			t.Errorf("googet.log missing the default owner warning; got:\n%s", logBytes)
+		}
+	})
 }
 
 func TestRunUnelevatedSkipsPrepareRoot(t *testing.T) {
@@ -551,7 +605,7 @@ func TestRunLogsPrepareRootReportToLogFile(t *testing.T) {
 		}
 	})
 
-	t.Run("created root logs no repair warning", func(t *testing.T) {
+	t.Run("created root logs warnings but no repair", func(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "googet")
 		code, out := runGoogetEnv(t, true, []string{
 			childPrepareModeEnv + "=created",
@@ -565,6 +619,9 @@ func TestRunLogsPrepareRootReportToLogFile(t *testing.T) {
 		}
 		if strings.Contains(string(logBytes), "Reset the permissions of the googet root") {
 			t.Errorf("googet.log unexpectedly logged a repair warning for a newly created root:\n%s", logBytes)
+		}
+		if !strings.Contains(string(logBytes), "parent directory warning") {
+			t.Errorf("googet.log missing the parent warning for a newly created root; got:\n%s", logBytes)
 		}
 	})
 }

@@ -23,6 +23,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -285,7 +287,7 @@ func checkCanonicalRoot(t *testing.T, root, wantOwner string, extra ...aceInfo) 
 	if wantOwner != "" && s.OwnerSID != wantOwner {
 		t.Errorf("owner of %q = %s, want %s", root, s.OwnerSID, wantOwner)
 	}
-	if !trustedOwner(s.OwnerSID) {
+	if !isTrustedOwner(s.OwnerSID) {
 		t.Errorf("owner of %q = %s, want a trusted owner", root, s.OwnerSID)
 	}
 	if s.NullDACL || !s.Protected {
@@ -491,81 +493,44 @@ func TestPrepareRootRefusesVolumeRoot(t *testing.T) {
 	}
 }
 
-func TestPrepareRootRemovesSubdirJunction(t *testing.T) {
-	requireElevated(t)
-	root := filepath.Join(t.TempDir(), "googet")
-	prepareRoot(t, root)
-	target := t.TempDir()
-	sentinel := filepath.Join(target, "sentinel")
-	if err := os.WriteFile(sentinel, nil, 0666); err != nil {
-		t.Fatal(err)
-	}
-	_, before := descriptor(t, target)
-	repos := filepath.Join(root, "repos")
-	mklink(t, repos, target)
-	r := prepareRoot(t, root)
-	if diff := cmp.Diff([]string{repos}, r.RemovedLinks); diff != "" || !r.Changed() {
-		t.Errorf("PrepareRoot(%q) = %+v, want %q removed; RemovedLinks mismatch (-want +got):\n%s", root, r, repos, diff)
-	}
-	if _, err := os.Lstat(repos); !os.IsNotExist(err) {
-		t.Errorf("%q still exists (Lstat error: %v)", repos, err)
-	}
-	if _, err := os.Stat(sentinel); err != nil {
-		t.Errorf("junction target lost its contents: %v", err)
-	}
-	checkUnchanged(t, target, before)
-}
-
-func TestPrepareRootRemovesSubdirReadOnlyFileSymlink(t *testing.T) {
+func TestPrepareRootRefusesSubdirLink(t *testing.T) {
 	requireElevated(t)
 	for _, tc := range []struct {
-		desc       string
-		extraAttrs uint32
+		desc string
+		name string
+		link func(t *testing.T, link, target string)
 	}{
-		{desc: "with archive attribute", extraAttrs: windows.FILE_ATTRIBUTE_ARCHIVE},
-		{desc: "readonly only"},
+		{desc: "repos junction", name: "repos", link: mklink},
+		{desc: "cache junction", name: "cache", link: mklink},
+		{desc: "repos directory symlink", name: "repos", link: func(t *testing.T, link, target string) {
+			t.Helper()
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatalf("os.Symlink(%q, %q): %v", target, link, err)
+			}
+		}},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
 			root := filepath.Join(t.TempDir(), "googet")
 			prepareRoot(t, root)
-			target := filepath.Join(t.TempDir(), "target.txt")
-			if err := os.WriteFile(target, []byte("target data"), 0666); err != nil {
+			target := t.TempDir()
+			sentinel := filepath.Join(target, "sentinel")
+			if err := os.WriteFile(sentinel, []byte("data"), 0666); err != nil {
 				t.Fatal(err)
 			}
 			_, before := descriptor(t, target)
-			repos := filepath.Join(root, "repos")
-			if err := os.Symlink(target, repos); err != nil {
-				t.Fatalf("os.Symlink(%q, %q): %v", target, repos, err)
+			link := filepath.Join(root, tc.name)
+			tc.link(t, link, target)
+			if r, err := PrepareRoot(root, testSubdirs); err == nil {
+				t.Errorf("PrepareRoot(%q) = %+v, want an error for the link %q", root, r, link)
+			} else if !strings.Contains(err.Error(), "reparse point") || !strings.Contains(err.Error(), fmt.Sprintf("%q", link)) {
+				t.Errorf("PrepareRoot(%q) error = %q, want a reparse point message naming %q", root, err, link)
 			}
-			// Set FILE_ATTRIBUTE_READONLY on the symlink itself rather than
-			// its target.
-			lh, err := openNoFollow(repos, windows.FILE_READ_ATTRIBUTES|windows.FILE_WRITE_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE)
-			if err != nil {
-				t.Fatalf("opening symlink %q: %v", repos, err)
+			fi, err := os.Lstat(link)
+			if err != nil || fi.Mode()&os.ModeSymlink == 0 && fi.Mode()&os.ModeIrregular == 0 {
+				t.Errorf("link %q after PrepareRoot: %v, %v; want the link kept", link, fi, err)
 			}
-			basic := fileBasicInfo{FileAttributes: windows.FILE_ATTRIBUTE_READONLY | tc.extraAttrs}
-			err = windows.SetFileInformationByHandle(lh, windows.FileBasicInfo, (*byte)(unsafe.Pointer(&basic)), uint32(unsafe.Sizeof(basic)))
-			var attrs uint32
-			if err == nil {
-				attrs, err = fileAttributes(lh)
-			}
-			windows.CloseHandle(lh)
-			if err != nil {
-				t.Fatalf("setting FILE_ATTRIBUTE_READONLY on symlink %q: %v", repos, err)
-			}
-			if attrs&windows.FILE_ATTRIBUTE_READONLY == 0 || attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0 || attrs&settableFileAttrs&^windows.FILE_ATTRIBUTE_READONLY != tc.extraAttrs {
-				t.Fatalf("precondition: symlink %q attributes = %#x, want READONLY, REPARSE_POINT and other settable attributes %#x", repos, attrs, tc.extraAttrs)
-			}
-
-			r := prepareRoot(t, root)
-			if diff := cmp.Diff([]string{repos}, r.RemovedLinks); diff != "" || !r.Changed() {
-				t.Errorf("PrepareRoot(%q) = %+v, want %q removed; RemovedLinks mismatch (-want +got):\n%s", root, r, repos, diff)
-			}
-			if _, err := os.Lstat(repos); !os.IsNotExist(err) {
-				t.Errorf("%q still exists (Lstat error: %v)", repos, err)
-			}
-			if got, err := os.ReadFile(target); err != nil || string(got) != "target data" {
-				t.Errorf("ReadFile(%q) = %q, %v; want target unchanged", target, got, err)
+			if got, err := os.ReadFile(sentinel); err != nil || string(got) != "data" {
+				t.Errorf("ReadFile(%q) = %q, %v; want the link target's contents unchanged", sentinel, got, err)
 			}
 			checkUnchanged(t, target, before)
 		})
@@ -608,7 +573,7 @@ func TestPrepareRootResetsSubdirACL(t *testing.T) {
 	repos := filepath.Join(root, "repos")
 	mkdir(t, repos)
 	setDescriptor(t, repos, "D:AI(A;OICI;0x1301bf;;;BU)")
-	if s, _ := descriptor(t, repos); !subdirNeedsReset(s, trustedOwner) {
+	if s, _ := descriptor(t, repos); !subdirNeedsReset(s) {
 		t.Fatalf("precondition: %q doesn't need a reset: %+v", repos, s)
 	}
 	r := prepareRoot(t, root)
@@ -638,6 +603,22 @@ func TestPrepareRootIsIdempotent(t *testing.T) {
 		mkdir(t, filepath.Join(root, name))
 	}
 	prepareRoot(t, root)
+	// Parents outside the test's control, such as the user profile of the
+	// test runner, can draw warnings; a prepared root must draw no others.
+	baseline := prepareRoot(t, root).Warnings
+	for _, w := range baseline {
+		q, err := strconv.QuotedPrefix(w)
+		if err != nil {
+			t.Fatalf("baseline warning %q doesn't start with a quoted directory: %v", w, err)
+		}
+		dir, err := strconv.Unquote(q)
+		if err != nil {
+			t.Fatalf("unquoting baseline warning %q: %v", w, err)
+		}
+		if strings.EqualFold(dir, root) || (len(dir) > len(root) && strings.EqualFold(dir[:len(root)+1], root+`\`)) {
+			t.Errorf("baseline warning %q refers to %q or a subdirectory, want only ancestors", w, root)
+		}
+	}
 	paths := []string{root, filepath.Join(root, "repos"), filepath.Join(root, "cache")}
 	var before [][]byte
 	var mtimes []time.Time
@@ -657,8 +638,8 @@ func TestPrepareRootIsIdempotent(t *testing.T) {
 		writeCalls++
 		return origWrite(h, info, owner, dacl)
 	}
-	if r := prepareRoot(t, root); r.Created || r.Changed() || len(r.Warnings) > 0 {
-		t.Errorf("PrepareRoot(%q) on a prepared root = %+v, want no change", root, r)
+	if r := prepareRoot(t, root); r.Created || r.Changed() || !slices.Equal(r.Warnings, baseline) {
+		t.Errorf("PrepareRoot(%q) on a prepared root = %+v, want no change and warnings %q", root, r, baseline)
 	}
 	if writeCalls != 0 {
 		t.Errorf("writeSecurity called %d times on an already canonical root, want 0", writeCalls)
@@ -736,15 +717,52 @@ func TestPrepareRootDoesNotPropagateThroughJunction(t *testing.T) {
 
 func TestPrepareRootWarnsOnWritableParent(t *testing.T) {
 	requireElevated(t)
-	parent := filepath.Join(t.TempDir(), "parent")
-	mkdir(t, parent)
-	setDescriptor(t, parent, "D:AI(A;OICI;FA;;;BU)")
-	root := filepath.Join(parent, "googet")
-	r := prepareRoot(t, root)
-	if len(r.Warnings) != 1 || !strings.Contains(r.Warnings[0], fmt.Sprintf("%q", parent)) || !strings.Contains(r.Warnings[0], sidUsers) {
-		t.Errorf("PrepareRoot(%q) warnings = %q, want one about %q and %s", root, r.Warnings, parent, sidUsers)
+	for _, tc := range []struct {
+		desc string
+		// missing are the parents between parent and the root that
+		// PrepareRoot creates.
+		missing []string
+	}{
+		{desc: "existing parent"},
+		{desc: "missing parents under an existing one", missing: []string{"sub", "sub2"}},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			parent := filepath.Join(t.TempDir(), "parent")
+			mkdir(t, parent)
+			setDescriptor(t, parent, "D:AI(A;OICI;FA;;;BU)")
+			_, before := descriptor(t, parent)
+			root := filepath.Join(append(append([]string{parent}, tc.missing...), "googet")...)
+			r := prepareRoot(t, root)
+			// Parents above the test's own directory, such as the user
+			// profile of the test runner, can draw warnings too, so only
+			// the warnings about parent and the directories under it count.
+			var got []string
+			for _, w := range r.Warnings {
+				q, err := strconv.QuotedPrefix(w)
+				if err != nil {
+					t.Fatalf("warning %q doesn't start with a quoted directory: %v", w, err)
+				}
+				if dir, _ := strconv.Unquote(q); dir == parent || strings.HasPrefix(dir, parent+`\`) {
+					got = append(got, w)
+				}
+			}
+			if len(got) != 1 || !strings.Contains(got[0], fmt.Sprintf("%q", parent)) || !strings.Contains(got[0], sidUsers) {
+				t.Errorf("PrepareRoot(%q) warnings about %q and below = %q, want one about %q and %s", root, parent, got, parent, sidUsers)
+			}
+			checkCanonicalRoot(t, root, sidAdministrators)
+			// An existing parent is reported but never changed.
+			checkUnchanged(t, parent, before)
+			// The parents that PrepareRoot creates get the root's protected
+			// descriptor from the start, so untrusted principals can't
+			// delete, rename or re-permission them.
+			dir := parent
+			for _, name := range tc.missing {
+				dir = filepath.Join(dir, name)
+				checkCanonicalRoot(t, dir, sidAdministrators)
+				checkFilteredAccess(t, filteredUserToken(t), dir)
+			}
+		})
 	}
-	checkCanonicalRoot(t, root, sidAdministrators)
 }
 
 func TestPrepareRootNoWarningsUnderProgramData(t *testing.T) {
@@ -876,6 +894,7 @@ func TestPrepareRootRepairsUntrustedRealACLs(t *testing.T) {
 		{desc: "FILE_DELETE_CHILD for Users", sddl: "D:PAI" + base + "(A;OICI;DC;;;BU)", wantReplace: true},
 		{desc: "OWNER RIGHTS write DAC", sddl: "D:PAI" + base + "(A;;WD;;;OW)", wantReplace: true},
 		{desc: "deny ACE for Administrators", sddl: "D:PAI(D;OICI;FA;;;BA)" + base, wantReplace: true},
+		{desc: "Everyone deny from interrupted install", sddl: "D:PAI(D;;0xd0116;;;WD)" + base, wantReplace: true},
 		{
 			desc:        "extra ACE for TrustedInstaller kept when canonical",
 			sddl:        "D:PAI" + base + "(A;OICI;FA;;;" + sidTrustedInstaller + ")",
@@ -1180,49 +1199,167 @@ func TestPrepareRootInjectedFailures(t *testing.T) {
 	})
 }
 
-func TestPrepareRootKeepsLocalAdminMemberOwner(t *testing.T) {
+// TestPrepareRootResetsLocalAccountOwner checks that a root owned by the
+// user running googet, typically a member of Administrators, gets
+// Administrators as its owner once, and is left alone on the next run.
+func TestPrepareRootResetsLocalAccountOwner(t *testing.T) {
 	requireElevated(t)
-	members, err := localAdministrators()
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
-		t.Fatalf("localAdministrators(): %v", err)
+		t.Fatalf("GetTokenUser: %v", err)
 	}
-	if len(members) == 0 {
-		t.Fatal("localAdministrators() returned no members")
+	user := u.User.Sid.String()
+	if trustedSIDs[user] {
+		t.Skipf("the test runs as %s, which is already a trusted owner", user)
 	}
-	var curUser string
-	if u, err := windows.GetCurrentProcessToken().GetTokenUser(); err == nil {
-		curUser = u.User.Sid.String()
-	}
-	// Prefer a local Administrators member other than the current process user
-	// so the test exercises NetLocalGroupGetMembers specifically.
-	var targetSID string
-	for _, m := range members {
-		if trustedSIDs[m] {
-			continue
-		}
-		if m != curUser {
-			targetSID = m
-			break
-		}
-		if targetSID == "" {
-			targetSID = m
-		}
-	}
-	if targetSID == "" {
-		t.Fatalf("no non-builtin local Administrators member found in %v", members)
-	}
-
 	root := filepath.Join(t.TempDir(), "googet")
 	mkdir(t, root)
-	setDescriptor(t, root, "O:"+targetSID+strings.TrimPrefix(rootSDDL, "O:BAG:SY"))
-	if s, _ := descriptor(t, root); s.OwnerSID != targetSID {
-		t.Fatalf("precondition: owner of %q = %s, want %s", root, s.OwnerSID, targetSID)
+	setDescriptor(t, root, "O:"+user+strings.TrimPrefix(rootSDDL, "O:BAG:SY"))
+	if s, _ := descriptor(t, root); s.OwnerSID != user {
+		t.Fatalf("precondition: owner of %q = %s, want %s", root, s.OwnerSID, user)
 	}
-	r := prepareRoot(t, root)
-	if r.OwnerReset || r.DACLReplaced || r.Changed() {
-		t.Errorf("PrepareRoot(%q) = %+v, want local Administrators member owner %s kept unchanged", root, r, targetSID)
+	if r := prepareRoot(t, root); !r.OwnerReset || r.DACLReplaced {
+		t.Errorf("PrepareRoot(%q) = %+v, want only the owner reset", root, r)
 	}
-	checkCanonicalRoot(t, root, targetSID)
+	checkCanonicalRoot(t, root, sidAdministrators)
+	_, before := descriptor(t, root)
+	if r := prepareRoot(t, root); r.Changed() {
+		t.Errorf("second PrepareRoot(%q) = %+v, want no change", root, r)
+	}
+	checkUnchanged(t, root, before)
+}
+
+// restoreDefaultOwner restores the default owner of the process token when
+// the test ends.
+func restoreDefaultOwner(t *testing.T) {
+	t.Helper()
+	orig, err := tokenDefaultOwner()
+	if err != nil {
+		t.Fatalf("reading the default owner: %v", err)
+	}
+	sid, err := windows.StringToSid(orig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := setTokenDefaultOwner(sid); err != nil {
+			t.Errorf("restoring the default owner %s: %v", orig, err)
+		}
+	})
+}
+
+// TestAdministratorsCanBeDefaultOwner checks that the test's elevated token
+// holds Administrators as an owner group (SE_GROUP_OWNER), which
+// SetDefaultOwnerAdministrators relies on.
+func TestAdministratorsCanBeDefaultOwner(t *testing.T) {
+	requireElevated(t)
+	groups, err := windows.GetCurrentProcessToken().GetTokenGroups()
+	if err != nil {
+		t.Fatalf("GetTokenGroups: %v", err)
+	}
+	const seGroupOwner = 0x8
+	for _, g := range groups.AllGroups() {
+		if g.Sid.String() == sidAdministrators {
+			if g.Attributes&seGroupOwner == 0 {
+				t.Errorf("Administrators attributes = %#x, want SE_GROUP_OWNER", g.Attributes)
+			}
+			return
+		}
+	}
+	t.Errorf("the elevated token has no Administrators group")
+}
+
+func TestSetDefaultOwnerAdministratorsFailure(t *testing.T) {
+	origSet, origGet := setTokenDefaultOwner, tokenDefaultOwner
+	t.Cleanup(func() { setTokenDefaultOwner, tokenDefaultOwner = origSet, origGet })
+	setTokenDefaultOwner = func(*windows.SID) error { return windows.ERROR_INVALID_OWNER }
+	for _, tc := range []struct {
+		desc        string
+		current     string
+		wantWarning bool
+	}{
+		{desc: "SYSTEM default owner", current: sidSystem, wantWarning: true},
+		{desc: "user default owner", current: "S-1-5-21-1-2-3-1001"},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			tokenDefaultOwner = func() (string, error) { return tc.current, nil }
+			warning, err := SetDefaultOwnerAdministrators()
+			if (warning != "") != tc.wantWarning || (err == nil) != tc.wantWarning {
+				t.Errorf("SetDefaultOwnerAdministrators() = %q, %v; want a warning: %v, an error: %v", warning, err, tc.wantWarning, !tc.wantWarning)
+			}
+		})
+	}
+}
+
+// TestSetDefaultOwnerAdministrators checks that, where new files would be
+// owned by the user running googet, SetDefaultOwnerAdministrators makes
+// Administrators their owner, so that PrepareRoot keeps trusting the
+// directories googet creates.
+func TestSetDefaultOwnerAdministrators(t *testing.T) {
+	requireElevated(t)
+	restoreDefaultOwner(t)
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatalf("GetTokenUser: %v", err)
+	}
+	user := u.User.Sid.String()
+	if trustedSIDs[user] {
+		t.Skipf("the test runs as %s, which is already a trusted owner", user)
+	}
+
+	newSubdirsOwner := func() (string, RootReport) {
+		t.Helper()
+		root := filepath.Join(t.TempDir(), "googet")
+		prepareRoot(t, root)
+		for _, name := range testSubdirs {
+			mkdir(t, filepath.Join(root, name))
+		}
+		s, _ := descriptor(t, filepath.Join(root, "repos"))
+		return s.OwnerSID, prepareRoot(t, root)
+	}
+
+	// Model a host whose new objects are owned by their creator.
+	if err := setTokenDefaultOwner(u.User.Sid); err != nil {
+		t.Fatalf("making %s the default owner: %v", user, err)
+	}
+	if owner, r := newSubdirsOwner(); owner != user || len(r.RepairedSubdirs) != 2 {
+		t.Fatalf("precondition: with the user as default owner, repos is owned by %s and PrepareRoot = %+v; want %s and both subdirectories reset", owner, r, user)
+	}
+
+	if warning, err := SetDefaultOwnerAdministrators(); warning != "" || err != nil {
+		t.Fatalf("SetDefaultOwnerAdministrators() = %q, %v; want no warning or error", warning, err)
+	}
+	if got, err := tokenDefaultOwner(); got != sidAdministrators || err != nil {
+		t.Errorf("default owner after SetDefaultOwnerAdministrators = %s, %v; want %s", got, err, sidAdministrators)
+	}
+	if owner, r := newSubdirsOwner(); owner != sidAdministrators || r.Changed() {
+		t.Errorf("after SetDefaultOwnerAdministrators, repos is owned by %s and PrepareRoot = %+v; want %s and no change", owner, r, sidAdministrators)
+	}
+}
+
+// TestTrustCasesMatchWindowsSDDL checks that the test parser for
+// testdata/root_trust_cases.txt reads every row as Windows does.
+func TestTrustCasesMatchWindowsSDDL(t *testing.T) {
+	for _, c := range readTrustCases(t) {
+		sd, err := windows.SecurityDescriptorFromString(c.sddl)
+		if err != nil {
+			t.Errorf("%v: SecurityDescriptorFromString: %v", c, err)
+			continue
+		}
+		want, err := stateOf(sd)
+		if err != nil {
+			t.Errorf("%v: stateOf: %v", c, err)
+			continue
+		}
+		got, err := parseSDDL(c.sddl)
+		if err != nil {
+			t.Errorf("%v: parseSDDL: %v", c, err)
+			continue
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("%v: parseSDDL mismatch (-windows +parseSDDL):\n%s", c, diff)
+		}
+	}
 }
 
 type fakeElevationTB struct {

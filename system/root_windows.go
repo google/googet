@@ -18,11 +18,9 @@ package system
 import (
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -35,27 +33,8 @@ const (
 	// FILE_SHARE_DELETE, is enforced: while the handle is open, nobody can
 	// rename or delete the directory.
 	rootAccess = windows.READ_CONTROL | windows.WRITE_DAC | windows.WRITE_OWNER | windows.FILE_READ_ATTRIBUTES | windows.FILE_LIST_DIRECTORY
-	// linkDeleteAccess is the access requested when reopening a reparse point
-	// at a subdirectory path to remove it.
-	linkDeleteAccess = windows.DELETE | windows.FILE_READ_ATTRIBUTES | windows.FILE_WRITE_ATTRIBUTES
 	// ancestorAccess only reads.
 	ancestorAccess = windows.READ_CONTROL | windows.FILE_READ_ATTRIBUTES
-
-	// settableFileAttrs are the attributes that FileBasicInfo can set.
-	// Attributes maintained by the file system, such as
-	// FILE_ATTRIBUTE_REPARSE_POINT and FILE_ATTRIBUTE_DIRECTORY, are excluded.
-	// FileBasicInfo treats 0 as leaving the attributes unchanged, so a caller
-	// that clears every settable attribute passes FILE_ATTRIBUTE_NORMAL
-	// instead.
-	settableFileAttrs = windows.FILE_ATTRIBUTE_READONLY | windows.FILE_ATTRIBUTE_HIDDEN | windows.FILE_ATTRIBUTE_SYSTEM | windows.FILE_ATTRIBUTE_ARCHIVE | windows.FILE_ATTRIBUTE_TEMPORARY | windows.FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | windows.FILE_ATTRIBUTE_OFFLINE
-
-	// maxPreferredLength is MAX_PREFERRED_LENGTH from lmcons.h.
-	maxPreferredLength = 0xffffffff
-)
-
-var (
-	netapi32                    = windows.NewLazySystemDLL("netapi32.dll")
-	procNetLocalGroupGetMembers = netapi32.NewProc("NetLocalGroupGetMembers")
 )
 
 // writeSecurity, volumeFlags and runWithPrivileges are variables so that tests
@@ -99,30 +78,71 @@ type fileAttributeTagInfo struct {
 	ReparseTag     uint32
 }
 
-// fileBasicInfo is FILE_BASIC_INFO, padded to 8-byte alignment for windows/386.
-type fileBasicInfo struct {
-	CreationTime   int64
-	LastAccessTime int64
-	LastWriteTime  int64
-	ChangeTime     int64
-	FileAttributes uint32
-	_              uint32
+// tokenOwner is TOKEN_OWNER.
+type tokenOwner struct {
+	Owner *windows.SID
 }
 
-// fileDispositionInfo is FILE_DISPOSITION_INFO.
-type fileDispositionInfo struct {
-	DeleteFile bool
+// setTokenDefaultOwner and tokenDefaultOwner set and read the default owner
+// of the process token. They are variables so that tests can inject
+// failures.
+var (
+	setTokenDefaultOwner = func(sid *windows.SID) error {
+		var tok windows.Token
+		if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ADJUST_DEFAULT|windows.TOKEN_QUERY, &tok); err != nil {
+			return fmt.Errorf("OpenProcessToken: %w", err)
+		}
+		defer tok.Close()
+		owner := tokenOwner{Owner: sid}
+		return windows.SetTokenInformation(tok, windows.TokenOwner, (*byte)(unsafe.Pointer(&owner)), uint32(unsafe.Sizeof(owner)))
+	}
+	tokenDefaultOwner = func() (string, error) {
+		tok := windows.GetCurrentProcessToken()
+		var size uint32
+		_ = windows.GetTokenInformation(tok, windows.TokenOwner, nil, 0, &size)
+		if size == 0 {
+			return "", errors.New("GetTokenInformation(TokenOwner) returned size 0")
+		}
+		buf := make([]byte, size)
+		if err := windows.GetTokenInformation(tok, windows.TokenOwner, &buf[0], size, &size); err != nil {
+			return "", err
+		}
+		return (*tokenOwner)(unsafe.Pointer(&buf[0])).Owner.String(), nil
+	}
+)
+
+// SetDefaultOwnerAdministrators makes Administrators the owner of the files,
+// directories and other objects that the process, and the processes it
+// starts, create from now on. Without it, they are owned by the user of the
+// process token on some systems (for example with UAC turned off, or with the
+// "object creator" default owner policy), and the root and entry checks would
+// then treat googet's own files as untrusted. It must run after the admin
+// check, since the token must hold Administrators as an owner group. If the
+// token can't take Administrators but already has a trusted default owner,
+// it returns a warning instead of an error.
+func SetDefaultOwnerAdministrators() (warning string, err error) {
+	ba, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return "", err
+	}
+	setErr := setTokenDefaultOwner(ba)
+	if setErr == nil {
+		return "", nil
+	}
+	current, currentErr := tokenDefaultOwner()
+	return defaultOwnerResult(setErr, current, currentErr)
 }
 
 // PrepareRoot creates the googet root with a protected DACL, or checks and
 // repairs an existing one, and then checks the subdirectories named by
-// subdirs. It refuses a root that is a reparse point or not a directory, a
-// root on a volume without persistent ACLs, and a root with a parent that is
-// a reparse point. An existing root with an untrusted owner or DACL is
-// repaired through a handle that doesn't follow reparse points; a subdirectory
-// that is a reparse point is removed, and one with an untrusted owner or ACE
-// is reset to inherit from the root. A parent of the root that untrusted
-// principals can replace is reported in the warnings.
+// subdirs. Parents of the root that don't exist are created with the same
+// protected DACL. It refuses a root that is a reparse point or not a
+// directory, a root on a volume without persistent ACLs, a root with a parent
+// that is a reparse point, and a subdirectory that is a reparse point. An
+// existing root with an untrusted owner or DACL is repaired through a handle
+// that doesn't follow reparse points, and a subdirectory with an untrusted
+// owner or ACE is reset to inherit from the root. An existing parent of the
+// root that untrusted principals can replace is reported in the warnings.
 func PrepareRoot(root string, subdirs []string) (RootReport, error) {
 	var r RootReport
 	for _, name := range subdirs {
@@ -152,11 +172,13 @@ func PrepareRoot(root string, subdirs []string) (RootReport, error) {
 		return r, err
 	}
 	if firstMissing < len(dirs) {
-		if err := os.MkdirAll(parent, 0774); err != nil {
-			return r, err
-		}
 		if err := runWithPrivileges(func() error {
 			for _, dir := range dirs[firstMissing:] {
+				// A parent that appeared since checkExistingAncestors is
+				// kept and checked like any other.
+				if _, err := createProtectedDir(dir); err != nil {
+					return fmt.Errorf("creating %q, a parent of the googet root: %w", dir, err)
+				}
 				risks, err := checkAncestor(dir)
 				if err != nil {
 					return err
@@ -170,21 +192,22 @@ func PrepareRoot(root string, subdirs []string) (RootReport, error) {
 			return r, err
 		}
 	}
-	if r.Created, err = createRoot(root); err != nil {
+	if r.Created, err = createProtectedDir(root); err != nil {
 		return r, fmt.Errorf("creating the googet root %q: %w", root, err)
 	}
 	err = runWithPrivileges(func() error { return secureRoot(root, subdirs, &r) })
 	return r, err
 }
 
-// createRoot creates the root with rootSDDL. It reports false if something
-// already exists at the root's path.
-func createRoot(root string) (bool, error) {
+// createProtectedDir creates the directory path with rootSDDL, so that only
+// Administrators and SYSTEM can change, rename or delete it from the moment it
+// exists. It reports false if something already exists at path.
+func createProtectedDir(path string) (bool, error) {
 	sd, err := windows.SecurityDescriptorFromString(rootSDDL)
 	if err != nil {
 		return false, err
 	}
-	p, err := windows.UTF16PtrFromString(root)
+	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return false, err
 	}
@@ -205,7 +228,7 @@ func secureRoot(root string, subdirs []string, r *RootReport) error {
 		return openError("the googet root", root, err)
 	}
 	defer windows.CloseHandle(h)
-	isDir, isLink, err := fileType(h)
+	isDir, isLink, err := dirOrAnyReparse(h)
 	if err != nil {
 		return fmt.Errorf("reading the attributes of the googet root %q: %w", root, err)
 	}
@@ -219,7 +242,7 @@ func secureRoot(root string, subdirs []string, r *RootReport) error {
 	if err != nil {
 		return fmt.Errorf("reading the permissions of the googet root %q: %w", root, err)
 	}
-	if plan := classifyRoot(s, trustedOwner); plan.needed() {
+	if plan := classifyRoot(s); plan.needed() {
 		if err := repairRoot(h, plan); err != nil {
 			return fmt.Errorf("resetting the permissions of the googet root %q: %w; run googet as an administrator or SYSTEM, or remove the root and run googet again", root, err)
 		}
@@ -229,7 +252,7 @@ func secureRoot(root string, subdirs []string, r *RootReport) error {
 		if err != nil {
 			return fmt.Errorf("reading back the permissions of the googet root %q: %w", root, err)
 		}
-		if classifyRoot(s, trustedOwner).needed() {
+		if classifyRoot(s).needed() {
 			return fmt.Errorf("the permissions of the googet root %q are still not the expected ones after the repair; remove the root and run googet again", root)
 		}
 	}
@@ -269,12 +292,14 @@ func repairRoot(h windows.Handle, plan rootPlan) error {
 	return writeSecurity(h, info, owner, dacl)
 }
 
-// secureSubdir removes path if it is a reparse point, and resets its owner and
-// DACL to inherit from the root if they aren't trusted. A missing path is
-// left alone. Normal subdirectories are opened with rootAccess, omitting
-// windows.DELETE so another process holding a non-FILE_SHARE_DELETE handle
-// (such as a working directory or enumeration handle) doesn't cause
-// ERROR_SHARING_VIOLATION.
+// secureSubdir refuses path if it is a reparse point, and resets its owner
+// and DACL to inherit from the root if they aren't trusted. A missing path is
+// left alone. A reparse point is neither followed nor removed, so its target
+// and the repos or cache files it points to stay as they are until an
+// administrator decides what to do with them. Subdirectories are opened with
+// rootAccess, omitting windows.DELETE so another process holding a
+// non-FILE_SHARE_DELETE handle (such as a working directory or enumeration
+// handle) doesn't cause ERROR_SHARING_VIOLATION.
 func secureSubdir(path string, r *RootReport) error {
 	h, err := openNoFollow(path, rootAccess, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE)
 	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
@@ -283,25 +308,14 @@ func secureSubdir(path string, r *RootReport) error {
 	if err != nil {
 		return openError("the googet directory", path, err)
 	}
-	isDir, isLink, err := fileType(h)
+	defer windows.CloseHandle(h)
+	isDir, isLink, err := dirOrAnyReparse(h)
 	if err != nil {
-		windows.CloseHandle(h)
 		return fmt.Errorf("reading the attributes of %q: %w", path, err)
 	}
 	if isLink {
-		// Close h before reopening with windows.DELETE because h omits
-		// FILE_SHARE_DELETE and would otherwise cause ERROR_SHARING_VIOLATION.
-		windows.CloseHandle(h)
-		removed, err := removeSubdirLink(path)
-		if err != nil {
-			return err
-		}
-		if removed {
-			r.RemovedLinks = append(r.RemovedLinks, path)
-		}
-		return nil
+		return fmt.Errorf("%q is a junction, symbolic link or other reparse point; replace it with a directory, or remove it, and run googet again", path)
 	}
-	defer windows.CloseHandle(h)
 	if !isDir {
 		return fmt.Errorf("%q isn't a directory; remove it and run googet again", path)
 	}
@@ -309,7 +323,7 @@ func secureSubdir(path string, r *RootReport) error {
 	if err != nil {
 		return fmt.Errorf("reading the permissions of %q: %w", path, err)
 	}
-	if !subdirNeedsReset(s, trustedOwner) {
+	if !subdirNeedsReset(s) {
 		return nil
 	}
 	if err := resetSubdir(h); err != nil {
@@ -319,50 +333,10 @@ func secureSubdir(path string, r *RootReport) error {
 	if s, err = readState(h); err != nil {
 		return fmt.Errorf("reading back the permissions of %q: %w", path, err)
 	}
-	if subdirNeedsReset(s, trustedOwner) || !inheritsCanonical(s) {
+	if subdirNeedsReset(s) || !inheritsCanonical(s) {
 		return fmt.Errorf("the permissions of %q are still not the expected ones after the repair; remove it and run googet again", path)
 	}
 	return nil
-}
-
-// removeSubdirLink reopens path for deletion without following reparse points,
-// verifies that it is still a reparse point, and removes the link itself. It
-// reports whether a link was removed.
-func removeSubdirLink(path string) (bool, error) {
-	h, err := openNoFollow(path, linkDeleteAccess, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE)
-	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
-		return false, nil
-	}
-	if err != nil {
-		return false, openError("the link", path, err)
-	}
-	defer windows.CloseHandle(h)
-	attrs, err := fileAttributes(h)
-	if err != nil {
-		return false, fmt.Errorf("reading the attributes of %q: %w", path, err)
-	}
-	if attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-		return false, fmt.Errorf("%q changed before the link could be removed; run googet again", path)
-	}
-	// FileDispositionInfo returns ERROR_ACCESS_DENIED on a read-only file
-	// reparse point, so clear FILE_ATTRIBUTE_READONLY on the link handle first.
-	if attrs&windows.FILE_ATTRIBUTE_READONLY != 0 {
-		newAttrs := attrs & settableFileAttrs &^ windows.FILE_ATTRIBUTE_READONLY
-		if newAttrs == 0 {
-			newAttrs = windows.FILE_ATTRIBUTE_NORMAL
-		}
-		basic := fileBasicInfo{FileAttributes: newAttrs}
-		if err := windows.SetFileInformationByHandle(h, windows.FileBasicInfo, (*byte)(unsafe.Pointer(&basic)), uint32(unsafe.Sizeof(basic))); err != nil {
-			return false, fmt.Errorf("clearing the read-only attribute on the link %q: %w; remove it and run googet again", path, err)
-		}
-	}
-	// The handle is the reparse point itself, so this removes the link and
-	// never its target.
-	info := fileDispositionInfo{DeleteFile: true}
-	if err := windows.SetFileInformationByHandle(h, windows.FileDispositionInfo, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
-		return false, fmt.Errorf("removing the link %q: %w; remove it and run googet again", path, err)
-	}
-	return true, nil
 }
 
 // resetSubdir sets the owner to Administrators and replaces the DACL with an
@@ -466,7 +440,7 @@ func checkAncestorIfExists(dir string) ([]string, bool, error) {
 		return nil, false, openError("the parent directory", dir, err)
 	}
 	defer windows.CloseHandle(h)
-	isDir, isLink, err := fileType(h)
+	isDir, isLink, err := dirOrAnyReparse(h)
 	if err != nil {
 		return nil, true, fmt.Errorf("reading the attributes of %q: %w", dir, err)
 	}
@@ -480,7 +454,7 @@ func checkAncestorIfExists(dir string) ([]string, bool, error) {
 	if err != nil {
 		return nil, true, fmt.Errorf("reading the permissions of %q: %w", dir, err)
 	}
-	return ancestorRisks(s, trustedOwner), true, nil
+	return ancestorRisks(s), true, nil
 }
 
 func openError(what, path string, err error) error {
@@ -508,9 +482,11 @@ func fileAttributes(h windows.Handle) (uint32, error) {
 	return info.FileAttributes, nil
 }
 
-// fileType reports whether the open file h is a directory and whether it is
-// a reparse point.
-func fileType(h windows.Handle) (isDir, isLink bool, err error) {
+// dirOrAnyReparse reports whether the open handle h is a directory and whether
+// it has the reparse-point attribute set. PrepareRoot rejects any reparse
+// point on the root, its ancestors, and its subdirectories rather than
+// following or rewriting permissions through one.
+func dirOrAnyReparse(h windows.Handle) (isDir, isReparse bool, err error) {
 	attrs, err := fileAttributes(h)
 	if err != nil {
 		return false, false, err
@@ -568,84 +544,6 @@ func stateOf(sd *windows.SECURITY_DESCRIPTOR) (aclState, error) {
 		s.ACEs = append(s.ACEs, a)
 	}
 	return s, nil
-}
-
-var trustedOwners struct {
-	once sync.Once
-	sids map[string]bool
-}
-
-// trustedOwner reports whether sid may own the root: Administrators, SYSTEM,
-// TrustedInstaller, the user of the process token, or a direct member of the
-// local Administrators group. An owner that can't be confirmed, for example a
-// member through a domain group, is reset to Administrators, which is
-// harmless.
-func trustedOwner(sid string) bool {
-	if trustedSIDs[sid] {
-		return true
-	}
-	trustedOwners.once.Do(func() {
-		trustedOwners.sids = make(map[string]bool)
-		if u, err := windows.GetCurrentProcessToken().GetTokenUser(); err == nil {
-			trustedOwners.sids[u.User.Sid.String()] = true
-		}
-		if members, err := localAdministrators(); err == nil {
-			for _, m := range members {
-				trustedOwners.sids[m] = true
-			}
-		}
-	})
-	return trustedOwners.sids[sid]
-}
-
-// localAdministrators returns the SIDs of the direct members of the local
-// Administrators group. The group is looked up by its SID; its name, which is
-// localized, is only passed back to NetLocalGroupGetMembers.
-func localAdministrators() ([]string, error) {
-	if err := procNetLocalGroupGetMembers.Find(); err != nil {
-		return nil, err
-	}
-	ba, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
-	if err != nil {
-		return nil, err
-	}
-	name, _, _, err := ba.LookupAccount("")
-	if err != nil {
-		return nil, err
-	}
-	group, err := windows.UTF16PtrFromString(name)
-	if err != nil {
-		return nil, err
-	}
-	var sids []string
-	var resume uintptr
-	for {
-		var buf *byte
-		var read, total uint32
-		r1, _, _ := procNetLocalGroupGetMembers.Call(
-			0,
-			uintptr(unsafe.Pointer(group)),
-			0, // LOCALGROUP_MEMBERS_INFO_0, which holds only the SID.
-			uintptr(unsafe.Pointer(&buf)),
-			maxPreferredLength,
-			uintptr(unsafe.Pointer(&read)),
-			uintptr(unsafe.Pointer(&total)),
-			uintptr(unsafe.Pointer(&resume)),
-		)
-		status := windows.Errno(r1)
-		if status != 0 && status != windows.ERROR_MORE_DATA {
-			return nil, fmt.Errorf("NetLocalGroupGetMembers: %w", status)
-		}
-		if buf != nil {
-			for _, sid := range unsafe.Slice((**windows.SID)(unsafe.Pointer(buf)), read) {
-				sids = append(sids, sid.String())
-			}
-			windows.NetApiBufferFree(buf)
-		}
-		if status == 0 {
-			return sids, nil
-		}
-	}
 }
 
 // withPrivileges runs f with repairPrivileges enabled. It enables them on a

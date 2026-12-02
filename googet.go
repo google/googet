@@ -64,6 +64,9 @@ var (
 	// obtainLock takes the googet lock file. It is a variable so that tests
 	// can replace it.
 	obtainLock = system.ObtainLock
+	// setDefaultOwner makes Administrators the owner of everything googet
+	// creates from then on. It is a variable so that tests can replace it.
+	setDefaultOwner = system.SetDefaultOwnerAdministrators
 	// prepareRoot creates or checks the googet root. It is a variable so that
 	// tests can replace it.
 	prepareRoot = system.PrepareRoot
@@ -162,6 +165,15 @@ func run(ctx context.Context) int {
 		logger.Errorf("Failed admin check: %v", err)
 		return 1
 	}
+	// The root and entry checks only trust Administrators, SYSTEM and
+	// TrustedInstaller as owners, so everything googet creates, including the
+	// root, its files and the files of installers it runs, must be owned by
+	// Administrators even where new objects default to the user's ownership.
+	ownerWarning, err := setDefaultOwner()
+	if err != nil {
+		logger.Errorf("Unable to prepare the googet root: %v", err)
+		return 1
+	}
 	// The root is created only after the admin check, so an unelevated run
 	// never creates it. system.IsAdmin always returns nil on Linux and macOS,
 	// so there this holds only for the commands that skip the admin check
@@ -202,6 +214,9 @@ func run(ctx context.Context) int {
 	defer logger.Close()
 	if rootReport.Changed() {
 		logger.Warningf("Reset the permissions of the googet root %q: %s", *rootDir, rootReport.Summary())
+	}
+	if ownerWarning != "" {
+		logger.Warning(ownerWarning)
 	}
 	for _, w := range rootReport.Warnings {
 		logger.Warning(w)

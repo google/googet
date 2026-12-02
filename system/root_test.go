@@ -14,6 +14,8 @@ limitations under the License.
 package system
 
 import (
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -23,7 +25,6 @@ const (
 	sidEveryone           = "S-1-1-0"
 	sidAuthenticatedUsers = "S-1-5-11"
 	sidInteractive        = "S-1-5-4"
-	sidCreatorOwner       = "S-1-3-0"
 	sidTestUser           = "S-1-5-21-1-2-3-1001"
 	sidTestAdmin          = "S-1-5-21-1-2-3-500"
 
@@ -37,10 +38,6 @@ const (
 	genericRead          = 0x80000000
 	aceTypeObject        = aceTypeAccessAllowedObject
 )
-
-func testTrustedOwner(sid string) bool {
-	return trustedSIDs[sid] || sid == sidTestAdmin
-}
 
 func allow(flags uint8, mask uint32, sid string) aceInfo {
 	return aceInfo{Type: aceTypeAccessAllowed, Flags: flags, Mask: mask, SID: sid}
@@ -62,8 +59,13 @@ func TestClassifyRoot(t *testing.T) {
 			s:    canonical,
 		},
 		{
-			desc: "canonical in another order owned by a local administrator",
-			s:    aclState{OwnerSID: sidTestAdmin, Protected: true, ACEs: []aceInfo{canonicalACEs[2], canonicalACEs[1], canonicalACEs[0]}},
+			desc: "canonical in another order",
+			s:    aclState{OwnerSID: sidAdministrators, Protected: true, ACEs: []aceInfo{canonicalACEs[2], canonicalACEs[1], canonicalACEs[0]}},
+		},
+		{
+			desc: "local administrator owner",
+			s:    aclState{OwnerSID: sidTestAdmin, Protected: true, ACEs: withACEs()},
+			want: rootPlan{ResetOwner: true},
 		},
 		{
 			desc: "trusted SID with any access",
@@ -126,6 +128,10 @@ func TestClassifyRoot(t *testing.T) {
 			desc: "generic read",
 			s:    aclState{OwnerSID: sidAdministrators, Protected: true, ACEs: withACEs(allow(oici, genericRead, sidUsers))},
 			want: rootPlan{ReplaceDACL: true, DACL: canonicalACEs},
+		},
+		{
+			desc: "inherit-only generic read and execute kept",
+			s:    aclState{OwnerSID: sidAdministrators, Protected: true, ACEs: withACEs(allow(oici|aceFlagInheritOnly, genericRead|accessGenericExecute, sidTestAdmin))},
 		},
 		{
 			desc: "inherit-only grant",
@@ -264,7 +270,7 @@ func TestClassifyRoot(t *testing.T) {
 		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
-			got := classifyRoot(tc.s, testTrustedOwner)
+			got := classifyRoot(tc.s)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("classifyRoot() mismatch (-want +got):\n%s", diff)
 			}
@@ -273,7 +279,7 @@ func TestClassifyRoot(t *testing.T) {
 			}
 			// A repaired descriptor must be trusted.
 			repaired := aclState{OwnerSID: sidAdministrators, Protected: true, ACEs: got.DACL}
-			if again := classifyRoot(repaired, testTrustedOwner); again.needed() {
+			if again := classifyRoot(repaired); again.needed() {
 				t.Errorf("classifyRoot(repaired) = %+v, want nothing to do", again)
 			}
 		})
@@ -284,7 +290,7 @@ func TestClassifyRootRejectsEveryNonReadBit(t *testing.T) {
 	for bit := uint(0); bit < 32; bit++ {
 		mask := uint32(1) << bit
 		s := aclState{OwnerSID: sidAdministrators, Protected: true, ACEs: withACEs(allow(oici, mask, sidUsers))}
-		got := classifyRoot(s, testTrustedOwner)
+		got := classifyRoot(s)
 		wantReplace := mask&^readMask != 0
 		if got.ReplaceDACL != wantReplace {
 			t.Errorf("bit %d (%#x): ReplaceDACL = %v, want %v", bit, mask, got.ReplaceDACL, wantReplace)
@@ -307,17 +313,19 @@ func TestSubdirNeedsReset(t *testing.T) {
 		want bool
 	}{
 		{desc: "inherits the root", s: aclState{OwnerSID: sidAdministrators, ACEs: inherited(canonicalACEs)}},
-		{desc: "owned by a local administrator", s: aclState{OwnerSID: sidTestAdmin, ACEs: inherited(canonicalACEs)}},
+		{desc: "owned by a local administrator", s: aclState{OwnerSID: sidTestAdmin, ACEs: inherited(canonicalACEs)}, want: true},
 		{desc: "protected with trusted ACEs", s: aclState{OwnerSID: sidAdministrators, Protected: true, ACEs: canonicalACEs}},
 		{desc: "untrusted owner", s: aclState{OwnerSID: sidTestUser, ACEs: inherited(canonicalACEs)}, want: true},
 		{desc: "NULL DACL", s: aclState{OwnerSID: sidAdministrators, NullDACL: true}, want: true},
 		{desc: "explicit Users write", s: aclState{OwnerSID: sidAdministrators, ACEs: append([]aceInfo{allow(oici, maskModify, sidUsers)}, inherited(canonicalACEs)...)}, want: true},
 		{desc: "inherited Users write", s: aclState{OwnerSID: sidAdministrators, ACEs: inherited(withACEs(allow(aceFlagContainerInherit, 0x116, sidUsers)))}, want: true},
-		{desc: "deny ACE", s: aclState{OwnerSID: sidAdministrators, ACEs: append([]aceInfo{{Type: aceTypeAccessDenied, Mask: readMask, SID: sidUsers}}, inherited(canonicalACEs)...)}, want: true},
-		{desc: "OWNER RIGHTS read-only", s: aclState{OwnerSID: sidAdministrators, ACEs: append([]aceInfo{allow(oici, readMask, sidOwnerRights)}, inherited(canonicalACEs)...)}, want: true},
+		{desc: "deny ACE only removes access", s: aclState{OwnerSID: sidAdministrators, ACEs: append([]aceInfo{{Type: aceTypeAccessDenied, Mask: accessFileAllAccess, SID: sidUsers}}, inherited(canonicalACEs)...)}},
+		{desc: "OWNER RIGHTS with a trusted owner", s: aclState{OwnerSID: sidAdministrators, ACEs: append([]aceInfo{allow(oici, accessFileAllAccess, sidOwnerRights)}, inherited(canonicalACEs)...)}},
+		{desc: "inherit-only Users write", s: aclState{OwnerSID: sidAdministrators, ACEs: append([]aceInfo{allow(oici|aceFlagInheritOnly, maskModify, sidUsers)}, inherited(canonicalACEs)...)}, want: true},
+		{desc: "inherit-only CREATOR OWNER", s: aclState{OwnerSID: sidAdministrators, ACEs: append([]aceInfo{allow(oici|aceFlagInheritOnly, accessGenericAll, sidCreatorOwner)}, inherited(canonicalACEs)...)}},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
-			if got := subdirNeedsReset(tc.s, testTrustedOwner); got != tc.want {
+			if got := subdirNeedsReset(tc.s); got != tc.want {
 				t.Errorf("subdirNeedsReset() = %v, want %v", got, tc.want)
 			}
 		})
@@ -374,6 +382,7 @@ func TestAncestorRisks(t *testing.T) {
 		{
 			desc: "local administrator owner with full control",
 			s:    aclState{OwnerSID: sidTestAdmin, ACEs: []aceInfo{allow(oici, accessFileAllAccess, sidTestAdmin)}},
+			want: []string{"owner " + sidTestAdmin, sidTestAdmin},
 		},
 		{
 			desc: "OWNER RIGHTS with a trusted owner",
@@ -407,7 +416,7 @@ func TestAncestorRisks(t *testing.T) {
 		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
-			got := ancestorRisks(tc.s, testTrustedOwner)
+			got := ancestorRisks(tc.s)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("ancestorRisks() mismatch (-want +got):\n%s", diff)
 			}
@@ -446,7 +455,7 @@ func TestRootReportChanged(t *testing.T) {
 		{r: RootReport{}, want: false},
 		{r: RootReport{Created: true, Warnings: []string{"w"}}, want: false},
 		{r: RootReport{OwnerReset: true}, want: true, wantSummary: "set the owner to Administrators"},
-		{r: RootReport{DACLReplaced: true, RemovedLinks: []string{`C:\r\repos`}}, want: true, wantSummary: `replaced the access list; removed links ["C:\\r\\repos"]`},
+		{r: RootReport{DACLReplaced: true}, want: true, wantSummary: "replaced the access list"},
 		{r: RootReport{RepairedSubdirs: []string{`C:\r\cache`}}, want: true, wantSummary: `reset the permissions of ["C:\\r\\cache"]`},
 	} {
 		if got := tc.r.Changed(); got != tc.want {
@@ -455,5 +464,41 @@ func TestRootReportChanged(t *testing.T) {
 		if got := tc.r.Summary(); got != tc.wantSummary {
 			t.Errorf("%+v.Summary() = %q, want %q", tc.r, got, tc.wantSummary)
 		}
+	}
+}
+
+func TestDefaultOwnerResult(t *testing.T) {
+	setErr := errors.New("set failed")
+	for _, tc := range []struct {
+		desc        string
+		setErr      error
+		current     string
+		currentErr  error
+		wantWarning bool
+		wantErr     string
+	}{
+		{desc: "set worked", current: sidTestUser},
+		{desc: "SYSTEM kept", setErr: setErr, current: sidSystem, wantWarning: true},
+		{desc: "Administrators kept", setErr: setErr, current: sidAdministrators, wantWarning: true},
+		{desc: "TrustedInstaller kept", setErr: setErr, current: sidTrustedInstaller, wantWarning: true},
+		{desc: "user kept", setErr: setErr, current: sidTestUser, wantErr: "isn't Administrators, SYSTEM or TrustedInstaller"},
+		{desc: "local administrator kept", setErr: setErr, current: sidTestAdmin, wantErr: "isn't Administrators, SYSTEM or TrustedInstaller"},
+		{desc: "current owner unreadable", setErr: setErr, currentErr: errors.New("read failed"), wantErr: "read failed"},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			warning, err := defaultOwnerResult(tc.setErr, tc.current, tc.currentErr)
+			if (warning != "") != tc.wantWarning {
+				t.Errorf("defaultOwnerResult() warning = %q, want a warning: %v", warning, tc.wantWarning)
+			}
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Errorf("defaultOwnerResult() error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) || !strings.Contains(err.Error(), "set failed") {
+				t.Errorf("defaultOwnerResult() error = %v, want it to contain %q and the set error", err, tc.wantErr)
+			}
+		})
 	}
 }

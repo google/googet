@@ -32,11 +32,13 @@ const (
 	sidTrustedInstaller = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
 	sidUsers            = "S-1-5-32-545"
 	sidOwnerRights      = "S-1-3-4"
+	sidCreatorOwner     = "S-1-3-0"
+	sidCreatorGroup     = "S-1-3-1"
 )
 
 // readMask is the most access that a SID outside trustedSIDs may hold on the
-// root: read data, read attributes and extended attributes, list, traverse,
-// read permissions and synchronize.
+// root or an entry in it: read data, read attributes and extended attributes,
+// list, traverse, read permissions and synchronize.
 const readMask uint32 = 0x1200a9
 
 // ACE types, ACE flags and access rights from the Windows SDK.
@@ -44,9 +46,11 @@ const (
 	aceTypeAccessAllowed               = 0x0
 	aceTypeAccessDenied                = 0x1
 	aceTypeAccessAllowedObject         = 0x5
+	aceTypeAccessDeniedObject          = 0x6
 	aceTypeAccessAllowedCallback       = 0x9
 	aceTypeAccessDeniedCallback        = 0xa
 	aceTypeAccessAllowedCallbackObject = 0xb
+	aceTypeAccessDeniedCallbackObject  = 0xc
 
 	aceFlagObjectInherit      = 0x1
 	aceFlagContainerInherit   = 0x2
@@ -61,17 +65,60 @@ const (
 	accessWriteDAC        uint32 = 0x40000
 	accessWriteOwner      uint32 = 0x80000
 	accessGenericAll      uint32 = 0x10000000
+	accessGenericExecute  uint32 = 0x20000000
+	accessGenericRead     uint32 = 0x80000000
 
 	// accessAncestorRisk is the access on a parent of the root that lets its
 	// holder replace the parent, and so the path to the root.
 	accessAncestorRisk = accessDelete | accessFileDeleteChild | accessWriteDAC | accessWriteOwner | accessGenericAll
 )
 
-// trustedSIDs may hold any access on the root.
+// trustedSIDs may own the root and the entries in it, and may hold any access
+// on them.
 var trustedSIDs = map[string]bool{
 	sidAdministrators:   true,
 	sidSystem:           true,
 	sidTrustedInstaller: true,
+}
+
+// isTrustedOwner reports whether sid may own the root or an entry in it:
+// Administrators, SYSTEM or TrustedInstaller. googet sets its default owner
+// to Administrators before it creates anything in the root, so the files it
+// creates pass this check.
+func isTrustedOwner(sid string) bool {
+	return trustedSIDs[sid]
+}
+
+// defaultOwnerResult decides what SetDefaultOwnerAdministrators returns when
+// the process token couldn't take Administrators as its default owner:
+// setErr is that error, and current is the default owner the token keeps, or
+// currentErr the error reading it. If current is already a trusted owner,
+// such as SYSTEM, the files googet creates still pass the root and entry
+// checks, so it returns only a warning. Otherwise googet must not continue.
+func defaultOwnerResult(setErr error, current string, currentErr error) (warning string, err error) {
+	if setErr == nil {
+		return "", nil
+	}
+	if currentErr != nil {
+		return "", fmt.Errorf("making Administrators the default owner of new files: %v; reading the current default owner: %v", setErr, currentErr)
+	}
+	if isTrustedOwner(current) {
+		return fmt.Sprintf("Couldn't make Administrators the default owner of new files (%v); they keep the default owner %s, which googet trusts", setErr, current), nil
+	}
+	return "", fmt.Errorf("making Administrators the default owner of new files: %v; the current default owner %s isn't Administrators, SYSTEM or TrustedInstaller, so googet's own files would fail its checks", setErr, sidName(current))
+}
+
+// readOnlyACE reports whether the allow ACE a gives its SID at most read
+// access: its mask is within readMask or, for an inherit-only ACE, within
+// readMask plus GENERIC_READ and GENERIC_EXECUTE, which Windows maps to read
+// access when the ACE is inherited. The root and entry checks both use it,
+// and testdata/root_trust_cases.txt pins its verdicts.
+func readOnlyACE(a aceInfo) bool {
+	allowed := readMask
+	if a.Flags&aceFlagInheritOnly != 0 {
+		allowed |= accessGenericRead | accessGenericExecute
+	}
+	return a.Mask&^allowed == 0
 }
 
 // canonicalACEs is the DACL of rootSDDL.
@@ -113,14 +160,15 @@ func (p rootPlan) needed() bool {
 }
 
 // classifyRoot decides whether the root's descriptor s is trusted and, if
-// not, how to repair it. It is trusted when its owner is trusted, its DACL is
-// present, not NULL and protected, it contains canonicalACEs, and all of its
-// ACEs are plain allow ACEs where only trustedSIDs hold more than readMask.
-// The repaired DACL is canonicalACEs followed by the read-only allow ACEs of
-// s, made explicit.
-func classifyRoot(s aclState, trustedOwner func(sid string) bool) rootPlan {
+// not, how to repair it. It is trusted when isTrustedOwner accepts its owner,
+// its DACL is present, not NULL and protected, it contains canonicalACEs, and
+// all of its ACEs are plain allow ACEs where only trustedSIDs hold more than
+// readOnlyACE allows. Unlike an entry, the root may not hold deny ACEs, so a
+// deny left behind by an interrupted install is removed. The repaired DACL is
+// canonicalACEs followed by the read-only allow ACEs of s, made explicit.
+func classifyRoot(s aclState) rootPlan {
 	var p rootPlan
-	p.ResetOwner = !trustedOwner(s.OwnerSID)
+	p.ResetOwner = !isTrustedOwner(s.OwnerSID)
 	if !rootDACLTrusted(s) {
 		p.ReplaceDACL = true
 		p.DACL = repairedDACL(s)
@@ -136,7 +184,7 @@ func rootDACLTrusted(s aclState) bool {
 		if a.Type != aceTypeAccessAllowed || a.Flags&^aceFlagsInheritance != 0 || isCreatorAuthoritySID(a.SID) {
 			return false
 		}
-		if !trustedSIDs[a.SID] && a.Mask&^readMask != 0 {
+		if !trustedSIDs[a.SID] && !readOnlyACE(a) {
 			return false
 		}
 	}
@@ -161,7 +209,7 @@ func repairedDACL(s aclState) []aceInfo {
 		return dacl
 	}
 	for _, a := range s.ACEs {
-		if a.Type != aceTypeAccessAllowed || a.SID == "" || isCreatorAuthoritySID(a.SID) || a.Mask == 0 || a.Mask&^readMask != 0 {
+		if a.Type != aceTypeAccessAllowed || a.SID == "" || isCreatorAuthoritySID(a.SID) || a.Mask == 0 || !readOnlyACE(a) {
 			continue
 		}
 		a.Flags &= aceFlagsInheritance
@@ -180,22 +228,44 @@ func repairedDACL(s aclState) []aceInfo {
 }
 
 // subdirNeedsReset reports whether a directory under the root must be reset
-// to inherit only from the root: its owner isn't trusted, its DACL is NULL,
-// or any ACE, explicit or inherited, isn't a plain allow ACE where only
-// trustedSIDs hold more than readMask.
-func subdirNeedsReset(s aclState, trustedOwner func(sid string) bool) bool {
-	if !trustedOwner(s.OwnerSID) || s.NullDACL {
-		return true
+// to inherit only from the root: isTrustedOwner rejects its owner, or
+// entryWriters finds someone else who can change it.
+func subdirNeedsReset(s aclState) bool {
+	return !isTrustedOwner(s.OwnerSID) || len(entryWriters(s, true)) > 0
+}
+
+// entryWriters lists who, other than trusted principals, the DACL of an entry
+// in the root with descriptor s lets change it: "everyone" for a NULL DACL,
+// and each SID with an allow ACE, explicit or inherited, that readOnlyACE
+// rejects. Deny ACEs only remove access and are ignored. ACEs that only apply
+// to children are ignored on a file; on a directory they count, unless they
+// are for CREATOR OWNER or CREATOR GROUP. OWNER RIGHTS counts only when
+// isTrustedOwner rejects the owner.
+func entryWriters(s aclState, isDir bool) []string {
+	if s.NullDACL {
+		return []string{"everyone"}
 	}
+	ownerTrusted := isTrustedOwner(s.OwnerSID)
+	var sids []string
 	for _, a := range s.ACEs {
-		if a.Type != aceTypeAccessAllowed || isCreatorAuthoritySID(a.SID) {
-			return true
+		switch a.Type {
+		case aceTypeAccessDenied, aceTypeAccessDeniedCallback, aceTypeAccessDeniedObject, aceTypeAccessDeniedCallbackObject:
+			continue
 		}
-		if !trustedSIDs[a.SID] && a.Mask&^readMask != 0 {
-			return true
+		if a.Flags&aceFlagInheritOnly != 0 && (!isDir || a.SID == sidCreatorOwner || a.SID == sidCreatorGroup) {
+			continue
+		}
+		if readOnlyACE(a) {
+			continue
+		}
+		if a.SID != "" && (trustedSIDs[a.SID] || (a.SID == sidOwnerRights && ownerTrusted)) {
+			continue
+		}
+		if r := sidName(a.SID); !slices.Contains(sids, r) {
+			sids = append(sids, r)
 		}
 	}
-	return false
+	return sids
 }
 
 // inheritsCanonical reports whether s holds canonicalACEs as inherited ACEs,
@@ -214,12 +284,12 @@ func inheritsCanonical(s aclState) bool {
 }
 
 // ancestorRisks lists who, other than trusted principals, can replace a
-// parent of the root with descriptor s: an untrusted owner, everyone for a
-// NULL DACL, and SIDs with an allow ACE that applies to the parent itself
-// and grants delete, delete child, write DAC or write owner.
-func ancestorRisks(s aclState, trusted func(sid string) bool) []string {
+// parent of the root with descriptor s: an owner that isTrustedOwner rejects,
+// everyone for a NULL DACL, and SIDs with an allow ACE that applies to the
+// parent itself and grants delete, delete child, write DAC or write owner.
+func ancestorRisks(s aclState) []string {
 	var risks []string
-	ownerTrusted := trusted(s.OwnerSID)
+	ownerTrusted := isTrustedOwner(s.OwnerSID)
 	if !ownerTrusted {
 		risks = append(risks, "owner "+sidName(s.OwnerSID))
 	}
@@ -235,7 +305,7 @@ func ancestorRisks(s aclState, trusted func(sid string) bool) []string {
 		if a.Flags&aceFlagInheritOnly != 0 || a.Mask&accessAncestorRisk == 0 {
 			continue
 		}
-		if trusted(a.SID) || (a.SID == sidOwnerRights && ownerTrusted) {
+		if trustedSIDs[a.SID] || (a.SID == sidOwnerRights && ownerTrusted) {
 			continue
 		}
 		r := sidName(a.SID)
@@ -314,9 +384,6 @@ type RootReport struct {
 	OwnerReset bool
 	// DACLReplaced is set when the root's DACL was replaced.
 	DACLReplaced bool
-	// RemovedLinks lists the junctions, symbolic links and other reparse
-	// points that were removed from the root's subdirectory paths.
-	RemovedLinks []string
 	// RepairedSubdirs lists the subdirectories whose owner and DACL were
 	// reset to inherit from the root.
 	RepairedSubdirs []string
@@ -327,7 +394,7 @@ type RootReport struct {
 // Changed reports whether PrepareRoot changed an existing root. Creating a
 // new root isn't a change.
 func (r RootReport) Changed() bool {
-	return r.OwnerReset || r.DACLReplaced || len(r.RemovedLinks) > 0 || len(r.RepairedSubdirs) > 0
+	return r.OwnerReset || r.DACLReplaced || len(r.RepairedSubdirs) > 0
 }
 
 // Summary describes the changes that Changed reports.
@@ -338,9 +405,6 @@ func (r RootReport) Summary() string {
 	}
 	if r.DACLReplaced {
 		parts = append(parts, "replaced the access list")
-	}
-	if len(r.RemovedLinks) > 0 {
-		parts = append(parts, fmt.Sprintf("removed links %q", r.RemovedLinks))
 	}
 	if len(r.RepairedSubdirs) > 0 {
 		parts = append(parts, fmt.Sprintf("reset the permissions of %q", r.RepairedSubdirs))

@@ -50,7 +50,7 @@ func TestRunPrepareRootBeforeSettingsInitWindows(t *testing.T) {
 		if !strings.Contains(out, "reparse point") {
 			t.Errorf("output = %q, want reparse point error", out)
 		}
-		if strings.Contains(out, "panic") || strings.Contains(out, "Error unmarshalling conf file") {
+		if strings.Contains(out, "panic") || strings.Contains(out, "Unable to initialize settings") {
 			t.Errorf("output unexpectedly read googet.conf through junction:\n%s", out)
 		}
 	})
@@ -90,7 +90,7 @@ func TestRunPrepareRootBeforeSettingsInitWindows(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("exit code = %d, want 0; output:\n%s", code, out)
 		}
-		if strings.Contains(out, "panic") || strings.Contains(out, "Error unmarshalling conf file") {
+		if strings.Contains(out, "panic") || strings.Contains(out, "Unable to initialize settings") {
 			t.Errorf("output unexpectedly reported conf error:\n%s", out)
 		}
 	})

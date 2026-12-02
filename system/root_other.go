@@ -17,6 +17,11 @@ package system
 
 import "os"
 
+// SetDefaultOwnerAdministrators does nothing outside Windows.
+func SetDefaultOwnerAdministrators() (warning string, err error) {
+	return "", nil
+}
+
 // PrepareRoot creates the googet root if it doesn't exist. subdirs is unused
 // outside Windows, and PrepareRoot always returns an empty RootReport.
 func PrepareRoot(root string, subdirs []string) (RootReport, error) {
