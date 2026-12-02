@@ -14,7 +14,9 @@ limitations under the License.
 package cli
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"go/ast"
@@ -22,6 +24,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/google/subcommands"
@@ -465,6 +468,47 @@ type cmd struct{}
 			}
 			if got := refusalFirst(fd); got != tc.wantMsg {
 				t.Errorf("refusalFirst(%s) = %q, want %q", tc.desc, got, tc.wantMsg)
+			}
+		})
+	}
+}
+
+// TestReportUsage checks that ReportUsage prints the usage or error and
+// returns a usage error without running the command, including when it is
+// called for arguments that parse.
+func TestReportUsage(t *testing.T) {
+	for _, tc := range []struct {
+		desc    string
+		args    []string
+		known   bool
+		argsErr error
+		wantOut string
+	}{
+		{desc: "unknown command", args: []string{"nosuchcmd"}, wantOut: "Usage: googet"},
+		{desc: "no command", wantOut: "Usage: googet"},
+		{desc: "CheckArgs error", args: []string{"stub", "pkg", "-dry_run"}, known: true, argsErr: errors.New("misplaced flag"), wantOut: "stub: misplaced flag"},
+		{desc: "help flag", args: []string{"stub", "-h"}, known: true, wantOut: "stub [flags]"},
+		{desc: "unknown flag", args: []string{"stub", "-bogus"}, known: true, wantOut: "flag provided but not defined: -bogus"},
+		{desc: "arguments that parse", args: []string{"stub", "-dry_run", "pkg"}, known: true, wantOut: "stub: the arguments can't be used"},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			var out bytes.Buffer
+			cmdr := subcommands.NewCommander(flag.NewFlagSet("googet", flag.ContinueOnError), "googet")
+			cmdr.Output, cmdr.Error = io.Discard, &out
+			stub := &allowStubCmd{stubCmd{name: "stub"}}
+			cmdr.Register(stub, "")
+			var cmd subcommands.Command
+			if tc.known {
+				cmd = stub
+			}
+			if got := ReportUsage(cmdr, cmd, tc.args, tc.argsErr); got != subcommands.ExitUsageError {
+				t.Errorf("ReportUsage(%q) = %v, want %v", tc.args, got, subcommands.ExitUsageError)
+			}
+			if stub.reached {
+				t.Errorf("ReportUsage(%q) ran the command", tc.args)
+			}
+			if !strings.Contains(out.String(), tc.wantOut) {
+				t.Errorf("ReportUsage(%q) printed %q, want it to contain %q", tc.args, out.String(), tc.wantOut)
 			}
 		})
 	}

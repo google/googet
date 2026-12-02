@@ -130,17 +130,13 @@ func run(ctx context.Context) int {
 		return int(cmdr.Execute(ctx))
 	}
 
-	// Decide how to run before anything is touched. Usage-only runs never
-	// reach a command's Execute, so they need no root, admin check, lock or
-	// log; Execute prints the usage or the parse error.
+	// Decide how to run before anything is touched. Usage-only runs only
+	// print the usage or the error, so they need no root, admin check, lock
+	// or log. They never go through cmdr.Execute, so they can't run a
+	// command.
 	class, cmd, argsErr := cli.Classify(cmdr, flag.Args())
 	if class == cli.UsageOnly {
-		if argsErr != nil {
-			fmt.Fprintf(cmdr.Error, "%s: %v\n", cmdName, argsErr)
-			cmdr.ExplainCommand(cmdr.Error, cmd)
-			return int(subcommands.ExitUsageError)
-		}
-		return int(cmdr.Execute(ctx))
+		return int(cli.ReportUsage(cmdr, cmd, flag.Args(), argsErr))
 	}
 
 	if *rootDir == "" {

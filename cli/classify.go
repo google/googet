@@ -15,6 +15,8 @@ package cli
 
 import (
 	"context"
+	"flag"
+	"fmt"
 
 	"github.com/google/subcommands"
 )
@@ -135,6 +137,39 @@ func Classify(cmdr *subcommands.Commander, args []string) (Class, subcommands.Co
 		return UnelevatedRun, cmd, nil
 	}
 	return Privileged, cmd, nil
+}
+
+// ReportUsage prints the usage or error for a run that Classify classified as
+// UsageOnly, and returns subcommands.ExitUsageError. cmd and argsErr are what
+// Classify returned for args. It prints what Commander.Execute would: the
+// commander's usage for an unknown command, the command's usage after the
+// CheckArgs error, or the flag parse error and the command's usage. It never
+// calls the command's Execute, so a UsageOnly run can't run a command even if
+// Classify and the flag parse ever disagree.
+func ReportUsage(cmdr *subcommands.Commander, cmd subcommands.Command, args []string, argsErr error) subcommands.ExitStatus {
+	switch {
+	case cmd == nil:
+		cmdr.Explain(cmdr.Error)
+	case argsErr != nil:
+		fmt.Fprintf(cmdr.Error, "%s: %v\n", cmd.Name(), argsErr)
+		cmdr.ExplainCommand(cmdr.Error, cmd)
+	default:
+		f := flag.NewFlagSet(cmd.Name(), flag.ContinueOnError)
+		f.SetOutput(cmdr.Error)
+		f.Usage = func() { cmdr.ExplainCommand(cmdr.Error, cmd) }
+		cmd.SetFlags(f)
+		var rest []string
+		if len(args) > 0 {
+			rest = args[1:]
+		}
+		if err := f.Parse(rest); err == nil {
+			// Classify found a parse error that this parse doesn't, so the
+			// two disagree. Refuse rather than run the command.
+			fmt.Fprintf(cmdr.Error, "%s: the arguments can't be used\n", cmd.Name())
+			cmdr.ExplainCommand(cmdr.Error, cmd)
+		}
+	}
+	return subcommands.ExitUsageError
 }
 
 // RefuseUnlessAllowed reports whether a command's Execute must refuse to run

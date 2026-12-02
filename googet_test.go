@@ -15,12 +15,8 @@ package main
 
 import (
 	"bytes"
-	"context"
-	"errors"
-	"fmt"
 	"io/ioutil"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -111,213 +107,6 @@ func TestWantProgress(t *testing.T) {
 			}
 		})
 	}
-}
-
-// Environment variables that runGooget sets for the child process.
-const (
-	// runChildEnv, when set to "1", makes the test binary run googet's run()
-	// with its arguments instead of the tests. run() registers flags on
-	// flag.CommandLine and commands on subcommands.DefaultCommander, so each
-	// run needs a fresh process.
-	runChildEnv = "GOOGET_TEST_RUN_CHILD"
-	// childAdminEnv, when set to "1", makes the child's admin check pass.
-	// Otherwise the child behaves as an unelevated process.
-	childAdminEnv = "GOOGET_TEST_CHILD_ADMIN"
-	// childTraceEnv is a file path where the child appends one line per hook
-	// call ("isAdmin", "prepareRoot", "obtainLock").
-	childTraceEnv = "GOOGET_TEST_CHILD_TRACE"
-	// childPrepareModeEnv overrides prepareRoot in the child process:
-	// "fail" returns an error, "repaired" creates the root and returns a
-	// repair report with a warning, "repair_conf" replaces an unreadable
-	// googet.conf entry with a valid file, and "created" creates the root and
-	// returns Created with a warning.
-	childPrepareModeEnv = "GOOGET_TEST_CHILD_PREPARE_MODE"
-	// childOwnerModeEnv overrides setDefaultOwner in the child process:
-	// "fail" returns an error and "warn" returns a warning. Otherwise it
-	// succeeds without changing the process token.
-	childOwnerModeEnv = "GOOGET_TEST_CHILD_OWNER_MODE"
-)
-
-func TestMain(m *testing.M) {
-	if os.Getenv(runChildEnv) == "1" {
-		os.Exit(runChild())
-	}
-	os.Exit(m.Run())
-}
-
-func appendTrace(line string) {
-	p := os.Getenv(childTraceEnv)
-	if p == "" {
-		return
-	}
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	fmt.Fprintln(f, line)
-}
-
-// runChild runs run() in a child process started by runGooget. isAdmin fails
-// unless the parent allowed admin rights. obtainLock fails if the googet root
-// doesn't exist yet, because the root must be created, with its own mode,
-// before the lock file.
-func runChild() int {
-	if os.Getenv(childAdminEnv) == "1" {
-		isAdmin = func() error {
-			appendTrace("isAdmin")
-			return nil
-		}
-	} else {
-		isAdmin = func() error {
-			appendTrace("isAdmin")
-			return errors.New("test process is not elevated")
-		}
-	}
-	setDefaultOwner = func() (string, error) {
-		appendTrace("setDefaultOwner")
-		switch os.Getenv(childOwnerModeEnv) {
-		case "fail":
-			return "", errors.New("injected default owner failure")
-		case "warn":
-			return "injected default owner warning", nil
-		}
-		return "", nil
-	}
-	prepareRoot = func(root string, subdirs []string) (system.RootReport, error) {
-		appendTrace("prepareRoot:" + strings.Join(subdirs, ","))
-		switch os.Getenv(childPrepareModeEnv) {
-		case "fail":
-			return system.RootReport{}, errors.New("injected prepareRoot failure")
-		case "repaired":
-			if err := os.MkdirAll(root, 0774); err != nil {
-				return system.RootReport{}, err
-			}
-			return system.RootReport{
-				DACLReplaced: true,
-				Warnings:     []string{"parent directory warning"},
-			}, nil
-		case "repair_conf":
-			if err := os.MkdirAll(root, 0774); err != nil {
-				return system.RootReport{}, err
-			}
-			confPath := filepath.Join(root, "googet.conf")
-			if err := os.Remove(confPath); err != nil && !os.IsNotExist(err) {
-				return system.RootReport{}, err
-			}
-			if err := os.WriteFile(confPath, []byte("progress: false\n"), 0644); err != nil {
-				return system.RootReport{}, err
-			}
-			return system.RootReport{DACLReplaced: true}, nil
-		case "created":
-			if err := os.MkdirAll(root, 0774); err != nil {
-				return system.RootReport{}, err
-			}
-			return system.RootReport{Created: true, Warnings: []string{"parent directory warning"}}, nil
-		default:
-			return system.PrepareRoot(root, subdirs)
-		}
-	}
-	obtainLock = func(lockFile string, maxAge time.Duration) (func(), error) {
-		appendTrace("obtainLock")
-		root := filepath.Dir(lockFile)
-		if !isDir(root) {
-			return nil, fmt.Errorf("googet root %q doesn't exist when taking the lock", root)
-		}
-		return system.ObtainLock(lockFile, maxAge)
-	}
-	return run(context.Background())
-}
-
-// runGooget runs googet with args in a child process and returns its exit
-// code and combined output. The GooGetRoot environment variable is unset, so
-// only -root sets the root.
-func runGooget(t *testing.T, admin bool, args ...string) (int, string) {
-	t.Helper()
-	return runGoogetEnv(t, admin, nil, args...)
-}
-
-// runGoogetEnv is runGooget with extraEnv added to the child's environment.
-func runGoogetEnv(t *testing.T, admin bool, extraEnv []string, args ...string) (int, string) {
-	t.Helper()
-	cmd := childCommand(admin, extraEnv, args)
-	out, err := cmd.CombinedOutput()
-	return childExitCode(t, args, err), string(out)
-}
-
-// runResult is the result of runGoogetSplit.
-type runResult struct {
-	code           int
-	stdout, stderr string
-	// trace lists the run() steps that the child called, in order.
-	trace []string
-}
-
-// output returns everything the child wrote, stdout first.
-func (r runResult) output() string {
-	return r.stdout + r.stderr
-}
-
-// runGoogetSplit runs googet with args in a child process like runGooget,
-// but keeps stdout and stderr apart and returns the child's trace.
-func runGoogetSplit(t *testing.T, admin bool, args ...string) runResult {
-	t.Helper()
-	trace := filepath.Join(t.TempDir(), "trace.txt")
-	cmd := childCommand(admin, []string{childTraceEnv + "=" + trace}, args)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	code := childExitCode(t, args, cmd.Run())
-	return runResult{code: code, stdout: stdout.String(), stderr: stderr.String(), trace: readTrace(t, trace)}
-}
-
-// childCommand returns the command that runs googet with args in a child
-// process. The GooGetRoot environment variable is unset, so only -root sets
-// the root.
-func childCommand(admin bool, extraEnv, args []string) *exec.Cmd {
-	cmd := exec.Command(os.Args[0], args...)
-	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(strings.ToUpper(kv), strings.ToUpper(envVar)+"=") {
-			cmd.Env = append(cmd.Env, kv)
-		}
-	}
-	// The race detector otherwise sleeps for a second before each exit.
-	cmd.Env = append(cmd.Env, runChildEnv+"=1", "GORACE="+strings.TrimSpace(os.Getenv("GORACE")+" atexit_sleep_ms=0"))
-	if admin {
-		cmd.Env = append(cmd.Env, childAdminEnv+"=1")
-	}
-	cmd.Env = append(cmd.Env, extraEnv...)
-	return cmd
-}
-
-// childExitCode returns the exit code of a child that ended with err.
-func childExitCode(t *testing.T, args []string, err error) int {
-	t.Helper()
-	var exitErr *exec.ExitError
-	switch {
-	case err == nil:
-		return 0
-	case errors.As(err, &exitErr):
-		return exitErr.ExitCode()
-	default:
-		t.Fatalf("running googet %q: %v", args, err)
-		return 0
-	}
-}
-
-func readTrace(t *testing.T, path string) []string {
-	t.Helper()
-	b, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		t.Fatalf("reading trace file %q: %v", path, err)
-	}
-	trimmed := strings.TrimSpace(string(b))
-	if trimmed == "" {
-		return nil
-	}
-	return strings.Split(trimmed, "\n")
 }
 
 func TestRunUnelevatedCreatesNoRoot(t *testing.T) {
@@ -519,35 +308,31 @@ func TestRunWithoutRoot(t *testing.T) {
 
 func TestRunPrepareRootOrder(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "googet")
-	trace := filepath.Join(t.TempDir(), "trace.txt")
-	code, out := runGoogetEnv(t, true, []string{
-		childTraceEnv + "=" + trace,
+	res := runGoogetSplitEnv(t, true, []string{
 		childPrepareModeEnv + "=created",
 	}, "-root", root, "-system_log=false", "-noconfirm", "listrepos")
-	if code != 0 {
-		t.Fatalf("elevated googet listrepos exit code = %d, want 0; output:\n%s", code, out)
+	if res.code != 0 {
+		t.Fatalf("elevated googet listrepos exit code = %d, want 0; output:\n%s", res.code, res.output())
 	}
 	want := []string{"isAdmin", "setDefaultOwner", "prepareRoot:repos,cache", "obtainLock"}
-	if diff := cmp.Diff(want, readTrace(t, trace)); diff != "" {
+	if diff := cmp.Diff(want, res.trace); diff != "" {
 		t.Errorf("call order mismatch (-want +got):\n%s", diff)
 	}
 }
 
 func TestRunPrepareRootFailureStopsBeforeLock(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "googet")
-	trace := filepath.Join(t.TempDir(), "trace.txt")
-	code, out := runGoogetEnv(t, true, []string{
-		childTraceEnv + "=" + trace,
+	res := runGoogetSplitEnv(t, true, []string{
 		childPrepareModeEnv + "=fail",
 	}, "-root", root, "-system_log=false", "-noconfirm", "listrepos")
-	if code != 1 {
-		t.Errorf("exit code = %d, want 1; output:\n%s", code, out)
+	if res.code != 1 {
+		t.Errorf("exit code = %d, want 1; output:\n%s", res.code, res.output())
 	}
-	if !strings.Contains(out, "injected prepareRoot failure") {
-		t.Errorf("output = %q, want it to contain the prepareRoot error", out)
+	if !strings.Contains(res.output(), "injected prepareRoot failure") {
+		t.Errorf("output = %q, want it to contain the prepareRoot error", res.output())
 	}
 	want := []string{"isAdmin", "setDefaultOwner", "prepareRoot:repos,cache"}
-	if diff := cmp.Diff(want, readTrace(t, trace)); diff != "" {
+	if diff := cmp.Diff(want, res.trace); diff != "" {
 		t.Errorf("call order mismatch (-want +got):\n%s", diff)
 	}
 	if _, err := os.Lstat(root); !os.IsNotExist(err) {
@@ -558,18 +343,16 @@ func TestRunPrepareRootFailureStopsBeforeLock(t *testing.T) {
 func TestRunDefaultOwner(t *testing.T) {
 	t.Run("failure stops before the root is created", func(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "googet")
-		trace := filepath.Join(t.TempDir(), "trace.txt")
-		code, out := runGoogetEnv(t, true, []string{
-			childTraceEnv + "=" + trace,
+		res := runGoogetSplitEnv(t, true, []string{
 			childOwnerModeEnv + "=fail",
 		}, "-root", root, "-system_log=false", "-noconfirm", "listrepos")
-		if code != 1 {
-			t.Errorf("exit code = %d, want 1; output:\n%s", code, out)
+		if res.code != 1 {
+			t.Errorf("exit code = %d, want 1; output:\n%s", res.code, res.output())
 		}
-		if !strings.Contains(out, "Unable to set the default owner: injected default owner failure") {
-			t.Errorf("output = %q, want it to contain the labeled setDefaultOwner error", out)
+		if !strings.Contains(res.output(), "Unable to set the default owner: injected default owner failure") {
+			t.Errorf("output = %q, want it to contain the labeled setDefaultOwner error", res.output())
 		}
-		if diff := cmp.Diff([]string{"isAdmin", "setDefaultOwner"}, readTrace(t, trace)); diff != "" {
+		if diff := cmp.Diff([]string{"isAdmin", "setDefaultOwner"}, res.trace); diff != "" {
 			t.Errorf("call order mismatch (-want +got):\n%s", diff)
 		}
 		if _, err := os.Lstat(root); !os.IsNotExist(err) {
@@ -599,15 +382,12 @@ func TestRunUnelevatedSkipsPrepareRoot(t *testing.T) {
 	t.Run("listrepos with existing root", func(t *testing.T) {
 		root := t.TempDir()
 		createTestDB(t, root)
-		trace := filepath.Join(t.TempDir(), "trace.txt")
-		code, out := runGoogetEnv(t, false, []string{
-			childTraceEnv + "=" + trace,
-		}, "-root", root, "-system_log=false", "listrepos")
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0; output:\n%s", code, out)
+		res := runGoogetSplit(t, false, "-root", root, "-system_log=false", "listrepos")
+		if res.code != 0 {
+			t.Fatalf("exit code = %d, want 0; output:\n%s", res.code, res.output())
 		}
-		if got := readTrace(t, trace); len(got) != 0 {
-			t.Errorf("trace = %v, want no privileged hooks called", got)
+		if len(res.trace) != 0 {
+			t.Errorf("trace = %v, want no privileged hooks called", res.trace)
 		}
 	})
 
@@ -618,28 +398,22 @@ func TestRunUnelevatedSkipsPrepareRoot(t *testing.T) {
 			t.Fatalf("creating test db: %v", err)
 		}
 		db.Close()
-		trace := filepath.Join(t.TempDir(), "trace.txt")
-		code, out := runGoogetEnv(t, false, []string{
-			childTraceEnv + "=" + trace,
-		}, "-root", root, "-system_log=false", "installed", "-format=json")
-		if code != 0 {
-			t.Fatalf("exit code = %d, want 0; output:\n%s", code, out)
+		res := runGoogetSplit(t, false, "-root", root, "-system_log=false", "installed", "-format=json")
+		if res.code != 0 {
+			t.Fatalf("exit code = %d, want 0; output:\n%s", res.code, res.output())
 		}
-		if got := readTrace(t, trace); len(got) != 0 {
-			t.Errorf("trace = %v, want no privileged hooks called", got)
+		if len(res.trace) != 0 {
+			t.Errorf("trace = %v, want no privileged hooks called", res.trace)
 		}
 	})
 
 	t.Run("install with missing root", func(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "googet")
-		trace := filepath.Join(t.TempDir(), "trace.txt")
-		code, out := runGoogetEnv(t, false, []string{
-			childTraceEnv + "=" + trace,
-		}, "-root", root, "-system_log=false", "install", "foo")
-		if code != 1 {
-			t.Fatalf("exit code = %d, want 1; output:\n%s", code, out)
+		res := runGoogetSplit(t, false, "-root", root, "-system_log=false", "install", "foo")
+		if res.code != 1 {
+			t.Fatalf("exit code = %d, want 1; output:\n%s", res.code, res.output())
 		}
-		if diff := cmp.Diff([]string{"isAdmin"}, readTrace(t, trace)); diff != "" {
+		if diff := cmp.Diff([]string{"isAdmin"}, res.trace); diff != "" {
 			t.Errorf("trace mismatch (-want +got):\n%s", diff)
 		}
 		if _, err := os.Lstat(root); !os.IsNotExist(err) {
@@ -764,21 +538,20 @@ func TestRunRejectsMisplacedFlags(t *testing.T) {
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
 			root := filepath.Join(t.TempDir(), "googet")
-			trace := filepath.Join(t.TempDir(), "trace.txt")
 			args := append([]string{"-root", root, "-noconfirm", "-system_log=false"}, tc.args...)
 			// The run is elevated, so only the argument check can stop it
 			// before the root is created.
-			code, out := runGoogetEnv(t, true, []string{childTraceEnv + "=" + trace}, args...)
-			if code != 2 {
-				t.Errorf("googet %q exit code = %d, want 2; output:\n%s", tc.args, code, out)
+			res := runGoogetSplit(t, true, args...)
+			if res.code != 2 {
+				t.Errorf("googet %q exit code = %d, want 2; output:\n%s", tc.args, res.code, res.output())
 			}
 			for _, want := range tc.wantOut {
-				if !strings.Contains(out, want) {
-					t.Errorf("googet %q output = %q, want it to contain %q", tc.args, out, want)
+				if !strings.Contains(res.output(), want) {
+					t.Errorf("googet %q output = %q, want it to contain %q", tc.args, res.output(), want)
 				}
 			}
-			if got := readTrace(t, trace); len(got) != 0 {
-				t.Errorf("googet %q trace = %v, want no run() steps", tc.args, got)
+			if len(res.trace) != 0 {
+				t.Errorf("googet %q trace = %v, want no run() steps", tc.args, res.trace)
 			}
 			if _, err := os.Lstat(root); !os.IsNotExist(err) {
 				t.Errorf("googet %q created the root %q (Lstat error: %v), want it untouched", tc.args, root, err)
