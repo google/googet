@@ -1104,13 +1104,9 @@ func TestUnmarshalRepoPackagesCacheClosedAfterRead(t *testing.T) {
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("unmarshalRepoPackages diff (-want +got):\n%s", diff)
 	}
-	// On Windows a handle left open would make the writer's replace fail.
-	if err := os.Rename(cf, cf+".old"); err != nil {
-		t.Errorf("renaming the cache file after reading it: %v", err)
-	}
-	if err := os.Remove(cf + ".old"); err != nil {
-		t.Errorf("removing the cache file after reading it: %v", err)
-	}
+	// A handle that shares delete access doesn't block rename or remove, so
+	// check for any open handle directly.
+	assertNoOpenHandle(t, cf)
 }
 
 func TestUnmarshalRepoPackagesStaleCacheRefetched(t *testing.T) {

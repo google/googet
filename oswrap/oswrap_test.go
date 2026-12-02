@@ -143,9 +143,9 @@ var openFileFuncs = map[string]bool{
 
 // rawRead is a raw read open found in a source file.
 type rawRead struct {
-	key  string // "dir/file.go:Func"
+	key  string // Location key in "dir/file.go:Func" form.
 	pos  token.Position
-	call string // for example "os.ReadFile"
+	call string // Call expression, for example "os.ReadFile".
 }
 
 // isWriteFlag reports whether the OpenFile flag expression asks for write

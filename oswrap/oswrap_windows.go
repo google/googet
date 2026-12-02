@@ -44,9 +44,11 @@ const MOVEFILE_DELAY_UNTIL_REBOOT = 4
 // normPath transforms a windows path into an extended-length path as described in
 // https://msdn.microsoft.com/en-us/library/windows/desktop/aa365247(v=vs.85).aspx#maxpath
 // A UNC path \\server\share\... becomes \\?\UNC\server\share\..., and paths
-// that already start with \\?\ or \\.\ are returned unchanged.
+// that already start with \\?\ or \\.\ are returned unchanged. The same
+// prefixes written with forward slashes (//?/ or //./) are only recognized
+// after cleaning, so they are returned cleaned, not wrapped as UNC paths.
 func normPath(path string) (string, error) {
-	if strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) {
+	if hasDevicePrefix(path) {
 		return path, nil
 	}
 
@@ -55,10 +57,18 @@ func normPath(path string) (string, error) {
 		return "", err
 	}
 	path = filepath.Clean(path)
+	if hasDevicePrefix(path) {
+		return path, nil
+	}
 	if strings.HasPrefix(path, `\\`) {
 		return `\\?\UNC\` + path[2:], nil
 	}
 	return `\\?\` + path, nil
+}
+
+// hasDevicePrefix reports whether path starts with \\?\ or \\.\.
+func hasDevicePrefix(path string) bool {
+	return strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`)
 }
 
 // RemoveOnReboot schedules a file for removal on next reboot.

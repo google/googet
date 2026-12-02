@@ -44,6 +44,8 @@ func TestNormPath(t *testing.T) {
 		{`\\?\C:\foo\..\bar`, `\\?\C:\foo\..\bar`},
 		{`\\?\UNC\server\share\x`, `\\?\UNC\server\share\x`},
 		{`\\.\pipe\name`, `\\.\pipe\name`},
+		{`//?/C:/foo`, `\\?\C:\foo`},
+		{`//./pipe/x`, `\\.\pipe\x`},
 	} {
 		got, err := normPath(tc.path)
 		if err != nil {
