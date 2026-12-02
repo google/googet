@@ -22,42 +22,79 @@ import (
 	"github.com/google/go-cmp/cmp"
 )
 
-// testEntryRules is the policy that googet uses.
-var testEntryRules = []EntryRule{
-	{Pattern: "googet.lock", Action: EntryRemove},
-	{Pattern: "googet.log", Action: EntryRemove},
-	{Pattern: "googet.log.old*", Action: EntryRemove},
-	{Pattern: "googet.conf", Action: EntryQuarantine},
-	{Pattern: "googet.db", Action: EntryFail},
-	{Pattern: "googet.db-journal", Action: EntryFail},
-	{Pattern: "googet.db-wal", Action: EntryFail},
-	{Pattern: "googet.db-shm", Action: EntryFail},
-	{Pattern: "googet.state", Action: EntryFail},
-	{Pattern: "googet.state.bak", Action: EntryFail},
-	{Dir: "repos", Pattern: "*.repo", Action: EntryQuarantine},
-	{Dir: "repos", Pattern: "*", Action: EntryRemoveLink},
-	{Dir: "cache", Pattern: "*", Action: EntryRemove},
+var defaultRootEntryNames = RootEntryNames{
+	Lock:              "googet.lock",
+	Log:               "googet.log",
+	RotatedLogPattern: "googet.log.old*",
+	Conf:              "googet.conf",
+	DB:                "googet.db",
+	State:             "googet.state",
+	ReposDir:          "repos",
+	CacheDir:          "cache",
+}
+
+func defaultEntryPolicy() []EntryRule {
+	return EntryPolicy(defaultRootEntryNames)
+}
+
+func TestEntryPolicy(t *testing.T) {
+	policy := defaultEntryPolicy()
+	want := []EntryRule{
+		{Phase: EntryPreLock, Pattern: "googet.lock", Action: EntryRemove},
+		{Phase: EntryPreLock, Pattern: "googet.log", Action: EntryRemove},
+		{Phase: EntryPreLock, Pattern: "googet.log.old*", Action: EntryRemove},
+		{Phase: EntryPreLock, Pattern: "googet.conf", Action: EntryQuarantine},
+		{Phase: EntryPostLock, Pattern: "googet.db", Action: EntryFail},
+		{Phase: EntryPostLock, Pattern: "googet.db-journal", Action: EntryFail},
+		{Phase: EntryPostLock, Pattern: "googet.db-wal", Action: EntryFail},
+		{Phase: EntryPostLock, Pattern: "googet.db-shm", Action: EntryFail},
+		{Phase: EntryPostLock, Pattern: "googet.state", Action: EntryFail},
+		{Phase: EntryPostLock, Pattern: "googet.state.bak", Action: EntryFail},
+		{Phase: EntryPostLock, Dir: "repos", Pattern: "*.repo", Action: EntryQuarantine},
+		{Phase: EntryPostLock, Dir: "repos", Pattern: "*", Action: EntryRemoveLink},
+		{Phase: EntryPostLock, Dir: "cache", Pattern: "*", Action: EntryRemove},
+	}
+	if diff := cmp.Diff(want, policy); diff != "" {
+		t.Errorf("EntryPolicy mismatch (-want +got):\n%s", diff)
+	}
+	if err := validateRules(policy); err != nil {
+		t.Errorf("validateRules(EntryPolicy) = %v, want nil", err)
+	}
+	pre := EntryRulesForPhase(policy, EntryPreLock)
+	post := EntryRulesForPhase(policy, EntryPostLock)
+	if diff := cmp.Diff(want[:4], pre); diff != "" {
+		t.Errorf("EntryRulesForPhase(EntryPreLock) mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(want[4:], post); diff != "" {
+		t.Errorf("EntryRulesForPhase(EntryPostLock) mismatch (-want +got):\n%s", diff)
+	}
+	if len(pre)+len(post) != len(policy) {
+		t.Errorf("pre (%d) + post (%d) != total policy (%d)", len(pre), len(post), len(policy))
+	}
 }
 
 func TestValidateRules(t *testing.T) {
-	if err := validateRules(testEntryRules); err != nil {
-		t.Errorf("validateRules(testEntryRules) = %v, want nil", err)
+	if err := validateRules(defaultEntryPolicy()); err != nil {
+		t.Errorf("validateRules(defaultEntryPolicy()) = %v, want nil", err)
 	}
 	for _, r := range []EntryRule{
-		{Dir: ".", Pattern: "x", Action: EntryRemove},
-		{Dir: "..", Pattern: "x", Action: EntryRemove},
-		{Dir: `a\b`, Pattern: "x", Action: EntryRemove},
-		{Dir: "a/b", Pattern: "x", Action: EntryRemove},
-		{Dir: "C:", Pattern: "x", Action: EntryRemove},
-		{Pattern: "", Action: EntryRemove},
-		{Pattern: `..\x`, Action: EntryRemove},
-		{Pattern: "a/b", Action: EntryRemove},
-		{Pattern: "a:b", Action: EntryRemove},
-		{Pattern: "[", Action: EntryRemove},
-		{Pattern: "[a-", Action: EntryRemove},
-		{Pattern: "x"},
-		{Pattern: "x", Action: -1},
-		{Pattern: "x", Action: EntryRemoveLink + 1},
+		{Phase: 0, Pattern: "x", Action: EntryRemove},
+		{Phase: -1, Pattern: "x", Action: EntryRemove},
+		{Phase: EntryPostLock + 1, Pattern: "x", Action: EntryRemove},
+		{Phase: EntryPreLock, Dir: ".", Pattern: "x", Action: EntryRemove},
+		{Phase: EntryPreLock, Dir: "..", Pattern: "x", Action: EntryRemove},
+		{Phase: EntryPreLock, Dir: `a\b`, Pattern: "x", Action: EntryRemove},
+		{Phase: EntryPreLock, Dir: "a/b", Pattern: "x", Action: EntryRemove},
+		{Phase: EntryPreLock, Dir: "C:", Pattern: "x", Action: EntryRemove},
+		{Phase: EntryPreLock, Pattern: "", Action: EntryRemove},
+		{Phase: EntryPreLock, Pattern: `..\x`, Action: EntryRemove},
+		{Phase: EntryPreLock, Pattern: "a/b", Action: EntryRemove},
+		{Phase: EntryPreLock, Pattern: "a:b", Action: EntryRemove},
+		{Phase: EntryPreLock, Pattern: "[", Action: EntryRemove},
+		{Phase: EntryPreLock, Pattern: "[a-", Action: EntryRemove},
+		{Phase: EntryPreLock, Pattern: "x"},
+		{Phase: EntryPreLock, Pattern: "x", Action: -1},
+		{Phase: EntryPreLock, Pattern: "x", Action: EntryRemoveLink + 1},
 	} {
 		if err := validateRules([]EntryRule{r}); err == nil {
 			t.Errorf("validateRules(%+v) = nil, want an error", r)
@@ -67,13 +104,13 @@ func TestValidateRules(t *testing.T) {
 
 func TestRuleDirs(t *testing.T) {
 	want := []string{"", "repos", "cache"}
-	if diff := cmp.Diff(want, ruleDirs(testEntryRules)); diff != "" {
+	if diff := cmp.Diff(want, ruleDirs(defaultEntryPolicy())); diff != "" {
 		t.Errorf("ruleDirs mismatch (-want +got):\n%s", diff)
 	}
 	mixed := []EntryRule{
-		{Dir: "repos", Pattern: "*.repo", Action: EntryQuarantine},
-		{Dir: "REPOS", Pattern: "*", Action: EntryRemoveLink},
-		{Dir: "Cache", Pattern: "*", Action: EntryRemove},
+		{Phase: EntryPostLock, Dir: "repos", Pattern: "*.repo", Action: EntryQuarantine},
+		{Phase: EntryPostLock, Dir: "REPOS", Pattern: "*", Action: EntryRemoveLink},
+		{Phase: EntryPostLock, Dir: "Cache", Pattern: "*", Action: EntryRemove},
 	}
 	if diff := cmp.Diff([]string{"repos", "Cache"}, ruleDirs(mixed)); diff != "" {
 		t.Errorf("ruleDirs case-insensitive dedup mismatch (-want +got):\n%s", diff)
@@ -81,34 +118,142 @@ func TestRuleDirs(t *testing.T) {
 }
 
 func TestMatchRule(t *testing.T) {
+	policy := defaultEntryPolicy()
+	pre := EntryRulesForPhase(policy, EntryPreLock)
+	post := EntryRulesForPhase(policy, EntryPostLock)
 	for _, tc := range []struct {
 		dir, name string
+		wantPhase EntryPhase
 		want      EntryAction
 	}{
-		{"", "googet.lock", EntryRemove},
-		{"", "GooGet.Log", EntryRemove},
-		{"", "googet.log.old", EntryRemove},
-		{"", "googet.log.old.2", EntryRemove},
-		{"", "googet.conf", EntryQuarantine},
-		{"", "GOOGET.DB", EntryFail},
-		{"", "googet.db-journal", EntryFail},
-		{"", "googet.db-wal", EntryFail},
-		{"", "googet.db-shm", EntryFail},
-		{"", "googet.state", EntryFail},
-		{"", "googet.exe", 0},
-		{"", "googet.conf.untrusted-1", 0},
-		{"", "x.repo", 0},
-		{"REPOS", "x.repo", EntryQuarantine},
-		{"repos", "x.REPO", EntryQuarantine},
-		{"repos", "x.repo.untrusted-1", EntryRemoveLink},
-		{"repos", "notes.txt", EntryRemoveLink},
-		{"cache", "pkg.x86_64.1.0.goo", EntryRemove},
-		{"other", "googet.conf", 0},
+		{"", "googet.lock", EntryPreLock, EntryRemove},
+		{"", "GooGet.Log", EntryPreLock, EntryRemove},
+		{"", "googet.log.old", EntryPreLock, EntryRemove},
+		{"", "googet.log.old.2", EntryPreLock, EntryRemove},
+		{"", "googet.conf", EntryPreLock, EntryQuarantine},
+		{"", "GOOGET.DB", EntryPostLock, EntryFail},
+		{"", "googet.db-journal", EntryPostLock, EntryFail},
+		{"", "googet.db-wal", EntryPostLock, EntryFail},
+		{"", "googet.db-shm", EntryPostLock, EntryFail},
+		{"", "googet.state", EntryPostLock, EntryFail},
+		{"", "googet.state.bak", EntryPostLock, EntryFail},
+		{"", "googet.exe", 0, 0},
+		{"", "googet.conf.untrusted-1", 0, 0},
+		{"", "x.repo", 0, 0},
+		{"REPOS", "x.repo", EntryPostLock, EntryQuarantine},
+		{"repos", "x.REPO", EntryPostLock, EntryQuarantine},
+		{"repos", "x.repo.untrusted-1", EntryPostLock, EntryRemoveLink},
+		{"repos", "notes.txt", EntryPostLock, EntryRemoveLink},
+		{"cache", "pkg.x86_64.1.0.goo", EntryPostLock, EntryRemove},
+		{"other", "googet.conf", 0, 0},
 	} {
-		r, ok := matchRule(testEntryRules, tc.dir, tc.name)
+		r, ok := matchRule(policy, tc.dir, tc.name)
 		if got := map[bool]EntryAction{true: r.Action, false: 0}[ok]; got != tc.want {
-			t.Errorf("matchRule(%q, %q) = %v, %v; want action %v", tc.dir, tc.name, r, ok, tc.want)
+			t.Errorf("matchRule(policy, %q, %q) = %v, %v; want action %v", tc.dir, tc.name, r, ok, tc.want)
 		}
+		if gotPhase := map[bool]EntryPhase{true: r.Phase, false: 0}[ok]; gotPhase != tc.wantPhase {
+			t.Errorf("matchRule(policy, %q, %q) phase = %v, want %v", tc.dir, tc.name, gotPhase, tc.wantPhase)
+		}
+		// Check each phase slice independently so moving a rule across phases fails.
+		for _, phaseCheck := range []struct {
+			phase EntryPhase
+			rules []EntryRule
+		}{
+			{EntryPreLock, pre},
+			{EntryPostLock, post},
+		} {
+			pr, pok := matchRule(phaseCheck.rules, tc.dir, tc.name)
+			wantAction := EntryAction(0)
+			if tc.wantPhase == phaseCheck.phase {
+				wantAction = tc.want
+			}
+			if got := map[bool]EntryAction{true: pr.Action, false: 0}[pok]; got != wantAction {
+				t.Errorf("matchRule(phase %v, %q, %q) = %v, %v; want action %v", phaseCheck.phase, tc.dir, tc.name, pr, pok, wantAction)
+			}
+		}
+	}
+}
+
+func TestIsNameSurrogateReparse(t *testing.T) {
+	const (
+		tagSymlink    uint32 = 0xA000000C
+		tagMountPoint uint32 = 0xA0000003
+		tagDedup      uint32 = 0x80000013
+		tagWOF        uint32 = 0x80000017
+	)
+	for _, tc := range []struct {
+		desc  string
+		attrs uint32
+		tag   uint32
+		want  bool
+	}{
+		{"regular file", 0, 0, false},
+		{"symlink", fileAttributeReparsePoint, tagSymlink, true},
+		{"mount point", fileAttributeReparsePoint, tagMountPoint, true},
+		{"dedup file", fileAttributeReparsePoint, tagDedup, false},
+		{"WOF-compressed file", fileAttributeReparsePoint, tagWOF, false},
+		{"surrogate bit without reparse attribute", 0, tagSymlink, false},
+	} {
+		if got := isNameSurrogateReparse(tc.attrs, tc.tag); got != tc.want {
+			t.Errorf("isNameSurrogateReparse(%s: attrs=%#x, tag=%#x) = %v, want %v", tc.desc, tc.attrs, tc.tag, got, tc.want)
+		}
+	}
+}
+
+func TestEntryReasonsTrustCases(t *testing.T) {
+	checked := 0
+	for _, c := range readTrustCases(t) {
+		if c.scope != "entry" {
+			continue
+		}
+		checked++
+		s, err := parseSDDL(c.sddl)
+		if err != nil {
+			t.Errorf("%v: %v", c, err)
+			continue
+		}
+		es := entryState{
+			ACL:    s,
+			IsDir:  c.kind == "dir",
+			IsLink: c.kind == "link",
+			Links:  1,
+		}
+		if c.kind == "hardlink" {
+			es.Links = 2
+		}
+		reasons := entryReasons(es)
+		var got string
+		var linkBad, ownerBad, daclBad bool
+		for _, r := range reasons {
+			switch {
+			case strings.Contains(r, "reparse point") || strings.Contains(r, "hard links"):
+				linkBad = true
+			case strings.HasPrefix(r, "isn't owned by"):
+				ownerBad = true
+			case strings.HasPrefix(r, "has no access list") || strings.HasPrefix(r, "lets "):
+				daclBad = true
+			default:
+				t.Errorf("%v: unexpected reason %q", c, r)
+			}
+		}
+		switch {
+		case linkBad:
+			got = "refuse"
+		case ownerBad && daclBad:
+			got = "repair-owner+repair-dacl"
+		case ownerBad:
+			got = "repair-owner"
+		case daclBad:
+			got = "repair-dacl"
+		default:
+			got = "trusted"
+		}
+		if got != c.verdict {
+			t.Errorf("%v: entryReasons verdict = %s (reasons %q), want %s", c, got, reasons, c.verdict)
+		}
+	}
+	if checked == 0 {
+		t.Fatalf("%s has no entry rows", trustCasesFile)
 	}
 }
 
@@ -211,7 +356,7 @@ func TestEntryReasons(t *testing.T) {
 		{
 			desc: "reparse point",
 			s:    entryState{ACL: aclState{OwnerSID: sidAdministrators, ACEs: canonicalFile}, IsLink: true, Links: 1},
-			want: []string{"is a junction, symbolic link or other reparse point"},
+			want: []string{"is a junction, symbolic link or other name-surrogate reparse point"},
 		},
 		{
 			desc: "two hard links",
@@ -353,7 +498,7 @@ func TestACLReasonsEdgeCases(t *testing.T) {
 		Links:  3,
 	}
 	wantCombined := []string{
-		"is a junction, symbolic link or other reparse point",
+		"is a junction, symbolic link or other name-surrogate reparse point",
 		"has 3 hard links",
 		"isn't owned by Administrators, SYSTEM or TrustedInstaller (its owner is " + sidTestUser + ")",
 		"has no access list, so everyone can change it",
@@ -393,6 +538,7 @@ func TestPlanEntry(t *testing.T) {
 }
 
 func TestQuarantinePathIsIgnored(t *testing.T) {
+	policy := defaultEntryPolicy()
 	ts := time.Unix(0, 1234)
 	for _, path := range []string{filepath.Join("root", "repos", "x.repo"), filepath.Join("root", "googet.conf")} {
 		got := quarantinePath(path, ts)
@@ -406,7 +552,7 @@ func TestQuarantinePathIsIgnored(t *testing.T) {
 		if dir == "root" {
 			dir = ""
 		}
-		if r, ok := matchRule(testEntryRules, dir, filepath.Base(got)); ok && r.Action != EntryRemoveLink {
+		if r, ok := matchRule(policy, dir, filepath.Base(got)); ok && r.Action != EntryRemoveLink {
 			t.Errorf("quarantinePath(%q) = %q matches %+v, want no rule that acts on files", path, got, r)
 		}
 		if ok, _ := filepath.Match("*.repo", filepath.Base(got)); ok {
@@ -418,7 +564,7 @@ func TestQuarantinePathIsIgnored(t *testing.T) {
 func TestFailureMessage(t *testing.T) {
 	permReasons := []string{"lets S-1-5-32-545 change it"}
 	hardLinkReasons := []string{"has 2 hard links", "lets S-1-5-32-545 change it"}
-	linkReasons := []string{"is a junction, symbolic link or other reparse point"}
+	linkReasons := []string{"is a junction, symbolic link or other name-surrogate reparse point"}
 	for _, tc := range []struct {
 		desc    string
 		reasons []string
@@ -432,14 +578,14 @@ func TestFailureMessage(t *testing.T) {
 			desc:    "keep permissions",
 			reasons: permReasons,
 			op:      opKeep,
-			want:    []string{`C:\g\googet.db lets S-1-5-32-545 change it;`, "owner Administrators", "run googet again"},
+			want:    []string{`C:\g\googet.db lets S-1-5-32-545 change it;`, "copy it to a new file", "owner Administrators", "run googet again"},
 		},
 		{
 			desc:    "keep hard links",
 			reasons: hardLinkReasons,
 			op:      opKeep,
 			state:   entryState{Links: 2},
-			want:    []string{`C:\g\googet.db has 2 hard links, lets S-1-5-32-545 change it;`, "extra hard links", "run googet again"},
+			want:    []string{`C:\g\googet.db has 2 hard links, lets S-1-5-32-545 change it;`, "copy it to a new file", "extra hard links", "run googet again"},
 		},
 		{
 			desc:    "keep link",
@@ -453,7 +599,8 @@ func TestFailureMessage(t *testing.T) {
 			reasons: permReasons,
 			op:      opQuarantine,
 			newPath: `C:\g\googet.conf.untrusted-1`,
-			want:    []string{"renamed it to " + `C:\g\googet.conf.untrusted-1`, "rename it back", "run googet again"},
+			want:    []string{"renamed it to " + `C:\g\googet.conf.untrusted-1`, "copy its contents to a new file", "run googet again"},
+			forbid:  []string{"rename it back"},
 		},
 		{
 			desc:    "quarantine hard links",
@@ -461,7 +608,7 @@ func TestFailureMessage(t *testing.T) {
 			op:      opQuarantine,
 			newPath: `C:\g\googet.conf.untrusted-1`,
 			state:   entryState{Links: 2},
-			want:    []string{"renamed it to " + `C:\g\googet.conf.untrusted-1`, "copy its contents to a new file", "extra hard links", "run googet again"},
+			want:    []string{"renamed it to " + `C:\g\googet.conf.untrusted-1`, "copy its contents to a new file", "run googet again"},
 			forbid:  []string{"rename it back"},
 		},
 		{
@@ -485,36 +632,6 @@ func TestFailureMessage(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestCombineReasons(t *testing.T) {
-	got := combineReasons([]string{"a", "b"}, []string{"b", "c"})
-	want := []string{"a", "b", "c (before googet reset the permissions of the googet root)"}
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("combineReasons mismatch (-want +got):\n%s", diff)
-	}
-	if got := combineReasons(nil, nil); len(got) != 0 {
-		t.Errorf("combineReasons(nil, nil) = %q, want none", got)
-	}
-}
-
-func TestRecordBefore(t *testing.T) {
-	var r RootReport
-	r.recordBeforeKey(entryPathKey(`C:\G\Googet.conf`), nil)
-	if r.untrustedBefore != nil {
-		t.Errorf("recordBeforeKey with no reasons recorded %v", r.untrustedBefore)
-	}
-	r.recordBeforeKey(entryPathKey(filepath.Join("G", "Googet.conf")), []string{"x"})
-	if got := r.beforeReasons("", filepath.Join("g", "googet.conf")); !cmp.Equal(got, []string{"x"}) {
-		t.Errorf("beforeReasons by path (different case) = %q, want [x]", got)
-	}
-	r.recordBeforeKey("id128:0000000000000001:00000000000000000000000000000002", []string{"y"})
-	if got := r.beforeReasons("id128:0000000000000001:00000000000000000000000000000002", filepath.Join("g", "other.conf")); !cmp.Equal(got, []string{"y"}) {
-		t.Errorf("beforeReasons by file ID = %q, want [y]", got)
-	}
-	if got := r.beforeReasons("id128:0000000000000001:00000000000000000000000000000002", filepath.Join("g", "googet.conf")); !cmp.Equal(got, []string{"y", "x"}) {
-		t.Errorf("beforeReasons merged = %q, want [y x]", got)
 	}
 }
 

@@ -16,7 +16,6 @@ package system
 import (
 	"fmt"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -40,14 +39,84 @@ const (
 	EntryRemoveLink
 )
 
+// EntryPhase says when googet applies an EntryRule relative to taking the
+// googet lock.
+type EntryPhase int
+
+const (
+	// EntryPreLock rules run before googet loads googet.conf or takes the
+	// lock.
+	EntryPreLock EntryPhase = iota + 1
+	// EntryPostLock rules run once googet holds the lock.
+	EntryPostLock
+)
+
 // EntryRule applies Action to the direct children of Dir, a directory in the
 // googet root or the root itself if empty, whose names match Pattern. Names
 // are matched case-insensitively with filepath.Match; the first rule that
 // matches an entry applies, and entries that no rule matches are ignored.
+// Phase records when googet runs the rule relative to taking the lock.
 type EntryRule struct {
+	Phase   EntryPhase
 	Dir     string
 	Pattern string
 	Action  EntryAction
+}
+
+// RootEntryNames holds the entry names under the googet root that
+// EntryPolicy builds rules for. Every field is a single base name or
+// single-directory pattern, never a path.
+type RootEntryNames struct {
+	Lock              string
+	Log               string
+	RotatedLogPattern string
+	Conf              string
+	DB                string
+	State             string
+	ReposDir          string
+	CacheDir          string
+}
+
+// EntryPolicy returns the googet root entry-check policy for names, covering
+// both the pre-lock and post-lock phases.
+func EntryPolicy(names RootEntryNames) []EntryRule {
+	rules := []EntryRule{
+		{Phase: EntryPreLock, Pattern: names.Lock, Action: EntryRemove},
+		{Phase: EntryPreLock, Pattern: names.Log, Action: EntryRemove},
+		{Phase: EntryPreLock, Pattern: names.RotatedLogPattern, Action: EntryRemove},
+		{Phase: EntryPreLock, Pattern: names.Conf, Action: EntryQuarantine},
+	}
+	// SQLite replays its journal files, and googetdb.CreateIfMissing imports
+	// googet.state (or falls back to googet.state.bak) into a new database,
+	// so an administrator decides what to do with them.
+	for _, name := range []string{
+		names.DB,
+		names.DB + "-journal",
+		names.DB + "-wal",
+		names.DB + "-shm",
+		names.State,
+		names.State + ".bak",
+	} {
+		rules = append(rules, EntryRule{Phase: EntryPostLock, Pattern: name, Action: EntryFail})
+	}
+	return append(rules,
+		EntryRule{Phase: EntryPostLock, Dir: names.ReposDir, Pattern: "*.repo", Action: EntryQuarantine},
+		// googet only reads the *.repo files in repos.
+		EntryRule{Phase: EntryPostLock, Dir: names.ReposDir, Pattern: "*", Action: EntryRemoveLink},
+		// googet downloads cached files again.
+		EntryRule{Phase: EntryPostLock, Dir: names.CacheDir, Pattern: "*", Action: EntryRemove},
+	)
+}
+
+// EntryRulesForPhase returns the rules from policy whose Phase equals phase.
+func EntryRulesForPhase(policy []EntryRule, phase EntryPhase) []EntryRule {
+	var out []EntryRule
+	for _, r := range policy {
+		if r.Phase == phase {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // EntryReport describes what CheckEntries found and did.
@@ -109,10 +178,13 @@ func sortedKeys(m map[string]string) []string {
 	return keys
 }
 
-// validateRules checks that each rule names the root or a direct child of it,
-// has a valid pattern and a known action.
+// validateRules checks that each rule has a valid phase, names the root or a
+// direct child of it, and has a valid pattern and a known action.
 func validateRules(rules []EntryRule) error {
 	for _, r := range rules {
+		if r.Phase != EntryPreLock && r.Phase != EntryPostLock {
+			return fmt.Errorf("invalid phase %d for entry pattern %q", r.Phase, r.Pattern)
+		}
 		if r.Dir != "" && (r.Dir == "." || r.Dir == ".." || strings.ContainsAny(r.Dir, `\/:`)) {
 			return fmt.Errorf("invalid googet root subdirectory %q", r.Dir)
 		}
@@ -161,6 +233,22 @@ func matchRule(rules []EntryRule, dir, name string) (EntryRule, bool) {
 	return EntryRule{}, false
 }
 
+// Windows file attribute and reparse-tag bits used to distinguish name
+// surrogates (symbolic links and mount points) from non-surrogate reparse
+// points such as NTFS deduplication (IO_REPARSE_TAG_DEDUP) and
+// WOF-compressed files (IO_REPARSE_TAG_WOF).
+const (
+	fileAttributeReparsePoint uint32 = 0x00000400
+	reparseTagNameSurrogate   uint32 = 0x20000000
+)
+
+// isNameSurrogateReparse reports whether a file with Windows attributes attrs
+// and reparse tag tag is a name surrogate, matching Windows'
+// IsReparseTagNameSurrogate macro.
+func isNameSurrogateReparse(attrs, tag uint32) bool {
+	return attrs&fileAttributeReparsePoint != 0 && tag&reparseTagNameSurrogate != 0
+}
+
 // entryState is what CheckEntries reads from an entry.
 type entryState struct {
 	ACL    aclState
@@ -170,12 +258,12 @@ type entryState struct {
 }
 
 // entryReasons lists why an entry with state s isn't trusted, or nothing if
-// it is: it is a reparse point, it has more than one hard link, its owner
-// isn't trusted, or its DACL lets someone else change it.
+// it is: it is a name-surrogate reparse point, it has more than one hard
+// link, its owner isn't trusted, or its DACL lets someone else change it.
 func entryReasons(s entryState) []string {
 	var reasons []string
 	if s.IsLink {
-		reasons = append(reasons, "is a junction, symbolic link or other reparse point")
+		reasons = append(reasons, "is a junction, symbolic link or other name-surrogate reparse point")
 	}
 	if s.Links > 1 {
 		reasons = append(reasons, fmt.Sprintf("has %d hard links", s.Links))
@@ -241,16 +329,16 @@ func quarantinePath(path string, now time.Time) string {
 }
 
 // failureMessage describes an entry at path that isn't trusted for reasons,
-// what was done with it and how to fix it.
+// what was done with it and how to fix it. For a file, it recommends copying
+// the contents to a new file rather than renaming it back or editing its
+// permissions in place, because a writer that opened the file before the
+// repair keeps its handle across renames and permission changes.
 func failureMessage(path string, reasons []string, op entryOp, newPath string, state entryState) string {
 	what := fmt.Sprintf("%s %s", path, strings.Join(reasons, ", "))
 	hardLinked := state.Links > 1
 	switch op {
 	case opQuarantine:
-		if hardLinked {
-			return fmt.Sprintf("%s, so googet renamed it to %s and didn't use it; check it and, if it is correct, copy its contents to a new file at %s (or remove the extra hard links first) with owner Administrators and only inherited permissions, then run googet again", what, newPath, path)
-		}
-		return fmt.Sprintf("%s, so googet renamed it to %s and didn't use it; check it and, if it is correct, rename it back and give it owner Administrators and only inherited permissions, then run googet again", what, newPath)
+		return fmt.Sprintf("%s, so googet renamed it to %s and didn't use it; check it and, if it is correct, copy its contents to a new file at %s with owner Administrators and only inherited permissions, then run googet again", what, newPath, path)
 	case opRemove:
 		return fmt.Sprintf("%s, so googet removed it and didn't use it; check the configuration, then run googet again", what)
 	}
@@ -258,57 +346,7 @@ func failureMessage(path string, reasons []string, op entryOp, newPath string, s
 		return fmt.Sprintf("%s; check it, replace the link with a regular file with owner Administrators and only inherited permissions, or remove it, and run googet again", what)
 	}
 	if hardLinked {
-		return fmt.Sprintf("%s; check it, remove the extra hard links or copy it to a new file with owner Administrators and only inherited permissions, or remove it, and run googet again", what)
+		return fmt.Sprintf("%s; check it, copy it to a new file (leaving the extra hard links behind) with owner Administrators and only inherited permissions, or remove it, and run googet again", what)
 	}
-	return fmt.Sprintf("%s; check it, then give it owner Administrators and only inherited permissions, or remove it, and run googet again", what)
-}
-
-// entryKey returns a normalized case-insensitive key for path.
-func entryKey(path string) string {
-	return strings.ToLower(filepath.Clean(path))
-}
-
-// entryPathKey returns the path-based fallback key for path in
-// RootReport.untrustedBefore.
-func entryPathKey(path string) string {
-	return "path:" + entryKey(path)
-}
-
-// combineReasons returns the reasons why an entry isn't trusted now, followed
-// by those why it wasn't before PrepareRoot reset the permissions above it,
-// unless they still apply.
-func combineReasons(now, before []string) []string {
-	reasons := slices.Clone(now)
-	for _, reason := range before {
-		if !slices.Contains(now, reason) {
-			reasons = append(reasons, reason+" (before googet reset the permissions of the googet root)")
-		}
-	}
-	return reasons
-}
-
-// recordBeforeKey records reasons for key in untrustedBefore.
-func (r *RootReport) recordBeforeKey(key string, reasons []string) {
-	if len(reasons) == 0 {
-		return
-	}
-	if r.untrustedBefore == nil {
-		r.untrustedBefore = make(map[string][]string)
-	}
-	r.untrustedBefore[key] = reasons
-}
-
-// beforeReasons returns any pre-repair untrusted reasons recorded for idKey
-// or path.
-func (r RootReport) beforeReasons(idKey, path string) []string {
-	var reasons []string
-	if idKey != "" {
-		reasons = append(reasons, r.untrustedBefore[idKey]...)
-	}
-	for _, reason := range r.untrustedBefore[entryPathKey(path)] {
-		if !slices.Contains(reasons, reason) {
-			reasons = append(reasons, reason)
-		}
-	}
-	return reasons
+	return fmt.Sprintf("%s; check it, then copy it to a new file with owner Administrators and only inherited permissions, or remove it, and run googet again", what)
 }

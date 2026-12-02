@@ -16,7 +16,7 @@ limitations under the License.
 package system
 
 import (
-	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -52,9 +52,9 @@ func writeFile(t *testing.T, path, data string) {
 	}
 }
 
-func checkEntriesOK(t *testing.T, root string, prep RootReport) EntryReport {
+func checkEntriesOK(t *testing.T, root string) EntryReport {
 	t.Helper()
-	r, err := CheckEntries(root, testEntryRules, prep)
+	r, err := CheckEntries(root, defaultEntryPolicy())
 	if err != nil {
 		t.Fatalf("CheckEntries(%q) failed: %v", root, err)
 	}
@@ -141,13 +141,13 @@ func TestCheckEntriesQuarantinesUntrustedConf(t *testing.T) {
 	conf := filepath.Join(root, "googet.conf")
 	writeFile(t, conf, "proxyserver: x")
 	setDescriptor(t, conf, usersOwner)
-	r := checkEntriesOK(t, root, RootReport{})
+	r := checkEntriesOK(t, root)
 	checkQuarantined(t, r, conf, "proxyserver: x")
 	if len(r.Removed) > 0 {
 		t.Errorf("CheckEntries removed %q, want nothing removed", r.Removed)
 	}
 	// The renamed file matches no rule, so the next check passes.
-	if r := checkEntriesOK(t, root, RootReport{}); r.Changed() || r.Failed() {
+	if r := checkEntriesOK(t, root); r.Changed() || r.Failed() {
 		t.Errorf("second CheckEntries = %+v, want no change", r)
 	}
 }
@@ -157,7 +157,7 @@ func TestCheckEntriesQuarantinesUntrustedRepo(t *testing.T) {
 	repo := filepath.Join(root, "repos", "x.repo")
 	writeFile(t, repo, "- name: x")
 	setDescriptor(t, repo, usersOwner)
-	r := checkEntriesOK(t, root, RootReport{})
+	r := checkEntriesOK(t, root)
 	checkQuarantined(t, r, repo, "- name: x")
 	// This is the pattern that repo.ConfigFiles reads.
 	if got, err := filepath.Glob(filepath.Join(root, "repos", "*.repo")); err != nil || len(got) > 0 {
@@ -173,7 +173,7 @@ func TestCheckEntriesFailsOnUntrustedDatabase(t *testing.T) {
 			writeFile(t, path, "data")
 			setDescriptor(t, path, usersOwner)
 			before := snapshot(t, path)
-			r := checkEntriesOK(t, root, RootReport{})
+			r := checkEntriesOK(t, root)
 			if r.Changed() || len(r.Failures) != 1 || !strings.Contains(r.Failures[0], path) || !strings.Contains(r.Failures[0], sidUsers) {
 				t.Errorf("CheckEntries = %+v, want one failure about %q and %s and no change", r, path, sidUsers)
 			}
@@ -192,7 +192,7 @@ func TestCheckEntriesRemovesUntrustedLockAndLogs(t *testing.T) {
 		setDescriptor(t, p, usersOwner)
 		paths = append(paths, p)
 	}
-	r := checkEntriesOK(t, root, RootReport{})
+	r := checkEntriesOK(t, root)
 	if diff := cmp.Diff(sortedCopy(paths), sortedCopy(r.Removed)); diff != "" || r.Failed() {
 		t.Errorf("CheckEntries = %+v, want the lock and logs removed and no failure; Removed mismatch (-want +got):\n%s", r, diff)
 	}
@@ -218,7 +218,7 @@ func TestCheckEntriesRemovesUntrustedCacheEntries(t *testing.T) {
 	setDescriptor(t, tree, usersOwner)
 	kept := filepath.Join(cache, "kept.goo")
 	writeFile(t, kept, "kept")
-	r := checkEntriesOK(t, root, RootReport{})
+	r := checkEntriesOK(t, root)
 	if diff := cmp.Diff(sortedCopy([]string{pkg, tree}), sortedCopy(r.Removed)); diff != "" || r.Failed() {
 		t.Errorf("CheckEntries = %+v, want the untrusted cache entries removed and no failure; Removed mismatch (-want +got):\n%s", r, diff)
 	}
@@ -244,7 +244,7 @@ func TestCheckEntriesRemovesLinks(t *testing.T) {
 	if out, err := exec.Command("cmd", "/c", "mklink", fileLink, sentinel).CombinedOutput(); err != nil {
 		t.Fatalf("mklink %q %q: %v\n%s", fileLink, sentinel, err, out)
 	}
-	r := checkEntriesOK(t, root, RootReport{})
+	r := checkEntriesOK(t, root)
 	want := []string{repoLink, otherLink, fileLink, cacheLink}
 	if diff := cmp.Diff(sortedCopy(want), sortedCopy(r.Removed)); diff != "" {
 		t.Errorf("CheckEntries Removed mismatch (-want +got):\n%s", diff)
@@ -268,7 +268,7 @@ func TestCheckEntriesTreatsHardLinkAsUntrusted(t *testing.T) {
 	if err := os.Link(other, conf); err != nil {
 		t.Fatal(err)
 	}
-	r := checkEntriesOK(t, root, RootReport{})
+	r := checkEntriesOK(t, root)
 	checkQuarantined(t, r, conf, "proxyserver: x")
 	if !strings.Contains(r.Failures[0], "2 hard links") {
 		t.Errorf("CheckEntries failure = %q, want it to mention the hard links", r.Failures[0])
@@ -284,7 +284,7 @@ func TestCheckEntriesTreatsUsersWriteACEAsUntrusted(t *testing.T) {
 	if s, _ := descriptor(t, conf); s.OwnerSID != sidAdministrators {
 		t.Fatalf("precondition: owner of %q = %s, want %s", conf, s.OwnerSID, sidAdministrators)
 	}
-	r := checkEntriesOK(t, root, RootReport{})
+	r := checkEntriesOK(t, root)
 	checkQuarantined(t, r, conf, "x")
 	if !strings.Contains(r.Failures[0], sidUsers) {
 		t.Errorf("CheckEntries failure = %q, want it to mention %s", r.Failures[0], sidUsers)
@@ -307,7 +307,7 @@ func TestCheckEntriesDistrustsLocalAccountOwner(t *testing.T) {
 		writeFile(t, p, "x")
 		setDescriptor(t, p, owner)
 	}
-	r := checkEntriesOK(t, root, RootReport{})
+	r := checkEntriesOK(t, root)
 	if diff := cmp.Diff(sortedCopy([]string{lock, cache}), sortedCopy(r.Removed)); diff != "" {
 		t.Errorf("CheckEntries Removed mismatch (-want +got):\n%s", diff)
 	}
@@ -339,7 +339,7 @@ func TestCheckEntriesLeavesHealthyRootUnchanged(t *testing.T) {
 	for _, p := range paths {
 		before = append(before, snapshot(t, p))
 	}
-	if r := checkEntriesOK(t, root, RootReport{}); r.Changed() || r.Failed() {
+	if r := checkEntriesOK(t, root); r.Changed() || r.Failed() {
 		t.Errorf("CheckEntries = %+v, want no change", r)
 	}
 	for i, p := range paths {
@@ -347,75 +347,10 @@ func TestCheckEntriesLeavesHealthyRootUnchanged(t *testing.T) {
 	}
 }
 
-func TestCheckEntriesUsesPermissionsBeforeRootRepair(t *testing.T) {
-	requireElevated(t)
-	root := filepath.Join(t.TempDir(), "googet")
-	mkdir(t, root)
-	// Users can change everything in the root; the entries below inherit
-	// that and are owned by Administrators.
-	setDescriptor(t, root, "D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;BU)")
-	mkdir(t, filepath.Join(root, "repos"))
-	conf := filepath.Join(root, "googet.conf")
-	repo := filepath.Join(root, "repos", "x.repo")
-	db := filepath.Join(root, "googet.db")
-	for _, p := range []string{conf, repo, db} {
-		writeFile(t, p, "x")
-		if s, _ := descriptor(t, p); !isTrustedOwner(s.OwnerSID) {
-			t.Fatalf("precondition: owner of %q = %s, want a trusted owner", p, s.OwnerSID)
-		}
-	}
-	prep := prepareRoot(t, root)
-	if !prep.DACLReplaced {
-		t.Fatalf("PrepareRoot(%q) = %+v, want the DACL replaced", root, prep)
-	}
-	for _, p := range []string{conf, repo, db} {
-		info, err := inspectEntry(p)
-		if err != nil || info == nil {
-			t.Fatalf("inspectEntry(%q) = %v, %v", p, info, err)
-		}
-		if !info.id.is128 {
-			t.Errorf("fileIdentity(%q) did not use 128-bit FileIdInfo", p)
-		}
-		if got := prep.beforeReasons(info.id.key(), p); len(got) == 0 {
-			t.Errorf("PrepareRoot didn't record that %q wasn't trusted before the repair (key %q)", p, info.id.key())
-		}
-	}
-	// Verify file-ID tracking survives a rename: move repo to a new .repo name
-	// before CheckEntries and confirm it is still recognized as untrusted.
-	renamedRepo := filepath.Join(root, "repos", "moved.repo")
-	if err := os.Rename(repo, renamedRepo); err != nil {
-		t.Fatalf("Rename(%q, %q): %v", repo, renamedRepo, err)
-	}
-	r := checkEntriesOK(t, root, prep)
-	if _, ok := r.Quarantined[conf]; !ok {
-		t.Errorf("CheckEntries = %+v, want %q renamed", r, conf)
-	}
-	if _, ok := r.Quarantined[renamedRepo]; !ok {
-		t.Errorf("CheckEntries = %+v, want renamed %q quarantined via file ID", r, renamedRepo)
-	}
-	if len(r.Failures) != 3 {
-		t.Errorf("CheckEntries failures = %q, want three", r.Failures)
-	}
-	for _, f := range r.Failures {
-		if !strings.Contains(f, "before googet reset the permissions") {
-			t.Errorf("failure = %q, want it to mention the pre-repair permissions", f)
-		}
-	}
-	checkContent(t, db, "x")
-}
-
-func TestCheckEntriesWithoutRepairRecordsNothing(t *testing.T) {
-	root := newEntriesRoot(t)
-	writeFile(t, filepath.Join(root, "googet.conf"), "x")
-	if prep := prepareRoot(t, root); prep.untrustedBefore != nil {
-		t.Errorf("PrepareRoot on a prepared root recorded %v, want nothing", prep.untrustedBefore)
-	}
-}
-
 func TestCheckEntriesWithoutRoot(t *testing.T) {
 	requireElevated(t)
 	root := filepath.Join(t.TempDir(), "googet")
-	if r, err := CheckEntries(root, testEntryRules, RootReport{}); err == nil {
+	if r, err := CheckEntries(root, defaultEntryPolicy()); err == nil {
 		t.Errorf("CheckEntries(%q) = %+v, want an error for a missing root", root, r)
 	}
 }
@@ -435,7 +370,7 @@ func TestCheckEntriesQuarantineNameCollisionDoesNotOverwrite(t *testing.T) {
 	writeFile(t, existing, "existing")
 	before := snapshot(t, existing)
 
-	if r, err := CheckEntries(root, testEntryRules, RootReport{}); err == nil {
+	if r, err := CheckEntries(root, defaultEntryPolicy()); err == nil {
 		t.Fatalf("CheckEntries with colliding target %q = %+v, want an error", existing, r)
 	}
 	checkContent(t, existing, "existing")
@@ -537,7 +472,7 @@ func TestCheckEntriesRemovesUntrustedCacheTreeWithNestedLinks(t *testing.T) {
 	}
 	setDescriptor(t, tree, usersOwner)
 
-	r := checkEntriesOK(t, root, RootReport{})
+	r := checkEntriesOK(t, root)
 	if diff := cmp.Diff([]string{tree}, r.Removed); diff != "" || r.Failed() {
 		t.Errorf("CheckEntries = %+v, want %q removed with no failure; Removed mismatch (-want +got):\n%s", r, tree, diff)
 	}
@@ -599,7 +534,7 @@ func TestCheckEntriesHardLinksOnLogAndDB(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	r := checkEntriesOK(t, root, RootReport{})
+	r := checkEntriesOK(t, root)
 	if diff := cmp.Diff([]string{logPath}, r.Removed); diff != "" {
 		t.Errorf("CheckEntries Removed mismatch (-want +got):\n%s", diff)
 	}
@@ -624,7 +559,7 @@ func TestCheckEntriesHeldLocks(t *testing.T) {
 		}
 		defer cleanup()
 
-		r := checkEntriesOK(t, root, RootReport{})
+		r := checkEntriesOK(t, root)
 		if r.Changed() || r.Failed() {
 			t.Errorf("CheckEntries with held trusted lock = %+v, want no change and no failure", r)
 		}
@@ -646,82 +581,9 @@ func TestCheckEntriesHeldLocks(t *testing.T) {
 		}
 		defer f.Close()
 
-		if r, err := CheckEntries(root, testEntryRules, RootReport{}); err == nil {
+		if r, err := CheckEntries(root, defaultEntryPolicy()); err == nil {
 			t.Errorf("CheckEntries with held untrusted lock = %+v, want an error", r)
 		}
-	})
-}
-
-func TestCheckEntriesPreRepairSubdirAndSkipsSubdirLinks(t *testing.T) {
-	t.Run("canonical root with untrusted repos subdir records inherited ACE before reset", func(t *testing.T) {
-		root := newEntriesRoot(t)
-		repos := filepath.Join(root, "repos")
-		// Give repos an explicit Users modify ACE while the root stays canonical.
-		setDescriptor(t, repos, "D:AI(A;OICI;0x1301bf;;;BU)")
-		repo := filepath.Join(repos, "x.repo")
-		writeFile(t, repo, "- name: x")
-		if s, _ := descriptor(t, repo); !isTrustedOwner(s.OwnerSID) {
-			t.Fatalf("precondition: owner of %q = %s, want a trusted owner", repo, s.OwnerSID)
-		}
-
-		prep := prepareRoot(t, root)
-		if prep.DACLReplaced {
-			t.Fatalf("PrepareRoot(%q) replaced root DACL, want only subdir repair: %+v", root, prep)
-		}
-		if diff := cmp.Diff([]string{repos}, prep.RepairedSubdirs); diff != "" {
-			t.Fatalf("PrepareRoot RepairedSubdirs mismatch (-want +got):\n%s", diff)
-		}
-		info, err := inspectEntry(repo)
-		if err != nil || info == nil {
-			t.Fatalf("inspectEntry(%q) = %v, %v", repo, info, err)
-		}
-		if got := prep.beforeReasons(info.id.key(), repo); len(got) == 0 {
-			t.Fatalf("PrepareRoot didn't record pre-repair reasons for %q (key %q)", repo, info.id.key())
-		}
-		// Verify PrepareRoot propagated repos's repaired DACL to repo so only
-		// prep's pre-repair record makes it untrusted.
-		if s, _ := descriptor(t, repo); len(aclReasons(s, false)) != 0 {
-			t.Fatalf("after PrepareRoot, %q still has untrusted current ACL: %+v", repo, s)
-		}
-
-		r := checkEntriesOK(t, root, prep)
-		checkQuarantined(t, r, repo, "- name: x")
-		if !strings.Contains(r.Failures[0], "before googet reset the permissions") {
-			t.Errorf("failure = %q, want it to mention the pre-repair permissions", r.Failures[0])
-		}
-	})
-
-	t.Run("root repair refuses subdir junction without reading target", func(t *testing.T) {
-		requireElevated(t)
-		root := filepath.Join(t.TempDir(), "googet")
-		mkdir(t, root)
-		setDescriptor(t, root, "D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;BU)")
-		target := t.TempDir()
-		sentinel := filepath.Join(target, "x.repo")
-		writeFile(t, sentinel, "- name: x")
-		setDescriptor(t, sentinel, "D:PAI(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1301bf;;;BU)")
-		targetBefore := snapshot(t, target)
-		sentinelBefore := snapshot(t, sentinel)
-
-		reposLink := filepath.Join(root, "repos")
-		mklink(t, reposLink, target)
-
-		prep, err := PrepareRoot(root, testSubdirs)
-		if err == nil || !strings.Contains(err.Error(), "reparse point") {
-			t.Fatalf("PrepareRoot(%q) = %+v, %v; want a reparse point error", root, prep, err)
-		}
-		sentinelInfo, err := inspectEntry(sentinel)
-		if err != nil || sentinelInfo == nil {
-			t.Fatalf("inspectEntry(%q) = %v, %v", sentinel, sentinelInfo, err)
-		}
-		if got := prep.beforeReasons(sentinelInfo.id.key(), filepath.Join(reposLink, "x.repo")); len(got) != 0 {
-			t.Errorf("PrepareRoot recorded entry through junction: %q", got)
-		}
-		if _, err := os.Lstat(reposLink); err != nil {
-			t.Errorf("PrepareRoot removed subdir junction %q (Lstat error: %v)", reposLink, err)
-		}
-		checkSnapshot(t, target, targetBefore)
-		checkSnapshot(t, sentinel, sentinelBefore)
 	})
 }
 
@@ -734,7 +596,7 @@ func TestCheckEntriesRefusesLinkOrFileAtRootAndSubdir(t *testing.T) {
 
 	rootLink := filepath.Join(t.TempDir(), "root_link")
 	mklink(t, rootLink, target)
-	if r, err := CheckEntries(rootLink, testEntryRules, RootReport{}); err == nil {
+	if r, err := CheckEntries(rootLink, defaultEntryPolicy()); err == nil {
 		t.Errorf("CheckEntries on junction root = %+v, want an error", r)
 	}
 	checkSnapshot(t, target, targetBefore)
@@ -745,7 +607,7 @@ func TestCheckEntriesRefusesLinkOrFileAtRootAndSubdir(t *testing.T) {
 		t.Fatal(err)
 	}
 	mklink(t, repos, target)
-	if r, err := CheckEntries(root, testEntryRules, RootReport{}); err == nil {
+	if r, err := CheckEntries(root, defaultEntryPolicy()); err == nil {
 		t.Errorf("CheckEntries with junction repos = %+v, want an error", r)
 	}
 	checkSnapshot(t, target, targetBefore)
@@ -775,146 +637,171 @@ func TestClearReadOnly(t *testing.T) {
 	}
 }
 
-func TestPrepareRootRetryAfterInterruptedRepair(t *testing.T) {
-	requireElevated(t)
-
-	t.Run("root repair retry", func(t *testing.T) {
-		root := filepath.Join(t.TempDir(), "googet")
-		mkdir(t, root)
-		setDescriptor(t, root, "D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;BU)")
-		conf := filepath.Join(root, "googet.conf")
-		writeFile(t, conf, "x")
-
-		origWrite := writeSecurity
-		writeSecurity = func(h windows.Handle, info windows.SECURITY_INFORMATION, owner *windows.SID, dacl *windows.ACL) error {
-			return errors.New("injected repair failure")
-		}
-		t.Cleanup(func() { writeSecurity = origWrite })
-
-		if _, err := PrepareRoot(root, testSubdirs); err == nil {
-			t.Fatalf("PrepareRoot(%q) succeeded with failing writeSecurity, want error", root)
-		}
-		// After the interrupted repair, the root has the non-inheritable temporary
-		// lock DACL (so classifyRoot still requires ReplaceDACL) and conf still
-		// retains its inherited Users-modify ACE (lockRootNoPropagate didn't
-		// propagate).
-		rs, _ := descriptor(t, root)
-		if plan := classifyRoot(rs); !plan.ReplaceDACL {
-			t.Fatalf("after interrupted repair, classifyRoot = %+v, want ReplaceDACL=true", plan)
-		}
-		if cs, _ := descriptor(t, conf); len(aclReasons(cs, false)) == 0 {
-			t.Fatalf("lockRootNoPropagate unexpectedly propagated to %q: %+v", conf, cs)
-		}
-
-		// Retry without the injected failure: PrepareRoot must restore the
-		// exact canonical DACL (no duplicate BU ACE), propagate canonical ACEs
-		// to conf, and record conf's pre-repair untrusted ACL.
-		writeSecurity = origWrite
-		prep := prepareRoot(t, root)
-		if !prep.DACLReplaced {
-			t.Errorf("retry PrepareRoot = %+v, want DACLReplaced=true", prep)
-		}
-		checkCanonicalRoot(t, root, "")
-		if cs, _ := descriptor(t, conf); len(aclReasons(cs, false)) != 0 {
-			t.Errorf("after retry PrepareRoot, %q still has untrusted ACL: %+v", conf, cs)
-		}
-		info, err := inspectEntry(conf)
-		if err != nil || info == nil {
-			t.Fatalf("inspectEntry(%q) = %v, %v", conf, info, err)
-		}
-		if got := prep.beforeReasons(info.id.key(), conf); len(got) == 0 {
-			t.Errorf("retry PrepareRoot didn't record pre-repair reasons for %q", conf)
-		}
-	})
-
-	t.Run("root repair retry preserves custom read-only ACE and reports partial owner reset", func(t *testing.T) {
-		root := filepath.Join(t.TempDir(), "googet")
-		mkdir(t, root)
-		setDescriptor(t, root, usersOwner+"D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;BU)(A;OICI;0x1200a9;;;WD)")
-
-		origWrite := writeSecurity
-		writeSecurity = func(h windows.Handle, info windows.SECURITY_INFORMATION, owner *windows.SID, dacl *windows.ACL) error {
-			return errors.New("injected repair failure")
-		}
-		t.Cleanup(func() { writeSecurity = origWrite })
-
-		partial, err := PrepareRoot(root, testSubdirs)
-		if err == nil {
-			t.Fatalf("PrepareRoot(%q) succeeded with failing writeSecurity, want error", root)
-		}
-		if !partial.OwnerReset || partial.DACLReplaced {
-			t.Errorf("partial PrepareRoot report = %+v, want OwnerReset=true, DACLReplaced=false", partial)
-		}
-
-		writeSecurity = origWrite
-		prep := prepareRoot(t, root)
-		if prep.OwnerReset || !prep.DACLReplaced {
-			t.Errorf("retry PrepareRoot = %+v, want OwnerReset=false, DACLReplaced=true", prep)
-		}
-		checkCanonicalRoot(t, root, sidAdministrators, allow(oici, readMask, sidEveryone))
-	})
-
-	t.Run("subdir repair retry", func(t *testing.T) {
-		root := newEntriesRoot(t)
-		repos := filepath.Join(root, "repos")
-		setDescriptor(t, repos, "D:AI(A;OICI;0x1301bf;;;BU)")
-		repo := filepath.Join(repos, "x.repo")
-		writeFile(t, repo, "- name: x")
-
-		origWrite := writeSecurity
-		writeSecurity = func(h windows.Handle, info windows.SECURITY_INFORMATION, owner *windows.SID, dacl *windows.ACL) error {
-			return errors.New("injected subdir reset failure")
-		}
-		t.Cleanup(func() { writeSecurity = origWrite })
-
-		if _, err := PrepareRoot(root, testSubdirs); err == nil {
-			t.Fatalf("PrepareRoot(%q) succeeded with failing writeSecurity, want error", root)
-		}
-		if rs, _ := descriptor(t, repos); !subdirNeedsReset(rs) {
-			t.Fatalf("after interrupted subdir repair, subdirNeedsReset(%q) = false, want true: %+v", repos, rs)
-		}
-		if cs, _ := descriptor(t, repo); len(aclReasons(cs, false)) == 0 {
-			t.Fatalf("lockDirNoPropagate unexpectedly propagated to %q: %+v", repo, cs)
-		}
-
-		writeSecurity = origWrite
-		prep := prepareRoot(t, root)
-		if diff := cmp.Diff([]string{repos}, prep.RepairedSubdirs); diff != "" {
-			t.Errorf("retry PrepareRoot RepairedSubdirs mismatch (-want +got):\n%s", diff)
-		}
-		if rs, _ := descriptor(t, repos); subdirNeedsReset(rs) || !inheritsCanonical(rs) {
-			t.Errorf("after retry PrepareRoot, %q state = %+v, want canonical inheritance", repos, rs)
-		}
-		if cs, _ := descriptor(t, repo); len(aclReasons(cs, false)) != 0 {
-			t.Errorf("after retry PrepareRoot, %q still has untrusted ACL: %+v", repo, cs)
-		}
-		r := checkEntriesOK(t, root, prep)
-		checkQuarantined(t, r, repo, "- name: x")
-	})
-
-	t.Run("non-directory subdir fails before root repair propagates", func(t *testing.T) {
-		root := filepath.Join(t.TempDir(), "googet")
-		mkdir(t, root)
-		setDescriptor(t, root, "D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;BU)")
-		conf := filepath.Join(root, "googet.conf")
-		writeFile(t, conf, "x")
-		cacheFile := filepath.Join(root, "cache")
-		writeFile(t, cacheFile, "not a directory")
-
-		if _, err := PrepareRoot(root, testSubdirs); err == nil || !strings.Contains(err.Error(), "isn't a directory") {
-			t.Fatalf("PrepareRoot(%q) with file at cache = %v, want non-directory error", root, err)
-		}
-		// repairRoot must not have run, so conf still retains its untrusted
-		// inherited ACE and will be recorded on retry once cache is removed.
-		if cs, _ := descriptor(t, conf); len(aclReasons(cs, false)) == 0 {
-			t.Fatalf("PrepareRoot cleared untrusted inherited ACE on %q before failing on non-directory subdir: %+v", conf, cs)
-		}
-
-		if err := os.Remove(cacheFile); err != nil {
+func TestCheckEntriesWOFAndSymlinkAndPreOpenedWriter(t *testing.T) {
+	t.Run("non-surrogate reparse point is treated as regular", func(t *testing.T) {
+		requireElevated(t)
+		// AF_UNIX socket paths are limited to 108 bytes on Windows, so keep the
+		// temporary directory path short.
+		tmp, err := os.MkdirTemp("", "gg")
+		if err != nil {
 			t.Fatal(err)
 		}
-		prep := prepareRoot(t, root)
-		r := checkEntriesOK(t, root, prep)
-		checkQuarantined(t, r, conf, "x")
+		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+		root := filepath.Join(tmp, "g")
+		prepareRoot(t, root)
+		logPath := filepath.Join(root, "googet.log")
+		ln, err := net.Listen("unix", logPath)
+		if err != nil {
+			t.Fatalf("net.Listen(unix, %q): %v", logPath, err)
+		}
+		ln.(*net.UnixListener).SetUnlinkOnClose(false)
+		if err := ln.Close(); err != nil {
+			t.Fatalf("closing unix listener: %v", err)
+		}
+		// Verify that Windows exposes FILE_ATTRIBUTE_REPARSE_POINT with a
+		// non-surrogate tag (IO_REPARSE_TAG_AF_UNIX = 0x80000023) so this test
+		// exercises isNameSurrogateReparse in both listDir and entryType.
+		var tagInfo fileAttributeTagInfo
+		h, err := openNoFollow(logPath, inspectAccess, shareAll)
+		if err != nil {
+			t.Fatalf("openNoFollow(%q): %v", logPath, err)
+		}
+		err = windows.GetFileInformationByHandleEx(h, windows.FileAttributeTagInfo, (*byte)(unsafe.Pointer(&tagInfo)), uint32(unsafe.Sizeof(tagInfo)))
+		windows.CloseHandle(h)
+		if err != nil {
+			t.Fatalf("GetFileInformationByHandleEx(%q): %v", logPath, err)
+		}
+		const ioReparseTagAFUnix uint32 = 0x80000023
+		if tagInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0 || tagInfo.ReparseTag != ioReparseTagAFUnix {
+			t.Fatalf("precondition: %q attrs=%#x tag=%#x, want AF_UNIX reparse point (%#x)", logPath, tagInfo.FileAttributes, tagInfo.ReparseTag, ioReparseTagAFUnix)
+		}
+		if isNameSurrogateReparse(tagInfo.FileAttributes, tagInfo.ReparseTag) {
+			t.Fatalf("precondition: isNameSurrogateReparse(%#x, %#x) = true, want false", tagInfo.FileAttributes, tagInfo.ReparseTag)
+		}
+
+		if r := checkEntriesOK(t, root); r.Changed() || r.Failed() {
+			t.Errorf("CheckEntries on trusted non-surrogate reparse point = %+v, want no change and no failure", r)
+		}
+		if _, err := os.Lstat(logPath); err != nil {
+			t.Errorf("trusted non-surrogate reparse point %q missing: %v", logPath, err)
+		}
+
+		// An untrusted non-surrogate reparse point is still removed cleanly.
+		bu, err := windows.CreateWellKnownSid(windows.WinBuiltinUsersSid)
+		if err != nil {
+			t.Fatalf("CreateWellKnownSid(Users): %v", err)
+		}
+		if err := withPrivileges(func() error {
+			oh, err := openNoFollow(logPath, windows.WRITE_OWNER, shareAll)
+			if err != nil {
+				return err
+			}
+			defer windows.CloseHandle(oh)
+			return windows.SetSecurityInfo(oh, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, bu, nil, nil, nil)
+		}); err != nil {
+			t.Fatalf("setting Users owner on %q: %v", logPath, err)
+		}
+		if r := checkEntriesOK(t, root); !slices.Equal(r.Removed, []string{logPath}) || r.Failed() {
+			t.Errorf("CheckEntries on untrusted non-surrogate reparse point = %+v, want %q removed and no failure", r, logPath)
+		}
+		checkMissing(t, logPath)
+	})
+
+	t.Run("WOF-compressed log is treated as regular", func(t *testing.T) {
+		root := newEntriesRoot(t)
+		logPath := filepath.Join(root, "googet.log")
+		content := strings.Repeat("googet log line for WOF compression\n", 2048)
+		writeFile(t, logPath, content)
+		if out, err := exec.Command("compact", "/c", "/f", "/exe:xpress4k", logPath).CombinedOutput(); err != nil {
+			t.Fatalf("compact /c /f /exe:xpress4k %q: %v\n%s", logPath, err, out)
+		}
+
+		if r := checkEntriesOK(t, root); r.Changed() || r.Failed() {
+			t.Errorf("CheckEntries on trusted WOF-compressed log = %+v, want no change and no failure", r)
+		}
+		checkContent(t, logPath, content)
+
+		// An untrusted WOF-compressed log is still removed cleanly.
+		setDescriptor(t, logPath, usersOwner)
+		if r := checkEntriesOK(t, root); !slices.Equal(r.Removed, []string{logPath}) || r.Failed() {
+			t.Errorf("CheckEntries on untrusted WOF-compressed log = %+v, want %q removed and no failure", r, logPath)
+		}
+		checkMissing(t, logPath)
+	})
+
+	t.Run("symlinked log is removed without touching target", func(t *testing.T) {
+		root := newEntriesRoot(t)
+		target := filepath.Join(t.TempDir(), "target.log")
+		writeFile(t, target, "keep")
+		before := snapshot(t, target)
+		logPath := filepath.Join(root, "googet.log")
+		if out, err := exec.Command("cmd", "/c", "mklink", logPath, target).CombinedOutput(); err != nil {
+			t.Fatalf("mklink %q %q: %v\n%s", logPath, target, err, out)
+		}
+		r := checkEntriesOK(t, root)
+		if !slices.Equal(r.Removed, []string{logPath}) || r.Failed() {
+			t.Errorf("CheckEntries on symlinked log = %+v, want %q removed and no failure", r, logPath)
+		}
+		checkMissing(t, logPath)
+		checkContent(t, target, "keep")
+		checkSnapshot(t, target, before)
+	})
+
+	t.Run("pre-opened writer is isolated when copying to a new file or removing", func(t *testing.T) {
+		root := newEntriesRoot(t)
+		conf := filepath.Join(root, "googet.conf")
+		writeFile(t, conf, "progress: true\n")
+		setDescriptor(t, conf, usersOwner)
+		logPath := filepath.Join(root, "googet.log")
+		writeFile(t, logPath, "initial\n")
+		setDescriptor(t, logPath, usersOwner)
+
+		openSharedWriter := func(p string) windows.Handle {
+			t.Helper()
+			u, err := windows.UTF16PtrFromString(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, err := windows.CreateFile(u, windows.FILE_APPEND_DATA, shareAll, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+			if err != nil {
+				t.Fatalf("opening shared writer for %q: %v", p, err)
+			}
+			t.Cleanup(func() { windows.CloseHandle(h) })
+			return h
+		}
+		confWriter := openSharedWriter(conf)
+		logWriter := openSharedWriter(logPath)
+
+		r := checkEntriesOK(t, root)
+		checkQuarantined(t, r, conf, "progress: true\n")
+		if !strings.Contains(r.Failures[0], "copy its contents to a new file") || strings.Contains(r.Failures[0], "rename it back") {
+			t.Errorf("quarantine failure = %q, want copy-to-new-file guidance and no rename-back guidance", r.Failures[0])
+		}
+		if !slices.Equal(r.Removed, []string{logPath}) {
+			t.Errorf("CheckEntries Removed = %q, want [%q]", r.Removed, logPath)
+		}
+		checkMissing(t, logPath)
+
+		// Copying quarantined contents to a new file creates a distinct file
+		// object, so later writes on the pre-opened handle cannot change it.
+		b, err := os.ReadFile(r.Quarantined[conf])
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, conf, string(b))
+		writeFile(t, logPath, "fresh\n")
+
+		var written uint32
+		if err := windows.WriteFile(confWriter, []byte("extra\n"), &written, nil); err != nil {
+			t.Fatalf("writing through pre-opened conf handle: %v", err)
+		}
+		if err := windows.WriteFile(logWriter, []byte("extra\n"), &written, nil); err != nil {
+			t.Fatalf("writing through pre-opened log handle: %v", err)
+		}
+		checkContent(t, conf, "progress: true\n")
+		checkContent(t, logPath, "fresh\n")
+		if r := checkEntriesOK(t, root); r.Changed() || r.Failed() {
+			t.Errorf("CheckEntries after creating fresh files = %+v, want clean", r)
+		}
 	})
 }

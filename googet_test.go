@@ -513,6 +513,61 @@ func TestRootSubdirsMatchSettings(t *testing.T) {
 	}
 }
 
+func TestEntryPolicyFromSettings(t *testing.T) {
+	orig := settings.RootDir
+	t.Cleanup(func() { settings.RootDir = orig })
+	settings.RootDir = filepath.Join(t.TempDir(), "googet")
+
+	logName := filepath.Base(settings.LogFile())
+	want := system.EntryPolicy(system.RootEntryNames{
+		Lock:              filepath.Base(settings.LockFile()),
+		Log:               logName,
+		RotatedLogPattern: rotatedLogPattern(logName),
+		Conf:              filepath.Base(settings.ConfFile()),
+		DB:                filepath.Base(settings.DBFile()),
+		State:             filepath.Base(settings.StateFile()),
+		ReposDir:          filepath.Base(settings.RepoDir()),
+		CacheDir:          filepath.Base(settings.CacheDir()),
+	})
+	got := entryPolicy()
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("entryPolicy() mismatch (-want +got):\n%s", diff)
+	}
+	pre := system.EntryRulesForPhase(got, system.EntryPreLock)
+	post := system.EntryRulesForPhase(got, system.EntryPostLock)
+	if len(pre)+len(post) != len(got) {
+		t.Errorf("pre (%d) + post (%d) != total (%d)", len(pre), len(post), len(got))
+	}
+	if phase := rulePhase(pre); phase != "pre-lock" {
+		t.Errorf("rulePhase(pre) = %q, want %q", phase, "pre-lock")
+	}
+	if phase := rulePhase(post); phase != "post-lock" {
+		t.Errorf("rulePhase(post) = %q, want %q", phase, "post-lock")
+	}
+	for _, name := range []string{logName, logName + rotatedLogSuffix} {
+		matched := false
+		for _, r := range pre {
+			if r.Dir != "" {
+				continue
+			}
+			ok, err := filepath.Match(strings.ToLower(r.Pattern), strings.ToLower(name))
+			if err != nil {
+				t.Fatalf("filepath.Match(%q, %q): %v", r.Pattern, name, err)
+			}
+			if ok {
+				if r.Action != system.EntryRemove {
+					t.Errorf("%q matched pre-lock rule %+v, want EntryRemove", name, r)
+				}
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Errorf("%q matched no pre-lock rule in %+v", name, pre)
+		}
+	}
+}
+
 func TestRunPrepareRootBeforeSettingsInit(t *testing.T) {
 	t.Run("prepareRoot failure skips googet.conf", func(t *testing.T) {
 		root := t.TempDir()
@@ -674,14 +729,13 @@ func TestRunCallOrder(t *testing.T) {
 			if tc.elevated {
 				skipUnlessElevatedOnWindows(t)
 			}
-			trace := filepath.Join(t.TempDir(), "trace.txt")
 			args := append([]string{"-root", tc.root(t), "-system_log=false", "-noconfirm"}, tc.args...)
-			code, out := runGoogetEnv(t, tc.admin, []string{childTraceEnv + "=" + trace}, args...)
-			if code != tc.wantCode {
-				t.Errorf("googet %q exit code = %d, want %d; output:\n%s", tc.args, code, tc.wantCode, out)
+			res := runGoogetSplit(t, tc.admin, args...)
+			if res.code != tc.wantCode {
+				t.Errorf("googet %q exit code = %d, want %d; output:\n%s", tc.args, res.code, tc.wantCode, res.output())
 			}
-			if diff := cmp.Diff(tc.want, readTrace(t, trace)); diff != "" {
-				t.Errorf("googet %q calls mismatch (-want +got):\n%s\noutput:\n%s", tc.args, diff, out)
+			if diff := cmp.Diff(tc.want, res.trace); diff != "" {
+				t.Errorf("googet %q calls mismatch (-want +got):\n%s\noutput:\n%s", tc.args, diff, res.output())
 			}
 		})
 	}
@@ -718,12 +772,12 @@ func TestRunQuarantinesUntrustedConfAndRepo(t *testing.T) {
 		t.Fatalf("precondition: repo.ConfigFiles(%q) = %v, %v; want x.repo", repos, rfs, err)
 	}
 
-	trace := filepath.Join(t.TempDir(), "trace.txt")
-	code, out := runGoogetEnv(t, true, []string{childTraceEnv + "=" + trace}, args...)
-	if code != 1 {
-		t.Errorf("googet clean with untrusted files exit code = %d, want 1; output:\n%s", code, out)
+	res := runGoogetSplit(t, true, args...)
+	if res.code != 1 {
+		t.Errorf("googet clean with untrusted files exit code = %d, want 1; output:\n%s", res.code, res.output())
 	}
-	calls := readTrace(t, trace)
+	out := res.output()
+	calls := res.trace
 	for _, forbidden := range []string{"loadConf", "createDB", "mkdirAll:cache", "mkdirAll:repos", "execute"} {
 		for _, got := range calls {
 			if got == forbidden {
@@ -773,15 +827,14 @@ func TestRunConfQuarantineSkipsLoadConfAndLogsFailure(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "googet.conf"), []byte("lockfilemaxage: 1m\n"), 0666); err != nil {
 		t.Fatal(err)
 	}
-	trace := filepath.Join(t.TempDir(), "trace.txt")
-	code, out := runGoogetEnv(t, true, []string{
+	res := runGoogetSplitEnv(t, true, []string{
 		childPrepareModeEnv + "=created",
 		childCheckModeEnv + "=lock-fail",
-		childTraceEnv + "=" + trace,
 		childRecordLockAgeEnv + "=1",
 	}, "-root", root, "-system_log=false", "-noconfirm", "clean")
-	if code != 1 {
-		t.Errorf("exit code = %d, want 1; output:\n%s", code, out)
+	out := res.output()
+	if res.code != 1 {
+		t.Errorf("exit code = %d, want 1; output:\n%s", res.code, out)
 	}
 	wantCalls := []string{
 		"isAdmin",
@@ -792,7 +845,7 @@ func TestRunConfQuarantineSkipsLoadConfAndLogsFailure(t *testing.T) {
 		"checkEntries:post-lock",
 		"rotateLog",
 	}
-	if diff := cmp.Diff(wantCalls, readTrace(t, trace)); diff != "" {
+	if diff := cmp.Diff(wantCalls, res.trace); diff != "" {
 		t.Errorf("call order mismatch (-want +got):\n%s\noutput:\n%s", diff, out)
 	}
 	if got := recordedLockAge(out); got != (24 * time.Hour).String() {
@@ -890,16 +943,15 @@ func TestRunPostLockFailureAndCheckErrorsStopEarly(t *testing.T) {
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
 			root := filepath.Join(t.TempDir(), "googet")
-			trace := filepath.Join(t.TempDir(), "trace.txt")
-			code, out := runGoogetEnv(t, true, []string{
+			res := runGoogetSplitEnv(t, true, []string{
 				childPrepareModeEnv + "=" + tc.prepareMode,
 				childCheckModeEnv + "=" + tc.mode,
-				childTraceEnv + "=" + trace,
 			}, "-root", root, "-system_log=false", "-noconfirm", "listrepos")
-			if code != 1 {
-				t.Errorf("exit code = %d, want 1; output:\n%s", code, out)
+			out := res.output()
+			if res.code != 1 {
+				t.Errorf("exit code = %d, want 1; output:\n%s", res.code, out)
 			}
-			if diff := cmp.Diff(tc.wantCalls, readTrace(t, trace)); diff != "" {
+			if diff := cmp.Diff(tc.wantCalls, res.trace); diff != "" {
 				t.Errorf("call order mismatch (-want +got):\n%s\noutput:\n%s", diff, out)
 			}
 			if tc.wantLog != "" {
@@ -1737,12 +1789,11 @@ func TestRunUntrustedStateFailsBeforeCreateDB(t *testing.T) {
 			if out, err := exec.Command("icacls", stateFile, "/setowner", "*S-1-5-32-545").CombinedOutput(); err != nil {
 				t.Fatalf("icacls %q /setowner: %v\n%s", stateFile, err, out)
 			}
-			trace := filepath.Join(t.TempDir(), "trace.txt")
-			code, out := runGoogetEnv(t, true, []string{childTraceEnv + "=" + trace}, "-root", root, "-system_log=false", "-noconfirm", "clean")
-			if code != 1 {
-				t.Errorf("exit code = %d, want 1; output:\n%s", code, out)
+			res := runGoogetSplit(t, true, "-root", root, "-system_log=false", "-noconfirm", "clean")
+			if res.code != 1 {
+				t.Errorf("exit code = %d, want 1; output:\n%s", res.code, res.output())
 			}
-			calls := readTrace(t, trace)
+			calls := res.trace
 			for _, forbidden := range []string{"createDB", "mkdirAll:cache", "mkdirAll:repos", "execute"} {
 				for _, got := range calls {
 					if got == forbidden {

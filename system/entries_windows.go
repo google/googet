@@ -110,17 +110,11 @@ type fileID struct {
 	is128  bool
 }
 
-func (id fileID) key() string {
-	if id.is128 {
-		return fmt.Sprintf("id128:%016x:%x", id.volume, id.id)
-	}
-	return fmt.Sprintf("id64:%016x:%x", id.volume, id.id[:8])
-}
-
 // dirEntry is an entry of a directory listing.
 type dirEntry struct {
-	name  string
-	attrs uint32
+	name       string
+	attrs      uint32
+	reparseTag uint32
 }
 
 // entryInfo is what inspectEntry reads.
@@ -133,15 +127,31 @@ type entryInfo struct {
 // tests can fix it.
 var now = time.Now
 
+func notFound(err error) bool {
+	return errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND)
+}
+
+// entryType reports whether the open handle h is a directory and whether it
+// is a name-surrogate reparse point (such as a junction or symbolic link).
+// Non-surrogate reparse points, such as NTFS deduplicated or WOF-compressed
+// files, are treated as regular files.
+func entryType(h windows.Handle) (isDir, isLink bool, err error) {
+	var info fileAttributeTagInfo
+	if err := windows.GetFileInformationByHandleEx(h, windows.FileAttributeTagInfo, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+		return false, false, err
+	}
+	return info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0, isNameSurrogateReparse(info.FileAttributes, info.ReparseTag), nil
+}
+
 // CheckEntries checks the direct children of the googet root, and of its
 // subdirectories, that rules name, and applies the rules' actions to those
-// that aren't trusted. An entry is trusted if it isn't a reparse point, has
-// one hard link, its owner is trusted as PrepareRoot defines it, and its
-// DACL, explicit and inherited ACEs alike, lets no one else change it. prep
-// is the report of PrepareRoot for the same root: an entry that wasn't
-// trusted before PrepareRoot reset the permissions above it isn't trusted.
-// Links are never followed.
-func CheckEntries(root string, rules []EntryRule, prep RootReport) (EntryReport, error) {
+// that aren't trusted. An entry is trusted if it isn't a name-surrogate
+// reparse point, has one hard link, its owner is Administrators, SYSTEM or
+// TrustedInstaller, and its current DACL, explicit and inherited ACEs alike,
+// lets no one else change it. CheckEntries checks only the current owner and
+// permissions: install.ps1 hardens the root and its existing entries first
+// before upgrades. Links are never followed.
+func CheckEntries(root string, rules []EntryRule) (EntryReport, error) {
 	var r EntryReport
 	if err := validateRules(rules); err != nil {
 		return r, err
@@ -150,11 +160,11 @@ func CheckEntries(root string, rules []EntryRule, prep RootReport) (EntryReport,
 	if err != nil {
 		return r, err
 	}
-	err = runWithPrivileges(func() error { return checkEntries(root, rules, prep, &r) })
+	err = runWithPrivileges(func() error { return checkEntries(root, rules, &r) })
 	return r, err
 }
 
-func checkEntries(root string, rules []EntryRule, prep RootReport, r *EntryReport) error {
+func checkEntries(root string, rules []EntryRule, r *EntryReport) error {
 	// PrepareRoot has checked the root and its subdirectories, and only
 	// trusted principals can rename them, so they are shared for delete:
 	// another googet run that is preparing the root may open them with
@@ -168,14 +178,14 @@ func checkEntries(root string, rules []EntryRule, prep RootReport, r *EntryRepor
 	}
 	defer windows.CloseHandle(rh)
 	for _, dir := range ruleDirs(rules) {
-		if err := checkDir(root, dir, rh, rules, prep, r); err != nil {
+		if err := checkDir(root, dir, rh, rules, r); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func checkDir(root, dir string, rh windows.Handle, rules []EntryRule, prep RootReport, r *EntryReport) error {
+func checkDir(root, dir string, rh windows.Handle, rules []EntryRule, r *EntryReport) error {
 	path, h := root, rh
 	if dir != "" {
 		path = filepath.Join(root, dir)
@@ -197,19 +207,19 @@ func checkDir(root, dir string, rh windows.Handle, rules []EntryRule, prep RootR
 		if !ok {
 			continue
 		}
-		if err := checkEntry(filepath.Join(path, e.name), rule.Action, prep, r); err != nil {
+		if err := checkEntry(filepath.Join(path, e.name), rule.Action, r); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func checkEntry(path string, action EntryAction, prep RootReport, r *EntryReport) error {
+func checkEntry(path string, action EntryAction, r *EntryReport) error {
 	info, err := inspectEntry(path)
 	if err != nil || info == nil {
 		return err
 	}
-	reasons := combineReasons(entryReasons(info.state), prep.beforeReasons(info.id.key(), path))
+	reasons := entryReasons(info.state)
 	op, fail := planEntry(action, info.state.IsLink, len(reasons) > 0)
 	var newPath string
 	switch op {
@@ -244,9 +254,9 @@ func openDir(path string, share uint32) (windows.Handle, error) {
 	if err != nil {
 		return windows.InvalidHandle, openError("the googet directory", path, err)
 	}
-	isDir, isLink, err := dirOrAnyReparse(h)
+	isDir, isLink, err := entryType(h)
 	if err == nil && (isLink || !isDir) {
-		err = fmt.Errorf("%q isn't a directory, or is a junction, symbolic link or other reparse point; remove it and run googet again", path)
+		err = fmt.Errorf("%q isn't a directory, or is a junction, symbolic link or other name-surrogate reparse point; remove it and run googet again", path)
 	}
 	if err != nil {
 		windows.CloseHandle(h)
@@ -275,7 +285,13 @@ func listDir(h windows.Handle) ([]dirEntry, error) {
 			info := (*fileFullDirInfo)(unsafe.Pointer(&b[off]))
 			name := string(utf16.Decode(unsafe.Slice(&info.FileName[0], info.FileNameLength/2)))
 			if name != "." && name != ".." {
-				entries = append(entries, dirEntry{name: name, attrs: info.FileAttributes})
+				// For a reparse point, FILE_FULL_DIR_INFO stores the reparse
+				// tag in EaSize.
+				var tag uint32
+				if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+					tag = info.EaSize
+				}
+				entries = append(entries, dirEntry{name: name, attrs: info.FileAttributes, reparseTag: tag})
 			}
 			if info.NextEntryOffset == 0 {
 				break
@@ -296,7 +312,7 @@ func inspectEntry(path string) (*entryInfo, error) {
 		return nil, fmt.Errorf("opening %q: %w", path, err)
 	}
 	defer windows.CloseHandle(h)
-	isDir, isLink, err := dirOrAnyReparse(h)
+	isDir, isLink, err := entryType(h)
 	if err != nil {
 		return nil, fmt.Errorf("reading the attributes of %q: %w", path, err)
 	}
@@ -332,7 +348,7 @@ func fileIdentity(h windows.Handle) (fileID, uint32, error) {
 }
 
 // openSame opens path without following reparse points and checks that it is
-// still the entry (same file ID, directory flag and reparse-point flag) that
+// still the entry (same file ID, directory flag and link flag) that
 // inspectEntry read.
 func openSame(path string, info *entryInfo, access, share uint32) (_ windows.Handle, err error) {
 	h, err := openNoFollow(path, access, share)
@@ -348,7 +364,7 @@ func openSame(path string, info *entryInfo, access, share uint32) (_ windows.Han
 	if err != nil {
 		return windows.InvalidHandle, err
 	}
-	isDir, isLink, err := dirOrAnyReparse(h)
+	isDir, isLink, err := entryType(h)
 	if err != nil {
 		return windows.InvalidHandle, err
 	}
@@ -406,9 +422,9 @@ func removeAccess(isDir bool) (uint32, uint32) {
 }
 
 // removeOpen deletes path, open as h, and if it is a directory and not a
-// reparse point, its entries first.
+// name-surrogate reparse point, its entries first.
 func removeOpen(path string, h windows.Handle) error {
-	isDir, isLink, err := dirOrAnyReparse(h)
+	isDir, isLink, err := entryType(h)
 	if err != nil {
 		return err
 	}
@@ -418,7 +434,7 @@ func removeOpen(path string, h windows.Handle) error {
 			return fmt.Errorf("listing %q: %w", path, err)
 		}
 		for _, e := range entries {
-			if err := removePath(filepath.Join(path, e.name), e.attrs); err != nil {
+			if err := removePath(filepath.Join(path, e.name), e.attrs, e.reparseTag); err != nil {
 				return err
 			}
 		}
@@ -426,8 +442,8 @@ func removeOpen(path string, h windows.Handle) error {
 	return deleteOpen(h)
 }
 
-func removePath(path string, attrs uint32) error {
-	wantDir := attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0 && attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0
+func removePath(path string, attrs, reparseTag uint32) error {
+	wantDir := attrs&windows.FILE_ATTRIBUTE_DIRECTORY != 0 && !isNameSurrogateReparse(attrs, reparseTag)
 	access, share := removeAccess(wantDir)
 	h, err := openNoFollow(path, access, share)
 	if notFound(err) {
@@ -437,7 +453,7 @@ func removePath(path string, attrs uint32) error {
 		return openError("the entry", path, err)
 	}
 	if !wantDir {
-		isDir, isLink, err := dirOrAnyReparse(h)
+		isDir, isLink, err := entryType(h)
 		if err != nil {
 			windows.CloseHandle(h)
 			return err
@@ -491,85 +507,4 @@ func clearReadOnly(h windows.Handle) error {
 		b.FileAttributes = windows.FILE_ATTRIBUTE_NORMAL
 	}
 	return windows.SetFileInformationByHandle(h, windows.FileBasicInfo, (*byte)(unsafe.Pointer(&b)), uint32(unsafe.Sizeof(b)))
-}
-
-// recordEntries records in r why each entry of the root, open as h, and of
-// its subdirectories named by subdirs isn't trusted before PrepareRoot
-// changes the root's DACL, which replaces the ACEs they inherit. Subdirectories
-// are opened without FILE_SHARE_DELETE and locked on the directory object
-// itself (without propagating inheritance) before their entries are recorded.
-func recordEntries(root string, h windows.Handle, subdirs []string, recorded map[string]bool, r *RootReport) error {
-	if err := recordDir(root, h, recorded, r); err != nil {
-		return err
-	}
-	for _, name := range subdirs {
-		if err := recordSubdir(filepath.Join(root, name), recorded, r); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// recordSubdir locks a root subdirectory on the directory object itself (if it
-// needs a reset) and records the pre-repair permissions of its children in r.
-// Reparse points are skipped so secureSubdir removes them; a non-directory
-// entry fails immediately before repairRoot replaces root inheritance.
-func recordSubdir(path string, recorded map[string]bool, r *RootReport) error {
-	sh, err := openNoFollow(path, rootAccess, shareNoDelete)
-	if notFound(err) {
-		return nil
-	}
-	if err != nil {
-		return openError("the googet directory", path, err)
-	}
-	defer windows.CloseHandle(sh)
-	isDir, isLink, err := dirOrAnyReparse(sh)
-	if err != nil {
-		return fmt.Errorf("reading the attributes of %q: %w", path, err)
-	}
-	if isLink {
-		return nil
-	}
-	if !isDir {
-		return fmt.Errorf("%q isn't a directory; remove it and run googet again", path)
-	}
-	s, err := readState(sh)
-	if err != nil {
-		return fmt.Errorf("reading the permissions of %q: %w", path, err)
-	}
-	if subdirNeedsReset(s) {
-		if err := lockDirNoPropagate(sh); err != nil {
-			return fmt.Errorf("resetting the permissions of %q: %w; remove it and run googet again", path, err)
-		}
-	}
-	return recordDir(path, sh, recorded, r)
-}
-
-// recordDir records in r why each entry of dir, open as h, isn't trusted
-// because of its DACL, before PrepareRoot changes the DACL of dir or of a
-// directory above it. Entries are keyed by file ID, falling back to a path
-// key only when an entry couldn't be inspected.
-func recordDir(dir string, h windows.Handle, recorded map[string]bool, r *RootReport) error {
-	key := entryKey(dir)
-	if recorded[key] {
-		return nil
-	}
-	entries, err := listDir(h)
-	if err != nil {
-		return fmt.Errorf("listing %q: %w", dir, err)
-	}
-	for _, e := range entries {
-		path := filepath.Join(dir, e.name)
-		info, err := inspectEntry(path)
-		if err != nil {
-			r.recordBeforeKey(entryPathKey(path), []string{fmt.Sprintf("couldn't be checked (%v)", err)})
-			continue
-		}
-		if info == nil {
-			continue
-		}
-		r.recordBeforeKey(info.id.key(), aclReasons(info.state.ACL, info.state.IsDir))
-	}
-	recorded[key] = true
-	return nil
 }

@@ -174,17 +174,25 @@ func appendTrace(line string) {
 	fmt.Fprintln(f, line)
 }
 
-// rulePhase identifies which checkEntries rule set rules belongs to.
+// rulePhase identifies which checkEntries phase rules belongs to.
 func rulePhase(rules []system.EntryRule) string {
-	for _, r := range rules {
-		switch r.Pattern {
-		case "googet.lock":
-			return "pre-lock"
-		case "googet.db":
-			return "post-lock"
+	if len(rules) == 0 {
+		return "empty"
+	}
+	phase := rules[0].Phase
+	for _, r := range rules[1:] {
+		if r.Phase != phase {
+			return "mixed"
 		}
 	}
-	return "unknown"
+	switch phase {
+	case system.EntryPreLock:
+		return "pre-lock"
+	case system.EntryPostLock:
+		return "post-lock"
+	default:
+		return "unknown"
+	}
 }
 
 // runChild runs run() in a child process started by runGooget. isAdmin fails
@@ -251,7 +259,7 @@ func runChild() int {
 		}
 	}
 	origCheckEntries := checkEntries
-	checkEntries = func(root string, rules []system.EntryRule, prep system.RootReport) (system.EntryReport, error) {
+	checkEntries = func(root string, rules []system.EntryRule) (system.EntryReport, error) {
 		phase := rulePhase(rules)
 		appendTrace("checkEntries:" + phase)
 		switch os.Getenv(childCheckModeEnv) {
@@ -281,7 +289,7 @@ func runChild() int {
 				return system.EntryReport{}, errors.New("injected post-lock checkEntries error")
 			}
 		}
-		return origCheckEntries(root, rules, prep)
+		return origCheckEntries(root, rules)
 	}
 	origLoadConf := loadConf
 	loadConf = func() error {

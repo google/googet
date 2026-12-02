@@ -78,6 +78,16 @@ var (
 	executeCommand = func(ctx context.Context) int { return int(subcommands.DefaultCommander.Execute(ctx)) }
 )
 
+// rotatedLogSuffix follows the log file name when rotateLog moves it aside.
+const rotatedLogSuffix = ".old"
+
+// rotatedLogPattern returns a filepath.Match pattern that matches the rotated
+// names of the log file named logName, such as googet.log.old* for
+// googet.log.
+func rotatedLogPattern(logName string) string {
+	return logName + rotatedLogSuffix + "*"
+}
+
 func rotateLog(logPath string, ls int64) error {
 	fi, err := os.Stat(logPath)
 	if err != nil {
@@ -89,7 +99,7 @@ func rotateLog(logPath string, ls int64) error {
 	if fi.Size() < ls {
 		return nil
 	}
-	oldLog := logPath + ".old"
+	oldLog := logPath + rotatedLogSuffix
 	if err := os.Rename(logPath, oldLog); err != nil {
 		return fmt.Errorf("error moving log file: %v", err)
 	}
@@ -266,7 +276,8 @@ func run(ctx context.Context) int {
 	// taken, because obtainLock reads the lock file, and lockfilemaxage from
 	// googet.conf. If googet.conf isn't trusted, it has been renamed, so the
 	// defaults apply, and the run fails once the failure is logged.
-	lockReport, err = checkEntries(*rootDir, lockEntryRules(), rootReport)
+	policy := entryPolicy()
+	lockReport, err = checkEntries(*rootDir, system.EntryRulesForPhase(policy, system.EntryPreLock))
 	if err != nil {
 		logger.Errorf("Unable to check the files in the googet root: %v", err)
 		return 1
@@ -286,7 +297,7 @@ func run(ctx context.Context) int {
 		defer cleanup()
 	}
 	ctx = cli.WithPrivileged(ctx)
-	entryReport, err = checkEntries(*rootDir, entryRules(), rootReport)
+	entryReport, err = checkEntries(*rootDir, system.EntryRulesForPhase(policy, system.EntryPostLock))
 	if err != nil {
 		logger.Errorf("Unable to check the files in the googet root: %v", err)
 		return 1
@@ -352,39 +363,19 @@ func dryRunAllowsUnelevated(cmdr *subcommands.Commander, args []string) bool {
 	return class == cli.UnelevatedRun
 }
 
-// lockEntryRules are the rules for the files in the googet root that run()
-// checks before it takes the lock.
-func lockEntryRules() []system.EntryRule {
+// entryPolicy returns the root entry-check policy built from settings.
+func entryPolicy() []system.EntryRule {
 	log := filepath.Base(settings.LogFile())
-	return []system.EntryRule{
-		{Pattern: filepath.Base(settings.LockFile()), Action: system.EntryRemove},
-		{Pattern: log, Action: system.EntryRemove},
-		// rotateLog renames the log to googet.log.old.
-		{Pattern: log + ".old*", Action: system.EntryRemove},
-		{Pattern: filepath.Base(settings.ConfFile()), Action: system.EntryQuarantine},
-	}
-}
-
-// entryRules are the rules for the other files in the googet root, which
-// run() checks once it holds the lock.
-func entryRules() []system.EntryRule {
-	db := filepath.Base(settings.DBFile())
-	state := filepath.Base(settings.StateFile())
-	repos := filepath.Base(settings.RepoDir())
-	var rules []system.EntryRule
-	// SQLite replays its journal files, and googetdb.CreateIfMissing imports
-	// googet.state (or falls back to googet.state.bak) into a new database,
-	// so an administrator decides what to do with them.
-	for _, name := range []string{db, db + "-journal", db + "-wal", db + "-shm", state, state + ".bak"} {
-		rules = append(rules, system.EntryRule{Pattern: name, Action: system.EntryFail})
-	}
-	return append(rules,
-		system.EntryRule{Dir: repos, Pattern: "*.repo", Action: system.EntryQuarantine},
-		// googet only reads the *.repo files in repos.
-		system.EntryRule{Dir: repos, Pattern: "*", Action: system.EntryRemoveLink},
-		// googet downloads cached files again.
-		system.EntryRule{Dir: filepath.Base(settings.CacheDir()), Pattern: "*", Action: system.EntryRemove},
-	)
+	return system.EntryPolicy(system.RootEntryNames{
+		Lock:              filepath.Base(settings.LockFile()),
+		Log:               log,
+		RotatedLogPattern: rotatedLogPattern(log),
+		Conf:              filepath.Base(settings.ConfFile()),
+		DB:                filepath.Base(settings.DBFile()),
+		State:             filepath.Base(settings.StateFile()),
+		ReposDir:          filepath.Base(settings.RepoDir()),
+		CacheDir:          filepath.Base(settings.CacheDir()),
+	})
 }
 
 // isDir reports whether path exists and is a directory. Any error, including

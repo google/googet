@@ -16,6 +16,6 @@ limitations under the License.
 package system
 
 // CheckEntries only validates rules outside Windows.
-func CheckEntries(root string, rules []EntryRule, prep RootReport) (EntryReport, error) {
+func CheckEntries(root string, rules []EntryRule) (EntryReport, error) {
 	return EntryReport{}, validateRules(rules)
 }
