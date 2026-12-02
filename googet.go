@@ -155,8 +155,10 @@ func run(ctx context.Context) int {
 		return 1
 	}
 	// The root is created only after the admin check, so an unelevated run
-	// never creates it. It is created before the lock so that it gets this
-	// mode rather than the one obtainLock uses for the lock file's directory.
+	// never creates it. system.IsAdmin always returns nil on Linux and macOS,
+	// so there this holds only for the commands that skip the admin check
+	// above. The root is created before the lock so that it gets this mode
+	// rather than the one obtainLock uses for the lock file's directory.
 	if err := os.MkdirAll(*rootDir, 0774); err != nil {
 		logger.Errorf("Unable to create root directory: %v", err)
 		return 1

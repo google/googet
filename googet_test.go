@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -188,6 +189,9 @@ func TestRunUnelevatedCreatesNoRoot(t *testing.T) {
 			if code != 1 {
 				t.Errorf("unelevated googet %q exit code = %d, want 1; output:\n%s", tc.args, code, out)
 			}
+			if !strings.Contains(out, "doesn't exist, run googet elevated first") {
+				t.Errorf("unelevated googet %q output = %q, want the hint to run googet elevated first", tc.args, out)
+			}
 			if _, err := os.Lstat(root); !os.IsNotExist(err) {
 				t.Errorf("unelevated googet %q left the root %q behind (Lstat error: %v); output:\n%s", tc.args, root, err, out)
 			}
@@ -247,6 +251,79 @@ func TestRunElevatedCreatesRoot(t *testing.T) {
 			t.Errorf("%q IsDir() = %v, want %v", p.path, fi.IsDir(), p.dir)
 		}
 	}
+	// On Unix the root is created with mode 0774 before the lock, not with
+	// the 0755 that obtainLock uses for the lock file's directory. The umask
+	// can only clear bits, so "others" never get execute permission.
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(root)
+		if err != nil {
+			t.Fatalf("Stat(%q): %v", root, err)
+		}
+		if perm := fi.Mode().Perm(); perm&0o001 != 0 || perm&^0o774 != 0 {
+			t.Errorf("root %q mode = %v, want at most 0774", root, perm)
+		}
+	}
+}
+
+// TestRunUnreadableSettings checks that a googet.conf that can't be read, or a
+// root that isn't a directory, makes googet exit 1 with an error instead of
+// panicking, on both the privileged path and the listrepos bypass.
+func TestRunUnreadableSettings(t *testing.T) {
+	const settingsErr = "Unable to initialize settings"
+	fileRootElevatedErr := settingsErr
+	fileRootUnelevatedErr := settingsErr
+	if runtime.GOOS == "windows" {
+		// On Windows, reading file\googet.conf returns ERROR_PATH_NOT_FOUND,
+		// which os.IsNotExist matches, so settings.Initialize succeeds and
+		// run fails at the admin check or MkdirAll instead.
+		fileRootElevatedErr = "Unable to create root directory"
+		fileRootUnelevatedErr = "doesn't exist, run googet elevated first"
+	}
+	for _, tc := range []struct {
+		desc    string
+		admin   bool
+		setup   func(t *testing.T) string
+		wantOut string
+	}{
+		{desc: "conf is a directory, elevated", admin: true, setup: confDirRoot, wantOut: settingsErr},
+		{desc: "conf is a directory, unelevated listrepos", admin: false, setup: confDirRoot, wantOut: settingsErr},
+		{desc: "root is a file, elevated", admin: true, setup: fileRoot, wantOut: fileRootElevatedErr},
+		{desc: "root is a file, unelevated", admin: false, setup: fileRoot, wantOut: fileRootUnelevatedErr},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			root := tc.setup(t)
+			code, out := runGooget(t, tc.admin, "-root", root, "-system_log=false", "-noconfirm", "listrepos")
+			if code != 1 {
+				t.Errorf("googet listrepos exit code = %d, want 1; output:\n%s", code, out)
+			}
+			if !strings.Contains(out, tc.wantOut) {
+				t.Errorf("googet listrepos output = %q, want it to contain %q", out, tc.wantOut)
+			}
+			if strings.Contains(out, "panic") {
+				t.Errorf("googet listrepos panicked; output:\n%s", out)
+			}
+		})
+	}
+}
+
+// confDirRoot returns an existing root whose googet.conf is a directory.
+func confDirRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "googet.conf"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+// fileRoot returns a root path that is a regular file.
+func fileRoot(t *testing.T) string {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "googet")
+	if err := os.WriteFile(root, []byte("not a directory"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return root
 }
 
 func TestRunWithoutRoot(t *testing.T) {
