@@ -1235,6 +1235,29 @@ func writeRepoCache(t *testing.T, cacheDir, url string, specs []goolib.RepoSpec,
 	return cf
 }
 
+func TestUnmarshalRepoPackagesGCSWithProxySkipped(t *testing.T) {
+	for _, url := range []string{"gs://bkt/obj", "oauth-gs://bkt/obj"} {
+		t.Run(url, func(t *testing.T) {
+			cacheDir := t.TempDir()
+			d := &Downloader{UsingProxyServer: true}
+			got, err := d.unmarshalRepoPackages(context.Background(), url, cacheDir, cacheLife)
+			if err != nil {
+				t.Fatalf("unmarshalRepoPackages(%q) with a proxy: %v", url, err)
+			}
+			if len(got) != 0 {
+				t.Errorf("unmarshalRepoPackages(%q) with a proxy = %v, want no packages", url, got)
+			}
+			entries, err := os.ReadDir(cacheDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 0 {
+				t.Errorf("cache dir holds %d entries after a skipped gs:// repo, want none", len(entries))
+			}
+		})
+	}
+}
+
 func TestUnmarshalRepoPackagesCacheClosedAfterRead(t *testing.T) {
 	cacheDir := t.TempDir()
 	url := "http://localhost/test-repo"

@@ -48,7 +48,8 @@ func ReadFileShared(name string) ([]byte, error) {
 // reader holds open, even through OpenShared, can fail with a sharing error.
 // Readers read the whole file and close it at once, so WriteFileAtomic
 // retries the rename while it fails with an error that IsTransientShareError
-// reports, up to replaceAttempts times over about 1.8 seconds. Elsewhere
+// reports, up to replaceAttempts times over about 1.8 seconds. It fails at
+// once if name is a directory or a read-only file. Elsewhere
 // IsTransientShareError is always false and the rename is tried once.
 func WriteFileAtomic(name string, data []byte, perm os.FileMode) (err error) {
 	f, err := os.CreateTemp(filepath.Dir(name), filepath.Base(name)+".tmp-*")
@@ -89,10 +90,31 @@ const (
 )
 
 // renameReplacing renames tmp over name, retrying while the rename fails
-// with an error that IsTransientShareError reports.
+// with an error that IsTransientShareError reports. It doesn't retry when
+// name is a directory or a read-only file: Windows reports those as
+// ERROR_ACCESS_DENIED too, but they never clear, and retrying would add about
+// 1.8 seconds to every such write.
 func renameReplacing(tmp, name string) error {
-	return retryWhile(IsTransientShareError, func() error { return Rename(tmp, name) })
+	transient := func(err error) bool {
+		return IsTransientShareError(err) && !persistentReplaceTarget(name)
+	}
+	return retryWhile(transient, func() error { return Rename(tmp, name) })
 }
+
+// persistentReplaceTarget reports whether name is a directory or a read-only
+// file, which a rename can't replace however long it waits. If name can't be
+// examined, for example because it is delete pending, it returns false.
+func persistentReplaceTarget(name string) bool {
+	fi, err := Lstat(name)
+	if err != nil {
+		return false
+	}
+	return fi.IsDir() || fi.Mode().Perm()&0200 == 0
+}
+
+// retrySleep pauses between retryWhile attempts. Tests replace it to observe
+// retries without waiting.
+var retrySleep = time.Sleep
 
 // retryWhile calls op until it succeeds, fails with an error for which
 // transient returns false, or has been called replaceAttempts times, and
@@ -104,7 +126,7 @@ func retryWhile(transient func(error) bool, op func() error) error {
 		if err == nil || !transient(err) || attempt == replaceAttempts {
 			return err
 		}
-		time.Sleep(delay)
+		retrySleep(delay)
 		delay = min(2*delay, replaceMaxDelay)
 	}
 }

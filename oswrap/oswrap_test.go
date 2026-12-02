@@ -540,6 +540,35 @@ func TestRetryWhile(t *testing.T) {
 	}
 }
 
+func TestPersistentReplaceTarget(t *testing.T) {
+	dir := t.TempDir()
+	writable := filepath.Join(dir, "writable")
+	readOnly := filepath.Join(dir, "read-only")
+	subdir := filepath.Join(dir, "subdir")
+	if err := os.WriteFile(writable, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(readOnly, []byte("x"), 0444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(subdir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{writable, false},
+		{readOnly, true},
+		{subdir, true},
+		{filepath.Join(dir, "missing"), false},
+	} {
+		if got := persistentReplaceTarget(tc.name); got != tc.want {
+			t.Errorf("persistentReplaceTarget(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestIsTransientShareErrorUnix(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("see TestIsTransientShareErrorWindows")
