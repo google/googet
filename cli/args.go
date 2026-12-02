@@ -59,7 +59,7 @@ func CheckArgs(cmd subcommands.Command, args []string) error {
 	}
 	for _, a := range pos[1:] {
 		if strings.HasPrefix(a, "-") {
-			return fmt.Errorf("argument %q after %q looks like a flag; flags must come before other arguments (use \"--\" before arguments that start with \"-\")", a, pos[0])
+			return fmt.Errorf("argument %q after %q looks like a flag; put flags before package names, or put \"--\" before all package names", a, pos[0])
 		}
 	}
 	return nil
