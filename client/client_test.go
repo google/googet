@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"io/ioutil"
 	"net"
 	"net/http"
@@ -30,6 +31,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -1476,6 +1478,53 @@ func TestIsCacheMiss(t *testing.T) {
 		t.Run(tc.desc, func(t *testing.T) {
 			if got := isCacheMiss(tc.err); got != tc.want {
 				t.Errorf("isCacheMiss(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestUnmarshalRepoPackagesUnreadableCache checks that a fresh cache entry
+// the caller can't read counts as a miss with ReadOnlyCache, so the index is
+// fetched into memory and the cache left alone, and stays an error without
+// it.
+func TestUnmarshalRepoPackagesUnreadableCache(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes don't restrict reading on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root can read files whatever their mode")
+	}
+	served := []goolib.RepoSpec{{Source: "served"}}
+	for _, readOnly := range []bool{true, false} {
+		t.Run(fmt.Sprintf("ReadOnlyCache=%v", readOnly), func(t *testing.T) {
+			ts, requests := indexServer(t, served)
+			cacheDir := t.TempDir()
+			repo := ts.URL
+			cf := repoCacheFile(cacheDir, repo)
+			if err := os.WriteFile(cf, []byte(`[{"Source":"cached"}]`), 0); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(cf, 0644) })
+			before := dirNames(t, cacheDir)
+			d := &Downloader{HTTPClient: ts.Client(), ReadOnlyCache: readOnly}
+			got, err := d.unmarshalRepoPackages(context.Background(), repo, cacheDir, time.Hour)
+			if !readOnly {
+				if err == nil || !errors.Is(err, fs.ErrPermission) {
+					t.Errorf("unmarshalRepoPackages with an unreadable cache = %v, %v; want a permission error", got, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unmarshalRepoPackages with an unreadable cache: %v", err)
+			}
+			if diff := cmp.Diff(served, got); diff != "" {
+				t.Errorf("unmarshalRepoPackages mismatch (-want +got):\n%s", diff)
+			}
+			if n := requests.Load(); n != 1 {
+				t.Errorf("index requests = %d, want 1", n)
+			}
+			if diff := cmp.Diff(before, dirNames(t, cacheDir)); diff != "" {
+				t.Errorf("cache directory changed (-before +after):\n%s", diff)
 			}
 		})
 	}

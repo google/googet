@@ -34,9 +34,17 @@ import (
 	"github.com/google/googet/v2/settings"
 	"github.com/google/googet/v2/system"
 	"github.com/google/logger"
-
-	_ "modernc.org/sqlite" // Import the SQLite driver (unnamed)
+	"modernc.org/sqlite"
 )
+
+// sqliteReadOnlyRollback is SQLITE_READONLY_ROLLBACK, the extended result
+// code for a database whose journal needs a rollback that a read-only
+// connection can't do.
+const sqliteReadOnlyRollback = 776
+
+// ErrHotJournal reports that the database has a journal left by a write that
+// didn't finish. Only a connection that can write rolls it back.
+var ErrHotJournal = errors.New(`the database has a journal left by an interrupted write, which a read-only run can't roll back; run a googet command that takes the googet lock, such as "googet update -dry_run" as an administrator, to roll it back, then try again`)
 
 const (
 	stateQuery = `INSERT or REPLACE INTO InstalledPackages (pkg_name, pkg_ver, pkg_arch, pkg_json) VALUES (
@@ -113,12 +121,16 @@ func dsn(dbFile string) string {
 // reader waits for an elevated writer's commit instead of failing at once.
 // OpenReadOnly reads the database header before it returns, so a file that
 // can't be opened or read, or isn't a database, fails here rather than at the
-// first query.
+// first query. If the database has a journal left by a writer that didn't
+// finish, SQLite can't roll it back read-only, so OpenReadOnly returns an
+// error wrapping ErrHotJournal and leaves both files as they are.
 func OpenReadOnly(dbFile string) (*GooDB, error) {
 	abs, err := filepath.Abs(dbFile)
 	if err != nil {
 		return nil, fmt.Errorf("opening database %q read-only: %w", dbFile, err)
 	}
+	// checkRollbackHeader below also rejects a missing file and a
+	// directory; these checks only give clearer errors.
 	fi, err := os.Stat(abs)
 	if err != nil {
 		return nil, fmt.Errorf("opening database %q read-only: %w", abs, err)
@@ -142,6 +154,10 @@ func OpenReadOnly(dbFile string) (*GooDB, error) {
 	var schemaVersion int64
 	if err := db.QueryRowContext(context.Background(), "PRAGMA schema_version").Scan(&schemaVersion); err != nil {
 		db.Close()
+		var se *sqlite.Error
+		if errors.As(err, &se) && se.Code() == sqliteReadOnlyRollback {
+			return nil, fmt.Errorf("opening database %q read-only: %w (%v)", abs, ErrHotJournal, err)
+		}
 		return nil, fmt.Errorf("opening database %q read-only: %w", abs, err)
 	}
 	return &GooDB{db: db}, nil

@@ -817,3 +817,94 @@ func TestOpenReadOnlyDuringWrite(t *testing.T) {
 		t.Errorf("FetchPkgs(foo) after the commit = %v, %v; want no packages", got, err)
 	}
 }
+
+// hotJournalFixture returns a database and its journal as a writer that
+// stopped in the middle of a transaction leaves them: the journal holds the
+// original pages and the database already holds some changed ones.
+func hotJournalFixture(t *testing.T, dir string) string {
+	t.Helper()
+	src, _ := readOnlyFixture(t, t.TempDir(), "googet.db")
+	w, err := NewDB(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	ctx := context.Background()
+	conn, err := w.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// A tiny page cache makes SQLite write changed pages to the database
+	// before the commit, after it has saved the original pages in the
+	// journal.
+	for _, q := range []string{"PRAGMA cache_size=1", "BEGIN IMMEDIATE", "CREATE TABLE fill (x BLOB)"} {
+		if _, err := conn.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	for i := 0; i < 200; i++ {
+		if _, err := conn.ExecContext(ctx, "INSERT INTO fill VALUES (randomblob(4096))"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := conn.ExecContext(ctx, "UPDATE InstalledPackages SET pkg_name = 'changed'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	dbFile := filepath.Join(dir, "googet.db")
+	for _, suffix := range []string{"", "-journal"} {
+		b, err := os.ReadFile(src + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(b) == 0 {
+			t.Fatalf("precondition: %s%s is empty in the middle of the transaction", src, suffix)
+		}
+		if err := os.WriteFile(dbFile+suffix, b, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	return dbFile
+}
+
+// TestOpenReadOnlyHotJournal checks that OpenReadOnly refuses a database
+// with a journal left by a writer that stopped in the middle of a
+// transaction, reports ErrHotJournal, which names a command that takes the
+// lock, and leaves the database and the journal byte for byte as they were.
+// A read-write open then rolls the journal back.
+func TestOpenReadOnlyHotJournal(t *testing.T) {
+	dir := t.TempDir()
+	dbFile := hotJournalFixture(t, dir)
+	before := testutil.TreeSnapshot(t, dir)
+
+	db, err := OpenReadOnly(dbFile)
+	if err == nil {
+		db.Close()
+		t.Fatal("OpenReadOnly(database with a hot journal) succeeded, want an error")
+	}
+	if !errors.Is(err, ErrHotJournal) {
+		t.Errorf("OpenReadOnly(database with a hot journal) = %v, want an error wrapping ErrHotJournal", err)
+	}
+	if msg := ErrHotJournal.Error(); !strings.Contains(msg, "googet update -dry_run") || !strings.Contains(msg, "lock") {
+		t.Errorf("ErrHotJournal = %q, want it to name a command that takes the lock", msg)
+	}
+	if diff := cmp.Diff(before, testutil.TreeSnapshot(t, dir)); diff != "" {
+		t.Errorf("OpenReadOnly changed the database or its journal (-before +after):\n%s", diff)
+	}
+
+	w, err := NewDB(dbFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	got, err := w.FetchPkgs("foo")
+	if err != nil || len(got) != 1 {
+		t.Errorf("after a read-write open, FetchPkgs(foo) = %v, %v; want the package from before the interrupted write", got, err)
+	}
+}

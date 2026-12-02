@@ -46,11 +46,13 @@ type AllowUnelevated interface {
 // fails, so an elevated run of them keeps the lock, the log and the cache
 // refresh.
 //
-// A LockFree command never gets the privileged context marker, so OpenDB
-// opens the database read-only for it even in an elevated process. A
-// read-only connection can't roll back a hot journal left by a writer that
-// crashed, so a LockFree command gets an error reading the database until a
-// privileged command opens it read-write and rolls the journal back. That is
+// A LockFree command never gets the privileged context marker when it runs
+// lock-free, so OpenDB opens the database read-only for it even in an
+// elevated process. (When the root or the database is missing, run() sends it
+// down the privileged path instead, which creates them.) A read-only
+// connection can't roll back a hot journal left by a writer that crashed, so
+// a lock-free run gets googetdb.ErrHotJournal until a command that takes the
+// lock opens the database read-write and rolls the journal back. That is
 // accepted to keep LockFree commands free of the lock.
 type LockFree interface {
 	AllowUnelevated

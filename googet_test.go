@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -1100,6 +1101,8 @@ func TestRunElevatedAllowUnelevated(t *testing.T) {
 		{args: []string{"remove", "-dry_run", "A"}, wantOut: "Dry run", privileged: true},
 		{args: []string{"latest", "A"}, wantOut: "2.0.0@1", privileged: true, wantRefresh: true},
 		{args: []string{"update", "-dry_run"}, wantOut: "Dry run", privileged: true, wantRefresh: true},
+		{args: []string{"available"}, wantOut: "C.noarch", privileged: true, wantRefresh: true},
+		{args: []string{"install", "-dry_run", "C"}, wantOut: "C.noarch", privileged: true, wantRefresh: true},
 		{args: []string{"installed"}, wantOut: "A.noarch"},
 		{args: []string{"listrepos"}, wantOut: "test"},
 	} {
@@ -1148,5 +1151,99 @@ func createTestDB(t *testing.T, root string) {
 	}
 	if err := db.Close(); err != nil {
 		t.Fatalf("closing test db: %v", err)
+	}
+}
+
+// makeHotJournal leaves root's googet.db as a writer that stopped in the
+// middle of a transaction would: googet.db-journal holds the original pages
+// and googet.db already holds some changed ones.
+func makeHotJournal(t *testing.T, root string) {
+	t.Helper()
+	dbFile := filepath.Join(root, "googet.db")
+	work := filepath.Join(t.TempDir(), "googet.db")
+	b, err := os.ReadFile(dbFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(work, b, 0644); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", work+"?_journal_mode=TRUNCATE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// A tiny page cache makes SQLite write changed pages to the database
+	// before the commit, after it has saved the original pages in the
+	// journal.
+	for _, q := range []string{"PRAGMA cache_size=1", "BEGIN IMMEDIATE", "CREATE TABLE fill (x BLOB)"} {
+		if _, err := conn.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	for i := 0; i < 200; i++ {
+		if _, err := conn.ExecContext(ctx, "INSERT INTO fill VALUES (randomblob(4096))"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, suffix := range []string{"", "-journal"} {
+		b, err := os.ReadFile(work + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(b) == 0 {
+			t.Fatalf("precondition: %s%s is empty in the middle of the transaction", work, suffix)
+		}
+		if err := os.WriteFile(dbFile+suffix, b, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRunHotJournal checks installed, which always opens the database
+// read-only, against a database with a journal left by an interrupted write.
+// Elevated or not, it fails with the hint to run a command that takes the
+// lock, and leaves the database and the journal as they were. An elevated
+// update -dry_run then takes the lock, rolls the journal back and succeeds,
+// and installed works again.
+func TestRunHotJournal(t *testing.T) {
+	for _, admin := range []bool{false, true} {
+		t.Run(fmt.Sprintf("admin=%v", admin), func(t *testing.T) {
+			root := readOnlyRoot(t)
+			makeHotJournal(t, root)
+			before := testutil.TreeSnapshot(t, root)
+			args := []string{"-root", root, "-noconfirm", "-system_log=false"}
+			res := runGoogetSplit(t, admin, append(args, "installed")...)
+			if res.code == 0 {
+				t.Errorf("googet installed with a hot journal exit code = 0, want an error; output:\n%s", res.output())
+			}
+			if !strings.Contains(res.output(), "googet update -dry_run") || !strings.Contains(res.output(), "lock") {
+				t.Errorf("googet installed with a hot journal printed %q, want the hint to run a command that takes the lock", res.output())
+			}
+			if len(res.trace) != 0 {
+				t.Errorf("googet installed run() steps = %v, want none", res.trace)
+			}
+			if diff := cmp.Diff(before, testutil.TreeSnapshot(t, root)); diff != "" {
+				t.Errorf("googet installed changed the root (-before +after):\n%s", diff)
+			}
+			if !admin {
+				return
+			}
+			if res := runGoogetSplit(t, true, append(args, "update", "-dry_run")...); res.code != 0 {
+				t.Fatalf("elevated googet update -dry_run exit code = %d, want 0; output:\n%s", res.code, res.output())
+			}
+			if res := runGoogetSplit(t, true, append(args, "installed")...); res.code != 0 || !strings.Contains(res.stdout, "A.noarch") {
+				t.Errorf("googet installed after the rollback = %d, %q; want 0 and A.noarch", res.code, res.output())
+			}
+		})
 	}
 }
