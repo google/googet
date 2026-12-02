@@ -487,8 +487,11 @@ func TestPackageRetries(t *testing.T) {
 					continue
 				}
 				// A trickled body must outlast the stall timeout, or a timer
-				// that progress did not reset would never fire.
-				if total := time.Duration(len(payload)/trickleChunk) * s.trickle; total <= stallTimeout {
+				// that progress did not reset would never fire. The client
+				// reads the last chunk before the server's final sleep, so
+				// the body lasts one gap less than the number of chunks.
+				gaps := (len(payload)+trickleChunk-1)/trickleChunk - 1
+				if total := time.Duration(gaps) * s.trickle; total <= stallTimeout {
 					t.Fatalf("trickled body takes %v, want more than the %v stall timeout", total, stallTimeout)
 				}
 			}
