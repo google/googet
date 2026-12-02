@@ -77,7 +77,9 @@ func NewDB(dbFile string) (*GooDB, error) {
 // busy_timeout first, so a pooled connection can't miss them. A DSN without a
 // "file:" prefix has its query removed and the rest opened as a plain
 // filename, so Windows drive letters and backslashes are passed through
-// unchanged.
+// unchanged. The _busy_timeout and _journal_mode keys need modernc.org/sqlite
+// v1.55.0 or later, and older versions ignore them silently. go.mod requires a
+// newer version, so they don't need rewriting as _pragma= values.
 func dsn(dbFile string) string {
 	return fmt.Sprintf("%s?_busy_timeout=%d&_journal_mode=%s", dbFile, busyTimeoutMS, journalMode)
 }
