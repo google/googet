@@ -149,7 +149,9 @@ func aceTypeAndTrustee(ace string) (string, string) {
 	return fields[0], fields[5]
 }
 
-func checkCanonicalRoot(t *testing.T, root string) {
+// checkCanonicalRoot checks that root has the owner Administrators and a
+// protected DACL with the canonical entries and the entries extra.
+func checkCanonicalRoot(t *testing.T, root string, extra ...string) {
 	t.Helper()
 	sddl := ownerAndDACL(t, root)
 	t.Logf("%s: %s", root, sddl)
@@ -164,7 +166,7 @@ func checkCanonicalRoot(t *testing.T, root string) {
 		t.Errorf("DACL flags of %s = %q, want protected (P)", root, flags)
 	}
 	slices.Sort(aces)
-	want := slices.Sorted(slices.Values(canonicalRootACEs))
+	want := slices.Sorted(slices.Values(append(slices.Clone(canonicalRootACEs), extra...)))
 	if diff := cmp.Diff(want, aces); diff != "" {
 		t.Errorf("DACL entries of %s mismatch (-want +got):\n%s", root, diff)
 	}
@@ -969,12 +971,17 @@ type replayOptions struct {
 	// may then be unable to print the language mode, so the run is checked
 	// for it only if it is printed.
 	stopsPipeline bool
+	// script, if not empty, is the copy of install.ps1 to run.
+	script string
 	// swapBeforeRestore, if not empty, is the path that a user who is not an
 	// administrator tries to move the root to right before icacls /restore
 	// writes it, and swapTarget is the target of the junction that then
 	// replaces the root. The attempt is recorded as a Swap step whose exit
 	// code is 0 if it succeeded and 1 if access was denied.
 	swapBeforeRestore, swapTarget string
+	// failFirstGetAcl, if not empty, makes the first Get-Acl call for that path
+	// throw an access error.
+	failFirstGetAcl string
 }
 
 // replayRootPermissions dot-sources install.ps1 in r and runs
@@ -1008,8 +1015,12 @@ func replayRootPermissions(t *testing.T, r scriptRunner, root string, o replayOp
 	if o.setEnvironment {
 		main += "; Set-GooGetEnvironment $root"
 	}
+	script := o.script
+	if script == "" {
+		script = installScriptPath(t)
+	}
 	statements := []string{
-		". " + psQuote(installScriptPath(t)),
+		". " + psQuote(script),
 		"$icacls = " + psQuote(exe),
 		"function Set-Content { param($LiteralPath, $Value, $Encoding) Microsoft.PowerShell.Management\\Set-Content -LiteralPath $LiteralPath -Value $Value -Encoding $Encoding; if " + aclFile + " { " + o.afterACLFileWrite + " } }",
 		"function Get-Content { param($LiteralPath, $Encoding) Microsoft.PowerShell.Management\\Get-Content -LiteralPath $LiteralPath -Encoding $Encoding; if " + aclFile + " { " + o.afterACLFileRead + " } }",
@@ -1034,11 +1045,21 @@ func replayRootPermissions(t *testing.T, r scriptRunner, root string, o replayOp
 			"$assertRegularDirectory = ${function:Assert-RegularDirectory}",
 			"function Assert-RegularDirectory { param([string]$path) & $icacls '-cmdlet' 'Assert-RegularDirectory' $path | Out-Host; & $assertRegularDirectory $path }")
 	}
+	if o.afterFirstRead != "" && o.failFirstGetAcl != "" {
+		t.Fatal("replayOptions: afterFirstRead and failFirstGetAcl cannot both be set")
+	}
 	if o.afterFirstRead != "" {
 		statements = append(statements,
 			"$global:afterFirstReadDone = $false",
 			"function Get-Acl { param($LiteralPath) Microsoft.PowerShell.Security\\Get-Acl -LiteralPath $LiteralPath; "+
 				"if (-not $global:afterFirstReadDone) { $global:afterFirstReadDone = $true; "+o.afterFirstRead+" } }")
+	} else if o.failFirstGetAcl != "" {
+		statements = append(statements,
+			"$global:failFirstGetAclDone = $false",
+			"function Get-Acl { param($LiteralPath) "+
+				"if ((-not $global:failFirstGetAclDone) -and ($LiteralPath -eq "+psQuote(o.failFirstGetAcl)+")) { "+
+				"$global:failFirstGetAclDone = $true; throw 'Access is denied' }; "+
+				"Microsoft.PowerShell.Security\\Get-Acl -LiteralPath $LiteralPath }")
 	}
 	// break, like a stopped pipeline, skips catch blocks but runs finally
 	// blocks. The loop ends it, and the run then reports INTERRUPTED.
@@ -1093,6 +1114,21 @@ var icaclsSIDArgument = regexp.MustCompile(`^\*S-1-[0-9]+(-[0-9]+)*(:\(OI\)\(CI\
 // rootDenyArgument is the entry that install.ps1 adds to the root before it
 // writes the canonical DACL.
 const rootDenyArgument = "*S-1-1-0:(DE,WDAC,WO,WD,AD,WEA,WA)"
+
+// rootDenyRemoveArgs are the icacls.exe arguments that remove the deny entry
+// after a failed repair.
+var rootDenyRemoveArgs = []string{"/remove:d", "*S-1-1-0"}
+
+// entryRepairArgs are the icacls.exe arguments of the two steps that repair
+// an entry in the root.
+var entryRepairArgs = [][]string{{"/setowner", administratorsArg}, {"/reset"}}
+
+// isEntryPath reports whether path is a direct entry of root or of its repos
+// or cache directory, which install.ps1 checks and repairs.
+func isEntryPath(root, path string) bool {
+	dir := filepath.Dir(path)
+	return dir == root || dir == filepath.Join(root, "repos") || dir == filepath.Join(root, "cache")
+}
 
 // aclDirectoryPrefix is the prefix of the name of the directory that
 // install.ps1 creates in Program Files for the file of icacls /restore.
@@ -1177,9 +1213,10 @@ func checkNoNewACLDirectories(t *testing.T, before []string) {
 
 // checkIcaclsArguments checks that every icacls.exe call in steps ends with
 // /L /Q and either targets root with options that set the owner, set
-// canonical entries or add the deny entry, naming trustees by SID, sets the
-// owner and entries of an ACL directory, or restores a file in an ACL
-// directory to the parent of root.
+// canonical entries or add or remove the deny entry, naming trustees by SID,
+// sets the owner and entries of an ACL directory, restores a file in an ACL
+// directory to the parent of root, or repairs an entry that isEntryPath
+// accepts.
 func checkIcaclsArguments(t *testing.T, root string, steps []permissionStep) {
 	t.Helper()
 	for i, s := range steps {
@@ -1201,9 +1238,13 @@ func checkIcaclsArguments(t *testing.T, root string, steps []permissionStep) {
 			if !slices.Equal(args, []string{"/setowner", administratorsArg}) && !slices.Equal(args, aclDirectoryLockArgs) {
 				t.Errorf("step %d: icacls %q has unexpected arguments for an ACL directory", i+1, s.Args)
 			}
+		case isEntryPath(root, s.Args[0]):
+			if !slices.ContainsFunc(entryRepairArgs, func(want []string) bool { return slices.Equal(args, want) }) {
+				t.Errorf("step %d: icacls %q has unexpected arguments for an entry", i+1, s.Args)
+			}
 		case s.Args[0] != root:
 			t.Errorf("step %d: icacls %q, want %s first", i+1, s.Args, root)
-		case slices.Equal(args, []string{"/deny", rootDenyArgument}):
+		case slices.Equal(args, []string{"/deny", rootDenyArgument}), slices.Equal(args, rootDenyRemoveArgs):
 		default:
 			for _, a := range args {
 				if strings.HasPrefix(a, "/") && !slices.Contains([]string{"/setowner", "/inheritance:r", "/grant:r"}, a) || !strings.HasPrefix(a, "/") && !icaclsSIDArgument.MatchString(a) {
@@ -1238,9 +1279,10 @@ var repairSequence = []string{
 }
 
 // checkRepairSequence checks that steps, recorded with recordAsserts, are
-// repairSequence, and that root, which must be in the snapshot, has the
-// canonical owner and DACL after icacls /restore.
-func checkRepairSequence(t *testing.T, root string, steps []permissionStep) {
+// repairSequence, apart from the repairs of entries in root, and that root,
+// which must be in the snapshot, has the canonical owner and DACL, plus extra,
+// after icacls /restore.
+func checkRepairSequence(t *testing.T, root string, steps []permissionStep, extra ...string) {
 	t.Helper()
 	var got []string
 	restore := -1
@@ -1248,6 +1290,9 @@ func checkRepairSequence(t *testing.T, root string, steps []permissionStep) {
 		target, option := "", ""
 		if len(s.Args) != 0 {
 			target = s.Args[0]
+		}
+		if isEntryPath(root, target) {
+			continue
 		}
 		if len(s.Args) > 1 {
 			option = s.Args[1]
@@ -1276,8 +1321,9 @@ func checkRepairSequence(t *testing.T, root string, steps []permissionStep) {
 		return
 	}
 	slices.Sort(aces)
-	if owner != "BA" || !strings.Contains(flags, "P") || !slices.Equal(aces, slices.Sorted(slices.Values(canonicalRootACEs))) {
-		t.Errorf("after icacls /restore, %s is %s, want owner BA and the protected canonical DACL", root, written)
+	want := slices.Sorted(slices.Values(append(slices.Clone(canonicalRootACEs), extra...)))
+	if owner != "BA" || !strings.Contains(flags, "P") || !slices.Equal(aces, want) {
+		t.Errorf("after icacls /restore, %s is %s, want owner BA and a protected DACL with %q", root, written, want)
 	}
 }
 
@@ -1355,14 +1401,21 @@ func checkRootLockedAfterDeny(t *testing.T, root string, steps []permissionStep)
 
 // checkNarrowingOnly checks each state of path recorded in steps against its
 // owner and DACL before the run, before. The owner must stay the same or be
-// BA. An allow entry for a trustee other than BA and SY must be in before or
-// canonical. A deny entry in before may only be removed once every such
-// allow entry is in canonical.
+// BA. An allow entry for a trustee other than BA and SY must be in before,
+// possibly as an inherited entry, or in canonical. A deny entry in before may
+// only be removed once every such allow entry is in canonical.
 func checkNarrowingOnly(t *testing.T, path, before string, canonical []string, steps []permissionStep) {
 	t.Helper()
 	ownerBefore, _, acesBefore, err := parseOwnerAndDACL(before)
 	if err != nil {
 		t.Fatal(err)
+	}
+	explicitBefore := slices.Clone(acesBefore)
+	for _, ace := range acesBefore {
+		if fields := strings.Split(strings.Trim(ace, "()"), ";"); len(fields) > 1 && strings.Contains(fields[1], "ID") {
+			fields[1] = strings.Replace(fields[1], "ID", "", 1)
+			explicitBefore = append(explicitBefore, "("+strings.Join(fields, ";")+")")
+		}
 	}
 	for i, s := range steps {
 		where := fmt.Sprintf("after step %d (%s %s), %s", i+1, s.Label, strings.Join(s.Args, " "), path)
@@ -1381,7 +1434,7 @@ func checkNarrowingOnly(t *testing.T, path, before string, canonical []string, s
 				continue
 			}
 			narrowed = false
-			if !slices.Contains(acesBefore, ace) {
+			if !slices.Contains(explicitBefore, ace) {
 				t.Errorf("%s: %s grants %s, which it did not before (%s)", where, s.SDDL[path], ace, before)
 			}
 		}
@@ -1475,6 +1528,8 @@ func TestInstallScriptRepairsUntrustedRoot(t *testing.T) {
 	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
 		for _, tc := range []struct {
 			name, owner, dacl string
+			// kept are the extra entries that the repair keeps.
+			kept []string
 		}{
 			{name: "UsersOwnerInheritedDACL", owner: "BU"},
 			{name: "ExplicitUsersWriteEntry", owner: "BU", dacl: "D:(A;OICI;0x1301bf;;;BU)"},
@@ -1482,7 +1537,7 @@ func TestInstallScriptRepairsUntrustedRoot(t *testing.T) {
 			{name: "OwnerRightsAndCreatorOwner", owner: "BU", dacl: "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)(A;OICIIO;FA;;;CO)"},
 			{name: "NullDACL", owner: "BU", dacl: "D:NO_ACCESS_CONTROL"},
 			{name: "AdministratorsReadOnly", owner: "BU", dacl: "D:P(A;;0x1200a9;;;BA)(A;;0x1200a9;;;SY)(A;;FA;;;BU)"},
-			{name: "SystemOwnerCanonicalDACL", owner: "SY", dacl: canonicalRootDACL},
+			{name: "ReadOnlyExtraEntries", owner: "BU", dacl: "D:P(A;OICI;FA;;;BU)(A;OICI;FR;;;S-1-5-21-1-2-3-500)(A;OICIIO;GR;;;WD)", kept: []string{"(A;OICI;FR;;;S-1-5-21-1-2-3-500)", "(A;OICIIO;GR;;;WD)"}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				root := filepath.Join(t.TempDir(), "GooGet")
@@ -1499,7 +1554,7 @@ func TestInstallScriptRepairsUntrustedRoot(t *testing.T) {
 				if out, err := runInstallScript(t, r, root); err != nil {
 					t.Fatalf("install.ps1 failed: %v\n%s", err, out)
 				}
-				checkCanonicalRoot(t, root)
+				checkCanonicalRoot(t, root, tc.kept...)
 			})
 		}
 	})
@@ -1861,7 +1916,7 @@ func TestInstallScriptAcceptsUnusualPaths(t *testing.T) {
 	})
 }
 
-func TestInstallScriptLeavesJunctionTargetUnderRootUnchanged(t *testing.T) {
+func TestInstallScriptRefusesJunctionUnderRoot(t *testing.T) {
 	requireElevated(t)
 	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
 		dir := t.TempDir()
@@ -1881,9 +1936,8 @@ func TestInstallScriptLeavesJunctionTargetUnderRootUnchanged(t *testing.T) {
 		checked := []string{target, targetFile}
 		before := map[string]string{target: ownerAndDACL(t, target), targetFile: ownerAndDACL(t, targetFile)}
 
-		if out, err := runInstallScript(t, r, root); err != nil {
-			t.Fatalf("install.ps1 failed: %v\n%s", err, out)
-		}
+		runInstallScriptExpectingFailure(t, r, root, filepath.Join(root, "repos")+" because it is not a regular file or directory")
+		// The root itself is repaired before its entries are checked.
 		checkCanonicalRoot(t, root)
 
 		for _, p := range checked {
@@ -2064,16 +2118,26 @@ func TestInstallScriptReadBackDetectsDifferences(t *testing.T) {
 		{name: "Canonical", owner: "BA", dacl: canonicalRootDACL},
 		{name: "CanonicalOwnerAsSID", owner: "S-1-5-32-544", dacl: canonicalRootDACL},
 		{name: "UsersOwner", owner: "BU", dacl: canonicalRootDACL, want: "owner is BU"},
-		{name: "SystemOwner", owner: "SY", dacl: canonicalRootDACL, want: "owner is SY"},
+		{name: "SystemOwner", owner: "SY", dacl: canonicalRootDACL},
+		{name: "TrustedInstallerOwner", owner: "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", dacl: canonicalRootDACL},
+		{name: "DomainAccountOwner", owner: "S-1-5-21-1-2-3-500", dacl: canonicalRootDACL, want: "owner is S-1-5-21-1-2-3-500"},
 		{name: "NotProtected", owner: "BA", dacl: "D:(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)", want: "not protected"},
 		// Get-Acl omits a NULL DACL from its SDDL form.
 		{name: "NullDACL", owner: "BA", dacl: "D:NO_ACCESS_CONTROL", want: "DACL is missing"},
-		{name: "ExtraReadEntry", owner: "BA", dacl: canonicalRootDACL + "(A;OICI;0x1200a9;;;WD)", want: "DACL has 4 entries"},
-		{name: "UsersModify", owner: "BA", dacl: "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;BU)", want: "unexpected entry for BU: (A;OICI;0x1301bf;;;BU)"},
-		{name: "UsersNotObjectInherit", owner: "BA", dacl: "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;CI;0x1200a9;;;BU)", want: "unexpected entry for BU: (A;CI;0x1200a9;;;BU)"},
-		{name: "UsersInheritOnly", owner: "BA", dacl: "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICIIO;0x1200a9;;;BU)", want: "unexpected entry for BU: (A;OICIIO;0x1200a9;;;BU)"},
-		{name: "UsersDeny", owner: "BA", dacl: "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(D;OICI;0x1200a9;;;BU)", want: "unexpected entry for BU: (D;OICI;0x1200a9;;;BU)"},
-		{name: "EveryoneInsteadOfUsers", owner: "BA", dacl: "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;WD)", want: "unexpected entry for WD: (A;OICI;0x1200a9;;;WD)"},
+		{name: "ExtraReadEntry", owner: "BA", dacl: canonicalRootDACL + "(A;OICI;0x1200a9;;;WD)"},
+		{name: "ExtraInheritOnlyGenericRead", owner: "BA", dacl: canonicalRootDACL + "(A;OICIIO;GRGX;;;WD)"},
+		{name: "ExtraTrustedInstallerFullControl", owner: "BA", dacl: canonicalRootDACL + "(A;OICI;FA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)"},
+		{name: "ExtraWriteEntry", owner: "BA", dacl: canonicalRootDACL + "(A;OICI;0x1301bf;;;AU)", want: "entry for AU allows more than reading: (A;OICI;0x1301bf;;;AU)"},
+		// Windows splits non-inherit-only GR on a directory into FR and an
+		// inherit-only GR entry, both of which count as read-only.
+		{name: "ExtraGenericRead", owner: "BA", dacl: canonicalRootDACL + "(A;OICI;GR;;;WD)"},
+		{name: "ExtraInheritOnlyGenericWrite", owner: "BA", dacl: canonicalRootDACL + "(A;OICIIO;GW;;;WD)", want: "entry for WD allows more than reading"},
+		{name: "ExtraCreatorOwner", owner: "BA", dacl: canonicalRootDACL + "(A;OICIIO;0x1200a9;;;CO)", want: "entry for CO does not belong on the root"},
+		{name: "UsersModify", owner: "BA", dacl: "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;BU)", want: "entry for BU allows more than reading: (A;OICI;0x1301bf;;;BU)"},
+		{name: "UsersNotObjectInherit", owner: "BA", dacl: "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;CI;0x1200a9;;;BU)", want: "entry (A;OICI;0x1200a9;;;BU) is missing"},
+		{name: "UsersInheritOnly", owner: "BA", dacl: "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICIIO;0x1200a9;;;BU)", want: "entry (A;OICI;0x1200a9;;;BU) is missing"},
+		{name: "UsersDeny", owner: "BA", dacl: canonicalRootDACL + "(D;OICI;0x1200a9;;;BU)", want: "entry is not an allow entry: (D;OICI;0x1200a9;;;BU)"},
+		{name: "EveryoneInsteadOfUsers", owner: "BA", dacl: "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;WD)", want: "entry (A;OICI;0x1200a9;;;BU) is missing"},
 	}
 	forEachRunner(t, []runnerKind{constrainedCommand, fullCommand}, func(t *testing.T, r scriptRunner) {
 		exprs := make([]string, len(cases))
@@ -2085,12 +2149,12 @@ func TestInstallScriptReadBackDetectsDifferences(t *testing.T) {
 			}
 			resetSecurityOnCleanup(t, dirs[i])
 			setSecurity(t, dirs[i], tc.owner, tc.dacl)
-			exprs[i] = "Get-GooGetRootAclProblem " + psQuote(dirs[i])
+			exprs[i] = "Get-GooGetSddlProblem (Get-GooGetRootSddl " + psQuote(dirs[i]) + ")"
 		}
-		got := evalEach(t, r, exprs)
+		got := evalEach(t, r, nil, exprs)
 		for i, tc := range cases {
 			if tc.want == "" && got[i] != "" || !strings.Contains(got[i], tc.want) {
-				t.Errorf("Get-GooGetRootAclProblem(%s) = %q, want %q (descriptor %s)", tc.name, got[i], tc.want, ownerAndDACL(t, dirs[i]))
+				t.Errorf("Get-GooGetSddlProblem(%s) = %q, want %q (descriptor %s)", tc.name, got[i], tc.want, ownerAndDACL(t, dirs[i]))
 			}
 		}
 	})
@@ -2099,22 +2163,18 @@ func TestInstallScriptReadBackDetectsDifferences(t *testing.T) {
 func TestInstallScriptSteadyStateMakesNoChanges(t *testing.T) {
 	requireElevated(t)
 	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
-		root := filepath.Join(t.TempDir(), "GooGet")
-		repos := filepath.Join(root, "repos")
-		if err := os.MkdirAll(repos, 0755); err != nil {
-			t.Fatal(err)
-		}
-		googetExe := filepath.Join(root, "googet.exe")
-		reposFile := filepath.Join(repos, "repo.repo")
-		for _, f := range []string{googetExe, reposFile} {
-			if err := os.WriteFile(f, nil, 0644); err != nil {
-				t.Fatal(err)
-			}
-		}
-		resetSecurityOnCleanup(t, root)
-		setSecurity(t, root, "BA", canonicalRootDACL)
+		root := newRoot(t, "BA", canonicalRootDACL)
+		// The owner of the files this process creates depends on its token,
+		// so it is set.
+		entries := makeEntries(t, root, []entryFixture{
+			{path: `googet.exe`, owner: "BA"},
+			{path: `repos\`, owner: "BA"},
+			{path: `repos\repo.repo`, owner: "SY"},
+			{path: `cache\`, owner: "BA"},
+			{path: `cache\pkg.goo`, owner: "BA", dacl: "D:(A;;0x1200a9;;;WD)"},
+		})
 		checkCanonicalRoot(t, root)
-		paths := []string{root, repos, googetExe, reposFile}
+		paths := append([]string{root}, entries...)
 		type state struct {
 			sddl  string
 			times [2]int64
@@ -2169,14 +2229,15 @@ func TestInstallScriptRepairNeverWidensAccess(t *testing.T) {
 		// root is created in and then moved out of into its parent, so that
 		// its inherited entries are those of the staging directory.
 		stagingParent string
+		// kept are the extra entries that the repair keeps.
+		kept []string
 	}{
 		{name: "UntrustedUsersOwner", owner: "BU", dacl: "D:P(A;OICI;FA;;;BU)(A;OICI;FA;;;BA)"},
 		{name: "ExplicitUsersModify", owner: "BA", dacl: "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;BU)"},
 		{name: "LeftoverCanonicalTrusteeEntries", owner: "BA", dacl: canonicalRootDACL + "(A;CI;0x1301bf;;;BU)(A;OICIIO;FA;;;BU)(A;CI;FA;;;SY)"},
-		// Get-Acl merges the extra entry into the canonical SY entry, so
-		// only the raw descriptor shows it.
-		{name: "SubsumedCanonicalTrusteeEntry", owner: "BU", dacl: canonicalRootDACL + "(A;CI;FA;;;SY)"},
-		{name: "ExtraTrustees", owner: "BA", dacl: canonicalRootDACL + "(A;OICI;0x1200a9;;;WD)(A;OICI;0x1301bf;;;AU)(A;OICI;FA;;;NS)"},
+		{name: "ExtraTrustees", owner: "BA", dacl: canonicalRootDACL + "(A;OICI;0x1200a9;;;WD)(A;OICI;0x1301bf;;;AU)(A;OICI;FA;;;NS)", kept: []string{"(A;OICI;0x1200a9;;;WD)"}},
+		// The inherited read-only entry becomes explicit.
+		{name: "InheritedReadOnlyEntry", parent: "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICI;FR;;;WD)(A;CI;0x116;;;BU)", kept: []string{"(A;OICI;FR;;;WD)"}},
 		{name: "DenyAdministratorsWrite", owner: "BA", dacl: "D:P(D;OICI;0x2;;;BA)" + strings.Join(canonicalRootACEs, "")},
 		{name: "DenyUsersWrite", owner: "BA", dacl: "D:P(D;OICI;0x116;;;BU)(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;BU)"},
 		{name: "DenyEveryoneWrite", owner: "BU", dacl: "D:P(D;OICI;0x2;;;WD)(A;OICI;FA;;;BA)(A;OICI;FA;;;BU)"},
@@ -2239,13 +2300,13 @@ func TestInstallScriptRepairNeverWidensAccess(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Set-GooGetRootPermissions failed: %v\n%s", err, out)
 				}
-				checkRepairSequence(t, root, steps)
+				checkRepairSequence(t, root, steps, f.kept...)
 				checkIcaclsArguments(t, root, steps)
 				checkRootLockedAfterDeny(t, root, steps)
 				checkNarrowingOnly(t, root, before[root], canonicalRootACEs, steps)
 				checkNarrowingOnly(t, repos, before[repos], inheritedRootACEs("OICIID"), steps)
 				checkNarrowingOnly(t, googetExe, before[googetExe], inheritedRootACEs("ID"), steps)
-				checkCanonicalRoot(t, root)
+				checkCanonicalRoot(t, root, f.kept...)
 				checkACLDirectoriesRemoved(t, steps)
 			})
 		}
@@ -2269,13 +2330,16 @@ func TestInstallScriptStopsAtFailedIcaclsStep(t *testing.T) {
 			// targetsACLDirectory is whether the failing call changes the ACL
 			// directory, which the error then names instead of the root.
 			targetsACLDirectory bool
+			// wantKept is whether the deny entry that install.ps1 adds is
+			// kept, because the root already denies Everyone.
+			wantKept bool
 		}{
 			// The Everyone deny entry must stay while the Everyone allow
 			// entry does.
 			{name: "Root", fail: "/inheritance:r", wantStep: regexp.QuoteMeta(grants)},
-			{name: "RootDeny", fail: "/deny", wantStep: regexp.QuoteMeta("/deny " + rootDenyArgument)},
-			{name: "ACLDirectoryLock", fail: aclDirectoryPrefix + "[0-9]+ /inheritance:r", wantStep: regexp.QuoteMeta(strings.Join(aclDirectoryLockArgs, " ")), wantACLDirectory: true, targetsACLDirectory: true},
-			{name: "Restore", fail: "/restore", wantStep: `/restore .*\\acl\.txt`, wantACLDirectory: true},
+			{name: "RootDeny", fail: "/deny", wantStep: regexp.QuoteMeta("/deny " + rootDenyArgument), wantKept: true},
+			{name: "ACLDirectoryLock", fail: aclDirectoryPrefix + "[0-9]+ /inheritance:r", wantStep: regexp.QuoteMeta(strings.Join(aclDirectoryLockArgs, " ")), wantACLDirectory: true, targetsACLDirectory: true, wantKept: true},
+			{name: "Restore", fail: "/restore", wantStep: `/restore .*\\acl\.txt`, wantACLDirectory: true, wantKept: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				root := newRoot(t, "BA", "D:P(D;OICI;0x116;;;WD)"+strings.Join(canonicalRootACEs, "")+"(A;OICI;FA;;;WD)")
@@ -2295,6 +2359,9 @@ func TestInstallScriptStopsAtFailedIcaclsStep(t *testing.T) {
 					t.Errorf("install.ps1 output on %s does not match %q:\n%s", root, wantMessage, out)
 				} else {
 					checkNoLanguageError(t, out)
+				}
+				if kept := strings.Contains(strings.Join(strings.Fields(out), " "), "Kept the deny entry for Everyone on "+root); kept != tc.wantKept {
+					t.Errorf("output reports that the deny entry was kept: %v, want %v\n%s", kept, tc.wantKept, out)
 				}
 				failed := slices.IndexFunc(steps, func(s permissionStep) bool { return s.Exit != 0 })
 				if failed < 0 || steps[failed].Exit != 5 || !regexp.MustCompile(`^`+tc.wantStep+` /L /Q$`).MatchString(strings.Join(steps[failed].Args[1:], " ")) {
@@ -2345,7 +2412,7 @@ func TestInstallScriptRefusesEntriesAddedBeforeLock(t *testing.T) {
 func TestInstallScriptReportsFailedReadBack(t *testing.T) {
 	requireElevated(t)
 	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
-		root := newRoot(t, "BU", canonicalRootDACL)
+		root := newRoot(t, "BU", canonicalRootDACL+"(A;OICI;0x1301bf;;;AU)")
 		env := guardMachineEnvironment(t)
 
 		// An entry added after every icacls.exe call makes the final check
@@ -2355,7 +2422,7 @@ func TestInstallScriptReportsFailedReadBack(t *testing.T) {
 		if err == nil {
 			t.Errorf("Set-GooGetRootPermissions succeeded although the final check fails\n%s", out)
 		} else {
-			checkOutputContains(t, root, out, "were not applied (DACL has 4 entries)")
+			checkOutputContains(t, root, out, "were not applied (entry for WD allows more than reading: (A;;FA;;;WD))")
 			checkNoLanguageError(t, out)
 		}
 		if !slices.ContainsFunc(steps, isRestore) {
@@ -2544,7 +2611,7 @@ func TestInstallScriptRemovesACLDirectory(t *testing.T) {
 			// Only Administrators and SYSTEM can change the file after the
 			// check. Such a change is written to the root, which then grants
 			// more than before, and reported by the final check.
-			{name: "FileChangedAfterRead", owner: "BU", dacl: canonicalRootDACL, o: replayOptions{afterACLFileRead: "Microsoft.PowerShell.Management\\Set-Content -LiteralPath $LiteralPath -Value @('" + tampered + "') -Encoding Unicode"}, wantErr: "were not applied (DACL has 4 entries)", wantACEs: append(slices.Clone(canonicalRootACEs), "(A;OICI;FA;;;WD)")},
+			{name: "FileChangedAfterRead", owner: "BU", o: replayOptions{afterACLFileRead: "Microsoft.PowerShell.Management\\Set-Content -LiteralPath $LiteralPath -Value @('" + tampered + "') -Encoding Unicode"}, wantErr: "were not applied (entry for WD allows more than reading: (A;OICI;FA;;;WD))", wantACEs: append(slices.Clone(canonicalRootACEs), "(A;OICI;FA;;;WD)")},
 			// break unwinds without running catch blocks, as a stopped
 			// pipeline does, but runs finally blocks.
 			{name: "BreakUnwinding", o: replayOptions{afterACLFileRead: "break", stopsPipeline: true}, wantErr: "INTERRUPTED"},
@@ -2887,6 +2954,7 @@ func TestIcaclsStepsDoNotFollowJunction(t *testing.T) {
 		append([]string{"/inheritance:r", "/grant:r"}, canonicalGrants...),
 		{"/grant:r", usersArg + ":(OI)(CI)RX"},
 		{"/restore", aclFile},
+		rootDenyRemoveArgs,
 	} {
 		t.Run(strings.TrimPrefix(args[0], "/"), func(t *testing.T) {
 			dir := t.TempDir()
@@ -2895,7 +2963,7 @@ func TestIcaclsStepsDoNotFollowJunction(t *testing.T) {
 				t.Fatal(err)
 			}
 			resetSecurityOnCleanup(t, target)
-			setSecurity(t, target, "BU", "D:P(D;OICI;0x2;;;BU)(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;WD)(A;OICI;FA;;;BU)")
+			setSecurity(t, target, "BU", "D:P(D;OICI;0x2;;;BU)(D;OICI;0x4;;;WD)(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;WD)(A;OICI;FA;;;BU)")
 			link := filepath.Join(dir, "link")
 			makeJunction(t, link, target)
 			before := ownerAndDACL(t, target)
@@ -3030,6 +3098,9 @@ func TestInstallScriptCleansUpWhenStopped(t *testing.T) {
 		if _, err := os.Lstat(directory); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("ACL directory %s was left behind after the pipeline was stopped (Lstat: %v)", directory, err)
 		}
+		if denies := everyoneDenyACEs(t, ownerAndDACL(t, root)); len(denies) != 0 {
+			t.Errorf("deny entries for Everyone left on %s after the pipeline was stopped: %q", root, denies)
+		}
 	})
 }
 
@@ -3109,5 +3180,786 @@ func TestInstallScriptRunsAsLocalSystem(t *testing.T) {
 		}
 		checkCanonicalRoot(t, root)
 		checkEmptyDir(t, root)
+	})
+}
+
+// everyoneDenyACEs returns the deny entries for Everyone in the DACL of the
+// owner and DACL sddl.
+func everyoneDenyACEs(t *testing.T, sddl string) []string {
+	t.Helper()
+	_, _, aces, err := parseOwnerAndDACL(sddl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var denies []string
+	for _, ace := range aces {
+		if kind, trustee := aceTypeAndTrustee(ace); kind == "D" && (trustee == "WD" || trustee == "S-1-1-0") {
+			denies = append(denies, ace)
+		}
+	}
+	return denies
+}
+
+// isDenyRemoval reports whether s is the icacls.exe call that removes the
+// deny entries for Everyone from root.
+func isDenyRemoval(root string, s permissionStep) bool {
+	return s.Label == "icacls" && len(s.Args) == 5 && s.Args[0] == root && slices.Equal(s.Args[1:3], rootDenyRemoveArgs)
+}
+
+// failureInjectionMutants returns, for each statement of the try body that
+// denyGuardScript checks, a copy of install.ps1 that throws "INJECTED FAILURE
+// <n>" right before that statement, where n counts from 1. r must be a
+// FullLanguage runner.
+func failureInjectionMutants(t *testing.T, r scriptRunner) []string {
+	t.Helper()
+	script := installScriptPath(t)
+	src, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The parser reports offsets in characters, which are bytes in ASCII.
+	for i, b := range src {
+		if b >= 0x80 {
+			t.Fatalf("install.ps1 has a byte that is not ASCII at offset %d", i)
+		}
+	}
+	violations, points := denyGuard(t, r, script)
+	if len(violations) != 0 || len(points) == 0 {
+		t.Fatalf("deny guard on install.ps1: violations %q, %d points", violations, len(points))
+	}
+	dir := t.TempDir()
+	var mutants []string
+	for i, p := range points {
+		if p <= 0 || p >= len(src) {
+			t.Fatalf("injection point %d is outside install.ps1", p)
+		}
+		mutant := filepath.Join(dir, fmt.Sprintf("install%d.ps1", i+1))
+		code := string(src[:p]) + fmt.Sprintf("throw 'INJECTED FAILURE %d'; ", i+1) + string(src[p:])
+		if err := os.WriteFile(mutant, []byte(code), 0644); err != nil {
+			t.Fatal(err)
+		}
+		mutants = append(mutants, mutant)
+	}
+	return mutants
+}
+
+// TestInstallScriptRemovesDenyAfterFailure fails the repair of a root at
+// each statement after the deny entry is added, and at each icacls.exe call
+// after it, and checks that the deny entry is removed and the original error
+// is reported. The statements come from the parsed install.ps1.
+func TestInstallScriptRemovesDenyAfterFailure(t *testing.T) {
+	requireElevated(t)
+	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
+		type failure struct {
+			name string
+			o    replayOptions
+			// wantErr is a regular expression for the reported error.
+			wantErr string
+		}
+		failures := []failure{
+			{name: "Deny", o: replayOptions{fail: "/deny"}, wantErr: `were not applied: icacls /deny`},
+			{name: "ACLDirectoryLock", o: replayOptions{fail: aclDirectoryPrefix + "[0-9]+ /inheritance:r"}, wantErr: `were not applied: icacls /inheritance:r`},
+			{name: "Restore", o: replayOptions{fail: "/restore"}, wantErr: `were not applied: icacls /restore`},
+		}
+		mutants := failureInjectionMutants(t, scriptRunner{host: r.host, runnerKind: fullCommand})
+		for i, m := range mutants {
+			failures = append(failures, failure{name: fmt.Sprintf("Statement%d", i+1), o: replayOptions{script: m}, wantErr: fmt.Sprintf("INJECTED FAILURE %d", i+1)})
+		}
+		for _, f := range failures {
+			t.Run(f.name, func(t *testing.T) {
+				root := newRoot(t, "BU", "D:P(A;OICI;FA;;;BU)(A;OICI;FA;;;BA)")
+				before := ownerAndDACL(t, root)
+				directoriesBefore := programFilesACLDirectories(t)
+				env := guardMachineEnvironment(t)
+
+				o := f.o
+				o.snapshot = []string{root}
+				o.setEnvironment = env.mayUpdate
+				out, steps, err := replayRootPermissions(t, r, root, o)
+
+				if err == nil {
+					t.Errorf("Set-GooGetRootPermissions succeeded, want failure\n%s", out)
+				} else if !regexp.MustCompile(f.wantErr).MatchString(strings.Join(strings.Fields(out), " ")) {
+					t.Errorf("output does not match %q:\n%s", f.wantErr, out)
+				} else {
+					checkNoLanguageError(t, out)
+				}
+				if strings.Contains(out, "Could not remove the deny entry") || strings.Contains(out, "Kept the deny entry") {
+					t.Errorf("the deny entry was not removed:\n%s", out)
+				}
+				if denies := everyoneDenyACEs(t, ownerAndDACL(t, root)); len(denies) != 0 {
+					t.Errorf("deny entries for Everyone left on %s: %q", root, denies)
+				}
+				if n := len(steps); n == 0 || !isDenyRemoval(root, steps[n-1]) || steps[n-1].Exit != 0 {
+					t.Errorf("the last step does not remove the deny entry from %s", root)
+				}
+				checkIcaclsArguments(t, root, steps)
+				checkNarrowingOnly(t, root, before, canonicalRootACEs, steps)
+				checkNoNewACLDirectories(t, directoriesBefore)
+				env.unchanged(t)
+			})
+		}
+	})
+}
+
+// TestInstallScriptDenyCleanupEdgeCases covers a root that already denies
+// Everyone, where icacls would remove that entry too, and a failed removal.
+func TestInstallScriptDenyCleanupEdgeCases(t *testing.T) {
+	requireElevated(t)
+	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
+		t.Run("EveryoneDeniedBefore", func(t *testing.T) {
+			root := newRoot(t, "BA", "D:P(D;OICI;0x116;;;WD)"+strings.Join(canonicalRootACEs, "")+"(A;OICI;FA;;;WD)")
+			before := ownerAndDACL(t, root)
+			beforeDenies := everyoneDenyACEs(t, before)
+			if len(beforeDenies) != 1 {
+				t.Fatalf("precondition: deny entries for Everyone on %s before = %q, want 1", root, beforeDenies)
+			}
+			env := guardMachineEnvironment(t)
+
+			out, steps, err := replayRootPermissions(t, r, root, replayOptions{snapshot: []string{root}, fail: "/restore", setEnvironment: env.mayUpdate})
+
+			if err == nil {
+				t.Errorf("Set-GooGetRootPermissions succeeded, want failure\n%s", out)
+			} else {
+				checkOutputContains(t, root, out, "were not applied: icacls /restore")
+				checkOutputContains(t, root, out, "Kept the deny entry for Everyone on "+root)
+				checkNoLanguageError(t, out)
+			}
+			if slices.ContainsFunc(steps, func(s permissionStep) bool { return isDenyRemoval(root, s) }) {
+				t.Errorf("icacls removed the deny entries for Everyone from %s", root)
+			}
+			after := ownerAndDACL(t, root)
+			if denies := everyoneDenyACEs(t, after); !slices.Contains(denies, beforeDenies[0]) || len(denies) != 2 {
+				t.Errorf("deny entries for Everyone on %s = %q, want %q and the one install.ps1 added: %s", root, denies, beforeDenies[0], after)
+			}
+			checkNarrowingOnly(t, root, before, canonicalRootACEs, steps)
+			env.unchanged(t)
+		})
+		t.Run("RemovalFails", func(t *testing.T) {
+			root := newRoot(t, "BU", "D:P(A;OICI;FA;;;BU)(A;OICI;FA;;;BA)")
+			env := guardMachineEnvironment(t)
+
+			out, steps, err := replayRootPermissions(t, r, root, replayOptions{snapshot: []string{root}, fail: "/restore|/remove:d", setEnvironment: env.mayUpdate})
+
+			if err == nil {
+				t.Errorf("Set-GooGetRootPermissions succeeded, want failure\n%s", out)
+			} else {
+				// The error that stopped the repair is reported last.
+				normalized := strings.Join(strings.Fields(out), " ")
+				removal := strings.Index(normalized, "Could not remove the deny entry for Everyone from "+root)
+				restore := strings.LastIndex(normalized, "were not applied: icacls /restore")
+				if removal < 0 || restore < removal {
+					t.Errorf("output does not report the failed removal and then the failed restore:\n%s", out)
+				}
+				checkNoLanguageError(t, out)
+			}
+			if !slices.ContainsFunc(steps, func(s permissionStep) bool { return isDenyRemoval(root, s) && s.Exit == 5 }) {
+				t.Errorf("no failed removal of the deny entry was recorded")
+			}
+			env.unchanged(t)
+		})
+	})
+}
+
+// entryFixture is an entry in a test root and its owner and DACL.
+type entryFixture struct {
+	// path is relative to the root. A trailing backslash makes a directory.
+	path, owner, dacl string
+	// repairOwner and repairDACL are whether install.ps1 must set the
+	// owner and reset the DACL of the entry.
+	repairOwner, repairDACL bool
+}
+
+// makeEntries creates entries in root in order and sets their owner and,
+// if set, their DACL. It returns their paths.
+func makeEntries(t *testing.T, root string, entries []entryFixture) []string {
+	t.Helper()
+	var paths []string
+	for _, e := range entries {
+		p := filepath.Join(root, strings.TrimSuffix(e.path, `\`))
+		var err error
+		if strings.HasSuffix(e.path, `\`) {
+			err = os.Mkdir(p, 0755)
+		} else {
+			err = os.WriteFile(p, nil, 0644)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, p)
+	}
+	// Descriptors are set after all entries exist, deepest first, so that
+	// setting one does not change the inherited entries of another.
+	for i := len(entries) - 1; i >= 0; i-- {
+		resetSecurityOnCleanup(t, paths[i])
+		setSecurity(t, paths[i], entries[i].owner, entries[i].dacl)
+	}
+	return paths
+}
+
+func TestInstallScriptRepairsEntries(t *testing.T) {
+	requireElevated(t)
+	entries := []entryFixture{
+		{path: `googet.db`, owner: "BU", dacl: "D:P(A;;FA;;;BU)(A;;FA;;;BA)", repairOwner: true, repairDACL: true},
+		{path: `googet.conf`, owner: "SY"},
+		{path: `repos\`, owner: "BU", repairOwner: true},
+		{path: `repos\a.repo`, owner: "BU", repairOwner: true},
+		{path: `repos\b.repo`, owner: "BA", dacl: "D:(A;;0x1200a9;;;WD)(A;;FR;;;AU)"},
+		{path: `repos\deep\`, owner: "BA"},
+		{path: `repos\deep\c.repo`, owner: "BU", dacl: "D:(A;;FA;;;BU)"},
+		{path: `cache\`, owner: "BA"},
+		// The owner is not in the token of this process and Administrators has
+		// read and WRITE_OWNER (0x1a00a9) without WRITE_DAC, so icacls
+		// /setowner must grant implicit WRITE_DAC before /reset can succeed.
+		{path: `cache\otherowner.goo`, owner: "S-1-5-21-1-2-3-1001", dacl: "D:P(A;;0x1a00a9;;;BA)(A;;FA;;;S-1-5-21-1-2-3-1001)", repairOwner: true, repairDACL: true},
+		// The owner is trusted (SYSTEM), but the protected DACL omits
+		// WRITE_DAC for Administrators (0x1a00a9 has READ_CONTROL and
+		// WRITE_OWNER only), so icacls /setowner must still run before /reset.
+		{path: `cache\systemowner.goo`, owner: "SY", dacl: "D:P(A;;0x1a00a9;;;BA)(A;;0x1301bf;;;BU)(A;;FA;;;SY)", repairDACL: true},
+		// Explicit read-only entries already inherited from the parent (BU)
+		// must not trigger a removed-entry warning, while entries not inherited
+		// from the parent (WD read and AU modify) must warn with the entry
+		// reset wording.
+		{path: `cache\explicitread.goo`, owner: "BA", dacl: "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1200a9;;;BU)(A;;0x1200a9;;;WD)(A;;0x1301bf;;;AU)", repairDACL: true},
+		{path: `cache\write.goo`, owner: "BA", dacl: "D:(A;;0x1301bf;;;BU)", repairDACL: true},
+		{path: `cache\inheritonly\`, owner: "BA", dacl: "D:(A;OICIIO;FA;;;BU)", repairDACL: true},
+		{path: `cache\creator\`, owner: "BA", dacl: "D:(A;OICIIO;FA;;;CO)"},
+		// Depth-2 subdirectories are never descended, even when named like a
+		// checked root subdirectory.
+		{path: `cache\cache\`, owner: "BA"},
+		{path: `cache\cache\d.goo`, owner: "BU", dacl: "D:(A;;FA;;;BU)"},
+	}
+	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
+		root := newRoot(t, "BA", canonicalRootDACL)
+		paths := makeEntries(t, root, entries)
+		before := map[string]string{}
+		for i := range entries {
+			before[paths[i]] = ownerAndDACL(t, paths[i])
+		}
+
+		// Confirm that icacls /reset alone fails with exit code 5 on the
+		// SYSTEM-owned entry that lacks WRITE_DAC for Administrators.
+		icaclsExe := filepath.Join(os.Getenv("SystemRoot"), "System32", "icacls.exe")
+		sysPath := filepath.Join(root, "cache", "systemowner.goo")
+		if preOut, preErr := exec.Command(icaclsExe, sysPath, "/reset", "/L", "/Q").CombinedOutput(); preErr == nil {
+			t.Fatalf("precondition: icacls /reset succeeded on %s without /setowner:\n%s", sysPath, preOut)
+		} else {
+			var exitErr *exec.ExitError
+			if !errors.As(preErr, &exitErr) || exitErr.ExitCode() != 5 {
+				t.Fatalf("precondition: icacls /reset on %s failed with %v, want exit code 5:\n%s", sysPath, preErr, preOut)
+			}
+		}
+		if afterPre := ownerAndDACL(t, sysPath); afterPre != before[sysPath] {
+			t.Fatalf("precondition: failed icacls /reset changed %s from %s to %s", sysPath, before[sysPath], afterPre)
+		}
+
+		out, steps, err := replayRootPermissions(t, r, root, replayOptions{snapshot: paths})
+		if err != nil {
+			t.Fatalf("Set-GooGetRootPermissions failed: %v\n%s", err, out)
+		}
+		checkNoLanguageError(t, out)
+		checkIcaclsArguments(t, root, steps)
+
+		// Each entry gets /setowner whenever its owner or DACL needs repair,
+		// followed by /reset for a DACL repair, and the entries of the root
+		// come before those of repos and cache.
+		got := map[string][]string{}
+		var order []string
+		for _, s := range steps {
+			if s.Label != "icacls" || len(s.Args) < 4 {
+				t.Errorf("unexpected step %s %q", s.Label, s.Args)
+				continue
+			}
+			p := s.Args[0]
+			if len(got[p]) == 0 {
+				order = append(order, p)
+			}
+			got[p] = append(got[p], s.Args[1])
+		}
+		want := map[string][]string{}
+		for i, e := range entries {
+			if e.repairOwner || e.repairDACL {
+				want[paths[i]] = append(want[paths[i]], "/setowner")
+			}
+			if e.repairDACL {
+				want[paths[i]] = append(want[paths[i]], "/reset")
+			}
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("repair steps mismatch (-want +got):\n%s", diff)
+		}
+		for i := 1; i < len(order); i++ {
+			if filepath.Dir(order[i-1]) != root && filepath.Dir(order[i]) == root {
+				t.Errorf("%s was repaired after %s", order[i], order[i-1])
+			}
+		}
+
+		for i, e := range entries {
+			p := paths[i]
+			after := ownerAndDACL(t, p)
+			if !e.repairOwner && !e.repairDACL {
+				if after != before[p] {
+					t.Errorf("security descriptor of %s changed:\nbefore: %s\nafter:  %s", p, before[p], after)
+				}
+				continue
+			}
+			checkOutputContains(t, p, out, "Setting permissions on "+p+" (")
+			owner, flags, aces, err := parseOwnerAndDACL(after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// icacls /reset /L keeps OI and CI on the inherited entries it
+			// copies onto a file.
+			wantInherited := [][]string{inheritedRootACEs("ID")}
+			if strings.HasSuffix(e.path, `\`) {
+				wantInherited = [][]string{inheritedRootACEs("OICIID")}
+			} else if e.repairDACL {
+				wantInherited = append(wantInherited, inheritedRootACEs("OICIID"))
+			}
+			slices.Sort(aces)
+			if owner != "BA" || strings.Contains(flags, "P") || !slices.ContainsFunc(wantInherited, func(w []string) bool {
+				return slices.Equal(aces, slices.Sorted(slices.Values(w)))
+			}) {
+				t.Errorf("%s is %s after the repair, want owner BA and only the entries it inherits, %q", p, after, wantInherited)
+			}
+			checkNarrowingOnly(t, p, before[p], slices.Concat(wantInherited...), steps)
+		}
+		const entryResetReason = "Explicit entries are replaced with permissions inherited from the parent directory."
+		checkOutputContains(t, root, out, "Warning: removing the access entry (A;;0x1301bf;;;BU) for BU from "+filepath.Join(root, "cache", "write.goo")+". "+entryResetReason)
+		checkOutputContains(t, root, out, "Warning: removing the access entry (A;;FA;;;S-1-5-21-1-2-3-1001) for S-1-5-21-1-2-3-1001 from "+filepath.Join(root, "cache", "otherowner.goo")+". "+entryResetReason)
+		checkOutputContains(t, root, out, "Warning: removing the access entry (A;;0x1301bf;;;BU) for BU from "+sysPath+". "+entryResetReason)
+		explicitReadPath := filepath.Join(root, "cache", "explicitread.goo")
+		checkOutputContains(t, root, out, "Warning: removing the access entry (A;;0x1200a9;;;WD) for WD from "+explicitReadPath+". "+entryResetReason)
+		checkOutputContains(t, root, out, "Warning: removing the access entry (A;;0x1301bf;;;AU) for AU from "+explicitReadPath+". "+entryResetReason)
+		if strings.Contains(out, "Warning: removing the access entry (A;;0x1200a9;;;BU) for BU from "+explicitReadPath) {
+			t.Errorf("install.ps1 warned about an explicit entry that /reset re-inherits from the parent:\n%s", out)
+		}
+		if strings.Contains(out, "Only read access is kept") {
+			t.Errorf("entry reset printed the root-only warning wording:\n%s", out)
+		}
+
+		// A second run finds nothing to repair.
+		out, steps, err = replayRootPermissions(t, r, root, replayOptions{snapshot: paths})
+		if err != nil {
+			t.Fatalf("second Set-GooGetRootPermissions failed: %v\n%s", err, out)
+		}
+		if len(steps) != 0 {
+			t.Errorf("second Set-GooGetRootPermissions made %d permission changes, want none", len(steps))
+		}
+	})
+}
+
+// TestInstallScriptEntryUnreadableDescriptor checks how install.ps1 handles
+// entries whose security descriptor cannot be read: a Get-Acl error schedules
+// both owner and DACL repair, and a descriptor that blocks icacls /setowner
+// fails closed.
+func TestInstallScriptEntryUnreadableDescriptor(t *testing.T) {
+	requireElevated(t)
+	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
+		t.Run("GetAclFails", func(t *testing.T) {
+			root := newRoot(t, "BA", canonicalRootDACL)
+			paths := makeEntries(t, root, []entryFixture{
+				{path: `cache\`, owner: "BA"},
+				{path: `cache\unreadable.goo`, owner: "S-1-5-21-1-2-3-1001", dacl: "D:P(A;;0x1a00a9;;;BA)(A;;FA;;;S-1-5-21-1-2-3-1001)"},
+			})
+			p := paths[1]
+			before := ownerAndDACL(t, p)
+
+			out, steps, err := replayRootPermissions(t, r, root, replayOptions{
+				snapshot:        []string{p},
+				failFirstGetAcl: p,
+			})
+			if err != nil {
+				t.Fatalf("Set-GooGetRootPermissions failed: %v\n%s", err, out)
+			}
+			checkNoLanguageError(t, out)
+			checkIcaclsArguments(t, root, steps)
+			checkOutputContains(t, p, out, "Setting permissions on "+p+" (cannot read permissions: Access is denied)")
+			if len(steps) != 2 || steps[0].Args[0] != p || steps[0].Args[1] != "/setowner" || steps[1].Args[0] != p || steps[1].Args[1] != "/reset" {
+				t.Errorf("steps = %v, want /setowner then /reset on %s", steps, p)
+			}
+			after := ownerAndDACL(t, p)
+			owner, flags, aces, err := parseOwnerAndDACL(after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantInherited := [][]string{inheritedRootACEs("ID"), inheritedRootACEs("OICIID")}
+			slices.Sort(aces)
+			if owner != "BA" || strings.Contains(flags, "P") || !slices.ContainsFunc(wantInherited, func(w []string) bool {
+				return slices.Equal(aces, slices.Sorted(slices.Values(w)))
+			}) {
+				t.Errorf("%s is %s after the repair, want owner BA and only the entries it inherits, %q", p, after, wantInherited)
+			}
+			checkNarrowingOnly(t, p, before, slices.Concat(wantInherited...), steps)
+		})
+		for _, tc := range []struct {
+			name, dacl string
+		}{
+			{name: "AdministratorsWithoutWriteOwner", dacl: "D:P(A;;0x1200a9;;;BA)(A;;FA;;;S-1-5-21-1-2-3-1001)"},
+			{name: "AdministratorsDeniedReadControl", dacl: "D:P(D;;RC;;;BA)(A;;FA;;;BA)"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := newRoot(t, "BA", canonicalRootDACL)
+				paths := makeEntries(t, root, []entryFixture{
+					{path: `cache\`, owner: "BA"},
+					{path: `cache\locked.goo`, owner: "S-1-5-21-1-2-3-1001", dacl: tc.dacl},
+				})
+				p := paths[1]
+				env := guardMachineEnvironment(t)
+
+				out, steps, err := replayRootPermissions(t, r, root, replayOptions{setEnvironment: env.mayUpdate})
+				if err == nil {
+					t.Fatalf("Set-GooGetRootPermissions succeeded, want failure\n%s", out)
+				}
+				checkOutputContains(t, p, out, "were not applied: icacls /setowner "+administratorsArg+" exited with code 5")
+				checkNoLanguageError(t, out)
+				if len(steps) != 1 || steps[0].Args[0] != p || steps[0].Args[1] != "/setowner" || steps[0].Exit != 5 {
+					t.Errorf("steps = %v, want one failed /setowner step on %s with exit 5", steps, p)
+				}
+				env.unchanged(t)
+			})
+		}
+	})
+}
+
+// TestInstallScriptRepairsRootOwnerOnly checks that a root whose DACL is
+// trusted gets only a new owner, which keeps the entries the trust rule
+// allows.
+func TestInstallScriptRepairsRootOwnerOnly(t *testing.T) {
+	requireElevated(t)
+	extra := []string{"(A;OICI;FR;;;WD)", "(A;OICI;FA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)"}
+	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
+		root := newRoot(t, "BU", canonicalRootDACL+strings.Join(extra, ""))
+		before := ownerAndDACL(t, root)
+
+		out, steps, err := replayRootPermissions(t, r, root, replayOptions{snapshot: []string{root}})
+		if err != nil {
+			t.Fatalf("Set-GooGetRootPermissions failed: %v\n%s", err, out)
+		}
+		if len(steps) != 1 || !slices.Equal(steps[0].Args, []string{root, "/setowner", administratorsArg, "/L", "/Q"}) {
+			t.Errorf("steps = %v, want only icacls %s /setowner %s /L /Q", steps, root, administratorsArg)
+		}
+		checkOutputContains(t, root, out, "Setting the owner of "+root+" (owner is BU)")
+		checkCanonicalRoot(t, root, extra...)
+		checkNarrowingOnly(t, root, before, canonicalRootACEs, steps)
+	})
+}
+
+// TestInstallScriptKeepsTrustedRoot checks that roots that the trust rule
+// accepts are left unchanged.
+func TestInstallScriptKeepsTrustedRoot(t *testing.T) {
+	requireElevated(t)
+	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
+		for _, tc := range []struct{ name, owner, dacl string }{
+			{name: "SystemOwner", owner: "SY", dacl: canonicalRootDACL},
+			{name: "TrustedInstallerOwner", owner: "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", dacl: canonicalRootDACL},
+			{name: "ReadOnlyExtraEntries", owner: "BA", dacl: canonicalRootDACL + "(A;OICI;FR;;;S-1-5-21-1-2-3-500)(A;OICI;0x1200a9;;;WD)(A;OICIIO;GRGX;;;AU)"},
+			{name: "TrustedExtraEntries", owner: "BA", dacl: canonicalRootDACL + "(A;CI;FA;;;SY)(A;OICI;FA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				root := newRoot(t, tc.owner, tc.dacl)
+				before := ownerAndDACL(t, root)
+				out, steps, err := replayRootPermissions(t, r, root, replayOptions{snapshot: []string{root}})
+				if err != nil {
+					t.Fatalf("Set-GooGetRootPermissions failed: %v\n%s", err, out)
+				}
+				if len(steps) != 0 {
+					t.Errorf("Set-GooGetRootPermissions on a trusted root made %d permission changes, want none", len(steps))
+				}
+				if after := ownerAndDACL(t, root); after != before {
+					t.Errorf("security descriptor of %s changed:\nbefore: %s\nafter:  %s", root, before, after)
+				}
+			})
+		}
+	})
+}
+
+// TestInstallScriptRepairKeepsReadOnlyEntries checks that a repair keeps the
+// extra entries that give at most read access, such as those of backup or
+// monitoring software, and warns about the entries it removes.
+func TestInstallScriptRepairKeepsReadOnlyEntries(t *testing.T) {
+	requireElevated(t)
+	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
+		kept := []string{"(A;OICI;FR;;;S-1-5-21-1-2-3-500)", "(A;OICI;0x1200a9;;;WD)"}
+		root := newRoot(t, "BA", canonicalRootDACL+strings.Join(kept, "")+"(A;OICI;0x1301bf;;;AU)")
+		if out, err := runInstallScript(t, r, root); err != nil {
+			t.Fatalf("install.ps1 failed: %v\n%s", err, out)
+		} else {
+			checkOutputContains(t, root, out, "Warning: removing the access entry (A;OICI;0x1301bf;;;AU) for AU from "+root)
+			if strings.Contains(out, "Warning: removing the access entry (A;OICI;FR;") || strings.Contains(out, "Warning: removing the access entry (A;OICI;0x1200a9;;;WD)") {
+				t.Errorf("install.ps1 warned about an entry that it keeps:\n%s", out)
+			}
+		}
+		checkCanonicalRoot(t, root, kept...)
+	})
+}
+
+// splitOwnerAndDACL returns the owner and the DACL ("D:...") of sddl, which
+// may also have a group.
+func splitOwnerAndDACL(t *testing.T, sddl string) (string, string) {
+	t.Helper()
+	m := regexp.MustCompile(`^O:([A-Z]{2}|S(?:-[0-9]+)+)(?:G:(?:[A-Z]{2}|S(?:-[0-9]+)+))?(D:.*)$`).FindStringSubmatch(sddl)
+	if m == nil {
+		t.Fatalf("cannot split %q", sddl)
+	}
+	return m[1], m[2]
+}
+
+// storableAsIs reports whether Windows stores the DACL of sddl as written. It
+// recomputes inherited entries, and maps generic rights in entries that are
+// not inherit-only, when a descriptor is set.
+func storableAsIs(sddl string) bool {
+	_, dacl, _ := strings.Cut(sddl, "D:")
+	dacl, _, _ = strings.Cut(dacl, "S:")
+	for _, e := range strings.SplitAfter(dacl, ")") {
+		_, body, ok := strings.Cut(e, "(")
+		if !ok {
+			continue
+		}
+		fields := strings.Split(strings.TrimSuffix(body, ")"), ";")
+		if len(fields) < 3 {
+			continue
+		}
+		flags := regexp.MustCompile(`..`).FindAllString(fields[1], -1)
+		if slices.Contains(flags, "ID") || !slices.Contains(flags, "IO") && regexp.MustCompile(`^(..)*G[ARWX]`).MatchString(fields[2]) {
+			return false
+		}
+	}
+	return true
+}
+
+// TestInstallScriptTrustTableOnDisk sets the descriptor of each row of
+// trustCasesFile with kind dir or file on a new directory or file, reads it
+// back the way install.ps1 does and checks the verdict. Rows that Windows
+// would not store as written are left out; TestInstallScriptTrustTable
+// covers them.
+func TestInstallScriptTrustTableOnDisk(t *testing.T) {
+	requireElevated(t)
+	type row struct {
+		c    trustCase
+		path string
+	}
+	var rows []row
+	dir := t.TempDir()
+	for i, c := range readTrustCases(t) {
+		if (c.kind != "dir" && c.kind != "file") || !storableAsIs(c.sddl) {
+			continue
+		}
+		p := filepath.Join(dir, fmt.Sprintf("row%d", i))
+		var err error
+		if c.kind == "dir" {
+			err = os.Mkdir(p, 0755)
+		} else {
+			err = os.WriteFile(p, nil, 0644)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		resetSecurityOnCleanup(t, p)
+		owner, dacl := splitOwnerAndDACL(t, c.sddl)
+		setSecurity(t, p, owner, dacl)
+		rows = append(rows, row{c: c, path: p})
+	}
+	if len(rows) < 20 {
+		t.Fatalf("only %d rows can be set on disk", len(rows))
+	}
+	var cases []evalCase
+	for _, rw := range rows {
+		cases = append(cases, evalCase{
+			name: rw.c.String(),
+			expr: fmt.Sprintf("Get-TestTrustVerdict %s %s (Get-GooGetRootSddl %s)", psQuote(rw.c.scope), psQuote(rw.c.kind), psQuote(rw.path)),
+			want: rw.c.verdict,
+		})
+	}
+	checkEvalCasesWithSetup(t, []string{trustVerdictAdapter}, cases)
+}
+
+func TestInstallScriptRefusesLinkedEntries(t *testing.T) {
+	requireElevated(t)
+	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
+		for _, tc := range []struct {
+			name    string
+			wantErr string
+			// setup creates the fixture under dir, with root, a canonical
+			// root, and returns the paths whose security descriptors must
+			// not change.
+			setup func(t *testing.T, dir, root string) []string
+		}{
+			{
+				name:    "ReposJunction",
+				wantErr: `repos because it is not a regular file or directory`,
+				setup: func(t *testing.T, dir, root string) []string {
+					target := newRoot(t, "BU", "D:P(A;OICI;FA;;;BU)(A;OICI;FA;;;BA)")
+					makeJunction(t, filepath.Join(root, "repos"), target)
+					return []string{target}
+				},
+			},
+			{
+				name:    "CacheEntryJunction",
+				wantErr: `pkg because it is not a regular file or directory`,
+				setup: func(t *testing.T, dir, root string) []string {
+					target := newRoot(t, "BU", "D:P(A;OICI;FA;;;BU)(A;OICI;FA;;;BA)")
+					makeEntries(t, root, []entryFixture{{path: `cache\`, owner: "BA"}})
+					makeJunction(t, filepath.Join(root, "cache", "pkg"), target)
+					return []string{target}
+				},
+			},
+			{
+				name:    "RootEntrySymlink",
+				wantErr: `googet.conf because it is not a regular file or directory`,
+				setup: func(t *testing.T, dir, root string) []string {
+					target := filepath.Join(dir, "target.conf")
+					if err := os.WriteFile(target, nil, 0644); err != nil {
+						t.Fatal(err)
+					}
+					resetSecurityOnCleanup(t, target)
+					setSecurity(t, target, "BU", "D:P(A;;FA;;;BU)(A;;FA;;;BA)")
+					makeSymlink(t, filepath.Join(root, "googet.conf"), target)
+					return []string{target}
+				},
+			},
+			{
+				name:    "HardLink",
+				wantErr: `x.repo because it has 2 hard links`,
+				setup: func(t *testing.T, dir, root string) []string {
+					target := filepath.Join(dir, "target.repo")
+					if err := os.WriteFile(target, nil, 0644); err != nil {
+						t.Fatal(err)
+					}
+					resetSecurityOnCleanup(t, target)
+					setSecurity(t, target, "BU", "D:P(A;;FA;;;BU)(A;;FA;;;BA)")
+					makeEntries(t, root, []entryFixture{{path: `repos\`, owner: "BA"}})
+					link := filepath.Join(root, "repos", "x.repo")
+					if err := os.Link(target, link); err != nil {
+						t.Fatal(err)
+					}
+					return []string{target}
+				},
+			},
+			{
+				name:    "TrustedHardLink",
+				wantErr: `y.goo because it has 2 hard links`,
+				setup: func(t *testing.T, dir, root string) []string {
+					makeEntries(t, root, []entryFixture{{path: `cache\`, owner: "BA"}, {path: `cache\y.goo`, owner: "BA"}})
+					if err := os.Link(filepath.Join(root, "cache", "y.goo"), filepath.Join(dir, "y.goo")); err != nil {
+						t.Fatal(err)
+					}
+					return []string{filepath.Join(dir, "y.goo")}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				root := newRootIn(t, dir, "BA", canonicalRootDACL)
+				unchanged := append(tc.setup(t, dir, root), root)
+				before := map[string]string{}
+				for _, p := range unchanged {
+					before[p] = ownerAndDACL(t, p)
+				}
+				env := guardMachineEnvironment(t)
+
+				out, steps, err := replayRootPermissions(t, r, root, replayOptions{setEnvironment: env.mayUpdate})
+
+				if err == nil {
+					t.Errorf("Set-GooGetRootPermissions succeeded, want failure\n%s", out)
+				} else {
+					checkOutputContains(t, root, out, tc.wantErr)
+					checkNoLanguageError(t, out)
+				}
+				if len(steps) != 0 {
+					t.Errorf("Set-GooGetRootPermissions made %d permission changes, want none", len(steps))
+				}
+				for _, p := range unchanged {
+					if after := ownerAndDACL(t, p); after != before[p] {
+						t.Errorf("security descriptor of %s changed:\nbefore: %s\nafter:  %s", p, before[p], after)
+					}
+				}
+				env.unchanged(t)
+			})
+		}
+	})
+}
+
+// TestInstallScriptRechecksEntries adds an entry for Everyone to the entry
+// that install.ps1 repairs, right after the repair step, and checks that the
+// check after the repair fails.
+func TestInstallScriptRechecksEntries(t *testing.T) {
+	requireElevated(t)
+	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
+		root := newRoot(t, "BA", canonicalRootDACL)
+		paths := makeEntries(t, root, []entryFixture{{path: `cache\`, owner: "BA"}, {path: `cache\x.goo`, owner: "BU"}})
+		env := guardMachineEnvironment(t)
+
+		out, steps, err := replayRootPermissions(t, r, root, replayOptions{snapshot: paths, addACE: "(A;;FA;;;WD)", setEnvironment: env.mayUpdate})
+
+		if err == nil {
+			t.Errorf("Set-GooGetRootPermissions succeeded although an entry is not trusted after the repair\n%s", out)
+		} else {
+			checkOutputContains(t, root, out, "Permissions on "+paths[1]+" were not applied (entry for WD allows more than reading")
+			checkNoLanguageError(t, out)
+		}
+		// The entry only needs a new owner.
+		if len(steps) != 1 || steps[0].Args[1] != "/setowner" {
+			t.Errorf("steps = %v, want only the /setowner step", steps)
+		}
+		env.unchanged(t)
+	})
+}
+
+func TestInstallScriptAssertResolvedPath(t *testing.T) {
+	requireElevated(t)
+	dir := longPath(t, t.TempDir())
+	for _, d := range []string{"x", "GooGet"} {
+		if err := os.Mkdir(filepath.Join(dir, d), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := filepath.Join(dir, "GooGet")
+	var cases []evalCase
+	for _, tc := range []struct{ name, path, want string }{
+		{name: "Resolved", path: root, want: "OK"},
+		{name: "ShortName", path: shortPath(t, root), want: "OK"},
+		{name: "VolumeRoot", path: os.Getenv("SystemDrive") + `\`, want: "ERROR: Refusing to use volume root"},
+		{name: "DotDot", path: dir + `\x\..\GooGet`, want: "ERROR: resolves to " + root},
+	} {
+		cases = append(cases, evalCase{name: tc.name, expr: fmt.Sprintf("& { Assert-ResolvedPath %s; 'OK' }", psQuote(tc.path)), want: tc.want})
+	}
+	checkEvalCases(t, cases)
+}
+
+// TestInstallScriptIgnoresSystemEnvOverrides checks that install.ps1 resolves
+// icacls.exe, fsutil.exe and the ACL staging parent from HKLM rather than
+// $env:SystemRoot and $env:ProgramFiles.
+func TestInstallScriptIgnoresSystemEnvOverrides(t *testing.T) {
+	requireElevated(t)
+	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
+		root := newRoot(t, "BU", "D:P(A;OICI;FA;;;BU)(A;OICI;FA;;;BA)")
+		paths := makeEntries(t, root, []entryFixture{
+			{path: `cache\`, owner: "BA"},
+			{path: `cache\untrusted.goo`, owner: "BU", dacl: "D:P(A;;0x1301bf;;;BU)(A;;FA;;;BA)"},
+		})
+		fakeDir := t.TempDir()
+		beforeACLDirs := programFilesACLDirectories(t)
+		env := guardMachineEnvironment(t)
+
+		body := fmt.Sprintf("$env:SystemRoot = %s; $env:ProgramFiles = %s; %s",
+			psQuote(fakeDir), psQuote(fakeDir),
+			psInvocation(installScriptPath(t), []string{"-GooGetRoot", root, "-SkipEnvironment"}))
+		out, err := r.run(t, nil, body)
+		if err != nil {
+			t.Fatalf("install.ps1 failed with overridden SystemRoot/ProgramFiles: %v\n%s", err, out)
+		}
+		checkNoLanguageError(t, out)
+		checkCanonicalRoot(t, root)
+		owner, flags, _, err := parseOwnerAndDACL(ownerAndDACL(t, paths[1]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if owner != "BA" || strings.Contains(flags, "P") {
+			t.Errorf("%s was not repaired: %s", paths[1], ownerAndDACL(t, paths[1]))
+		}
+		checkEmptyDir(t, fakeDir)
+		checkNoNewACLDirectories(t, beforeACLDirs)
+		env.unchanged(t)
 	})
 }

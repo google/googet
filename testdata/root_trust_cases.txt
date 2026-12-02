@@ -1,0 +1,116 @@
+# Trust decisions for the googet root and the entries in it.
+#
+# This file is shared, byte for byte, by the Go checks in system/ (the root
+# check in root.go and the entry check) and by the install.ps1 tests. Each
+# implementation must reach the verdict below for every row.
+#
+# Format: one case per line, four fields separated by spaces:
+#
+#   scope kind verdict sddl
+#
+#   scope    root   the googet root itself
+#            entry  a file or directory in the root, in repos\ or in cache\
+#   kind     dir | file | link (a reparse point) | hardlink (a file with more
+#            than one hard link)
+#   verdict  trusted       nothing to change
+#            repair-owner  only the owner must be set to Administrators
+#            repair-dacl   only the access list must be repaired
+#            refuse        googet won't use or repair it automatically
+#   sddl     the owner and access list, in SDDL. "D:NO_ACCESS_CONTROL" is a
+#            NULL access list. Rights are aliases (FA, FR, FW, FX, GA, GR, GW,
+#            GX) or hex. SIDs are aliases (BA, SY, BU, WD, AU, CO, CG, OW) or
+#            full SIDs.
+#
+# Every row has at most one problem, so the verdict is unambiguous.
+#
+# The rule, for both scopes:
+#   - Trusted owners are Administrators (BA), SYSTEM (SY) and
+#     TrustedInstaller (S-1-5-80-956008885-3418522649-1831038044-1853292631-
+#     2271478464) only.
+#   - A SID other than those three may hold at most read access (0x1200a9).
+#     On an inherit-only ACE, GENERIC_READ and GENERIC_EXECUTE also count as
+#     read access.
+# Differences between the scopes:
+#   - root: the access list must be protected, contain the three canonical
+#     ACEs, hold only allow ACEs without the inherited flag, and hold no ACE
+#     for a CREATOR OWNER-style SID (S-1-3-*). A deny ACE is repaired.
+#   - entry: deny ACEs are ignored. Inherit-only ACEs are ignored on a file;
+#     on a directory they count, except for CREATOR OWNER and CREATOR GROUP.
+#     OWNER RIGHTS (OW) is fine when the owner is trusted.
+
+# Root: canonical descriptor and trusted owners.
+root dir trusted O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)
+root dir trusted O:SYG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)
+root dir trusted O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464G:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)
+root dir trusted O:S-1-5-32-544G:S-1-5-18D:PAI(A;OICI;0x1f01ff;;;S-1-5-32-544)(A;OICI;0x1f01ff;;;S-1-5-18)(A;OICI;0x1200a9;;;S-1-5-32-545)
+root dir trusted O:BAG:SYD:PAI(A;OICI;0x1200a9;;;BU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)
+
+# Root: untrusted owners, including a local account (a member of
+# Administrators or the user running googet).
+root dir repair-owner O:BUG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)
+root dir repair-owner O:WDG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)
+root dir repair-owner O:S-1-5-21-1-2-3-1001G:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)
+root dir repair-owner O:S-1-5-21-1-2-3-500G:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)
+
+# Root: extra read-only allow ACEs are kept (for example backup or
+# monitoring software).
+root dir trusted O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICI;FR;;;S-1-5-21-1-2-3-500)
+root dir trusted O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICI;FX;;;S-1-5-21-1-2-3-500)
+root dir trusted O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICI;0x1200a9;;;WD)
+root dir trusted O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICIIO;GR;;;S-1-5-21-1-2-3-500)
+root dir trusted O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICIIO;GXGR;;;S-1-5-21-1-2-3-500)
+root dir trusted O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICI;FA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)
+
+# Root: access lists that must be repaired.
+root dir repair-dacl O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICI;0x1301bf;;;S-1-5-21-1-2-3-500)
+root dir repair-dacl O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICI;FA;;;S-1-5-21-1-2-3-500)
+root dir repair-dacl O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICI;0x1301bf;;;BU)
+root dir repair-dacl O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICI;GR;;;S-1-5-21-1-2-3-500)
+root dir repair-dacl O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICIIO;FA;;;BU)
+root dir repair-dacl O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(D;;0xd0116;;;WD)
+root dir repair-dacl O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICIIO;FA;;;CO)
+root dir repair-dacl O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICI;0x1200a9;;;OW)
+root dir repair-dacl O:BAG:SYD:AI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)
+root dir repair-dacl O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)
+root dir repair-dacl O:BAG:SYD:NO_ACCESS_CONTROL
+root dir repair-dacl O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICIID;0x1200a9;;;WD)
+
+# Root: not a plain directory.
+root link refuse O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)
+root file refuse O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)
+
+# Entries: inherited from the root, protected with trusted ACEs, trusted
+# owners.
+entry dir trusted O:BAG:SYD:AI(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)(A;OICIID;0x1200a9;;;BU)
+entry file trusted O:BAG:SYD:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1200a9;;;BU)
+entry file trusted O:SYG:SYD:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1200a9;;;BU)
+entry file trusted O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464G:SYD:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1200a9;;;BU)
+entry file trusted O:BAG:SYD:PAI(A;;FA;;;BA)(A;;FA;;;SY)
+entry dir trusted O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)
+
+# Entries: untrusted owners.
+entry file repair-owner O:BUG:SYD:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1200a9;;;BU)
+entry file repair-owner O:S-1-5-21-1-2-3-1001G:SYD:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1200a9;;;BU)
+entry dir repair-owner O:S-1-5-21-1-2-3-500G:SYD:AI(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)(A;OICIID;0x1200a9;;;BU)
+
+# Entries: extra read-only ACEs, deny ACEs and ACEs that don't apply are kept.
+entry file trusted O:BAG:SYD:AI(A;;FR;;;S-1-5-21-1-2-3-500)(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1200a9;;;BU)
+entry file trusted O:BAG:SYD:AI(A;;0x1200a9;;;WD)(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1200a9;;;BU)
+entry file trusted O:BAG:SYD:AI(D;;FA;;;WD)(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1200a9;;;BU)
+entry file trusted O:BAG:SYD:AI(A;OICIIO;FA;;;BU)(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1200a9;;;BU)
+entry file trusted O:BAG:SYD:AI(A;;FA;;;OW)(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1200a9;;;BU)
+entry dir trusted O:BAG:SYD:AI(A;OICIIO;GA;;;CO)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)(A;OICIID;0x1200a9;;;BU)
+entry dir trusted O:BAG:SYD:AI(A;OICIIO;GR;;;S-1-5-21-1-2-3-500)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)(A;OICIID;0x1200a9;;;BU)
+
+# Entries: access lists that let someone else change them.
+entry file repair-dacl O:BAG:SYD:AI(A;;0x1301bf;;;BU)(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1200a9;;;BU)
+entry file repair-dacl O:BAG:SYD:AI(A;;FA;;;S-1-5-21-1-2-3-1001)(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1200a9;;;BU)
+entry file repair-dacl O:BAG:SYD:AI(A;ID;0x1301bf;;;AU)(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1200a9;;;BU)
+entry file repair-dacl O:BAG:SYD:AI(A;;GR;;;S-1-5-21-1-2-3-500)(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1200a9;;;BU)
+entry file repair-dacl O:BAG:SYD:NO_ACCESS_CONTROL
+entry dir repair-dacl O:BAG:SYD:AI(A;OICIIO;FA;;;BU)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)(A;OICIID;0x1200a9;;;BU)
+entry dir repair-dacl O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;AU)
+
+# Entries that are links or hard-linked files.
+entry link refuse O:BAG:SYD:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1200a9;;;BU)
+entry hardlink refuse O:BAG:SYD:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1200a9;;;BU)
