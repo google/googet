@@ -177,7 +177,7 @@ func run(ctx context.Context) int {
 	// execute without admin rights or a lock on the same terms. It doesn't
 	// write googet.log or the system log; with -verbose, info logs still go to
 	// stdout.
-	if !needsPrivilege(cmdName, flag.Args()[1:], dbExists) {
+	if isUnprivilegedRemove(cmdName, flag.Args()[1:], dbExists) {
 		if err := settings.Initialize(*rootDir, !*noConfirm); err != nil {
 			logger.Errorf("Unable to initialize settings: %v", err)
 			return 1
@@ -300,17 +300,12 @@ func findCommand(cmdr *subcommands.Commander, name string) subcommands.Command {
 	return found
 }
 
-// needsPrivilege reports whether the subcommand cmd, run with the arguments
-// args that follow it, needs the admin check, the lock and the log file.
-// dbExists reports whether the googet database already exists. It fails
-// closed: only a remove whose flags parse and request a dry run, against an
-// existing database, may run without privileges. Install and update dry runs
-// still write repo indexes, so they stay privileged.
-func needsPrivilege(cmd string, args []string, dbExists bool) bool {
-	if cmd != "remove" || !dbExists {
-		return true
-	}
-	return !remove.DryRunRequested(args)
+// isUnprivilegedRemove reports whether cmd is a remove invocation whose flags
+// parse and request a dry run against an existing database. It fails closed:
+// install and update dry runs still write repo indexes, so they stay
+// privileged.
+func isUnprivilegedRemove(cmd string, args []string, dbExists bool) bool {
+	return cmd == "remove" && dbExists && remove.DryRunRequested(args)
 }
 
 // wantProgress reports whether progress output should be rendered, given the

@@ -835,23 +835,23 @@ func installed(t *testing.T, root, name string) bool {
 	return ps.PackageSpec != nil
 }
 
-// TestNeedsPrivilege checks the command name and database conditions. The
-// remove flag combinations are covered by remove.TestDryRunRequested.
-func TestNeedsPrivilege(t *testing.T) {
+// TestIsUnprivilegedRemove checks the command name and database conditions.
+// The remove flag combinations are covered by remove.TestDryRunRequested.
+func TestIsUnprivilegedRemove(t *testing.T) {
 	for _, tc := range []struct {
 		cmd      string
 		args     string
 		dbExists bool
 		want     bool
 	}{
-		{"remove", "-dry_run pkg", true, false},
-		{"remove", "pkg", true, true},
-		{"remove", "-dry_run pkg", false, true},
-		{"install", "-dry_run pkg", true, true},
+		{"remove", "-dry_run pkg", true, true},
+		{"remove", "pkg", true, false},
+		{"remove", "-dry_run pkg", false, false},
+		{"install", "-dry_run pkg", true, false},
 	} {
 		t.Run(fmt.Sprintf("%s %s dbExists=%v", tc.cmd, tc.args, tc.dbExists), func(t *testing.T) {
-			if got := needsPrivilege(tc.cmd, strings.Fields(tc.args), tc.dbExists); got != tc.want {
-				t.Errorf("needsPrivilege(%q, %q, %v) = %v, want %v", tc.cmd, tc.args, tc.dbExists, got, tc.want)
+			if got := isUnprivilegedRemove(tc.cmd, strings.Fields(tc.args), tc.dbExists); got != tc.want {
+				t.Errorf("isUnprivilegedRemove(%q, %q, %v) = %v, want %v", tc.cmd, tc.args, tc.dbExists, got, tc.want)
 			}
 		})
 	}
@@ -870,6 +870,10 @@ func TestRunRemoveDryRunUnprivileged(t *testing.T) {
 	}
 	if !strings.Contains(res.stdout, "B.noarch") || !strings.Contains(res.stdout, "Dry run") {
 		t.Errorf("googet remove -dry_run A printed %q, want the dry-run list naming B", res.stdout)
+	}
+	// Without -verbose, the logger set up for this path prints nothing.
+	if res.stderr != "" {
+		t.Errorf("googet remove -dry_run A wrote %q to stderr, want nothing without -verbose", res.stderr)
 	}
 	if len(res.trace) != 0 {
 		t.Errorf("run() steps called: %v, want none", res.trace)
