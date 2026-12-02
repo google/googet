@@ -146,7 +146,7 @@ func TestWriteOrDelete(t *testing.T) {
 
 // TestWriteOrDeleteReplace checks that rewriting a repo file leaves only the
 // repo file, holding the new entries, in its directory, and that a replaced
-// file keeps its mode while a new one gets 0664.
+// file keeps its mode while a new one gets 0644.
 func TestWriteOrDeleteReplace(t *testing.T) {
 	newEntries := []Entry{{Name: "bar", URL: "https://foo.com/googet/bar"}}
 	t.Run("rewrites contents", func(t *testing.T) {
@@ -195,7 +195,7 @@ func TestWriteOrDeleteReplace(t *testing.T) {
 			t.Errorf("replaced repo file mode = %v, want 0600", got)
 		}
 	})
-	t.Run("new file gets 0664", func(t *testing.T) {
+	t.Run("new file gets 0644", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("Windows has no Unix permission bits")
 		}
@@ -208,8 +208,8 @@ func TestWriteOrDeleteReplace(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := fi.Mode().Perm(); got != 0664 {
-			t.Errorf("new repo file mode = %v, want 0664", got)
+		if got := fi.Mode().Perm(); got != 0644 {
+			t.Errorf("new repo file mode = %v, want 0644", got)
 		}
 	})
 }

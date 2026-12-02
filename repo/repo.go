@@ -88,8 +88,9 @@ func (rf *File) writeOrDelete() error {
 		return err
 	}
 	// Keep the permission bits of the file being replaced; a new file gets
-	// 0664.
-	perm := os.FileMode(0664)
+	// 0644. On Unix the replacement is a new file, so it gets googet's owner
+	// and group: a group set on the old file with chgrp isn't kept.
+	perm := os.FileMode(0644)
 	if fi, err := os.Stat(rf.Path); err == nil {
 		perm = fi.Mode().Perm()
 	} else if !os.IsNotExist(err) {
