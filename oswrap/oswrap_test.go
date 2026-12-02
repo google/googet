@@ -747,6 +747,42 @@ func TestRemoveOrPark(t *testing.T) {
 	}
 }
 
+// TestRenameAndRemoveRenamesBeforeDelete checks that the delete runs on a
+// .del- name in the same directory, after name is already gone. Deleting name
+// in place would pass the other tests wherever POSIX delete semantics apply.
+func TestRenameAndRemoveRenamesBeforeDelete(t *testing.T) {
+	dir := t.TempDir()
+	name := filepath.Join(dir, "pkg.dll")
+	if err := os.WriteFile(name, []byte("old"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	orig := removeAside
+	t.Cleanup(func() { removeAside = orig })
+	var deleted []string
+	removeAside = func(tmp string) error {
+		deleted = append(deleted, tmp)
+		if filepath.Dir(tmp) != dir || !strings.HasPrefix(filepath.Base(tmp), ".pkg.dll.del-") {
+			t.Errorf("delete called on %q, want a .pkg.dll.del- name in %q", tmp, dir)
+		}
+		if _, err := os.Lstat(name); !os.IsNotExist(err) {
+			t.Errorf("%q still exists when the delete runs (Lstat error %v)", name, err)
+		}
+		if b, err := os.ReadFile(tmp); err != nil || string(b) != "old" {
+			t.Errorf("%q holds %q (error %v) when the delete runs, want the old contents", tmp, b, err)
+		}
+		return orig(tmp)
+	}
+	if err := RenameAndRemove(name); err != nil {
+		t.Fatalf("RenameAndRemove: %v", err)
+	}
+	if len(deleted) != 1 {
+		t.Errorf("delete called %d times, want once", len(deleted))
+	}
+	if got := listDir(t, dir); len(got) != 0 {
+		t.Errorf("directory holds %q after RenameAndRemove, want nothing", got)
+	}
+}
+
 // TestRemoveOrParkUndeletable checks that RemoveOrPark moves a file whose
 // delete fails into parkDir and returns the file's new name.
 func TestRemoveOrParkUndeletable(t *testing.T) {

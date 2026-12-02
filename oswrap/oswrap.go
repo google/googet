@@ -178,6 +178,12 @@ func renameAside(name string) (string, error) {
 // If the renamed file can't be deleted, renameAndTryRemove returns its name
 // and the delete error. Otherwise it returns "" and any error from before the
 // delete, in which case name is left as it was.
+//
+// If the process stops between the rename and the delete, the hidden .del-
+// file stays behind. Nothing removes it automatically: googet clean only
+// sweeps the cache directory, so in repos/ or a package directory the file
+// stays, and keeps that directory from being removed, until it is deleted by
+// hand.
 func renameAndTryRemove(name string) (left string, err error) {
 	fi, err := Lstat(name)
 	if os.IsNotExist(err) {
@@ -213,7 +219,9 @@ var removeAside = Remove
 // scheduled for removal on reboot. On Windows, RenameAndRemove then returns
 // nil, or an error if the scheduling fails. Other systems can't remove a file
 // on reboot, so RenameAndRemove returns an error that names the file left
-// behind. A missing name isn't an error.
+// behind. If the process stops between the rename and the delete, a hidden
+// .del- file may be left behind in the same directory until removed manually.
+// A missing name isn't an error.
 func RenameAndRemove(name string) error {
 	left, err := renameAndTryRemove(name)
 	if left == "" {
@@ -229,7 +237,9 @@ func RenameAndRemove(name string) error {
 // It then schedules the file for removal on reboot and returns the file's new
 // name, so that the caller can try to delete it again later. As with
 // RenameAndRemove, that scheduling is only available on Windows; on other
-// systems RemoveOrPark returns the new name together with an error.
+// systems RemoveOrPark returns the new name together with an error. If the
+// process stops between the rename and the delete, a hidden .del- file may be
+// left behind in the same directory until removed manually.
 func RemoveOrPark(name, parkDir string) (string, error) {
 	left, err := renameAndTryRemove(name)
 	if left == "" {
