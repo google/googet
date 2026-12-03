@@ -502,8 +502,8 @@ func TestRunDefaultOwner(t *testing.T) {
 		if code != 1 {
 			t.Errorf("exit code = %d, want 1; output:\n%s", code, out)
 		}
-		if !strings.Contains(out, "injected default owner failure") {
-			t.Errorf("output = %q, want it to contain the setDefaultOwner error", out)
+		if !strings.Contains(out, "Unable to set the default owner: injected default owner failure") {
+			t.Errorf("output = %q, want it to contain the labeled setDefaultOwner error", out)
 		}
 		if diff := cmp.Diff([]string{"isAdmin", "setDefaultOwner"}, readTrace(t, trace)); diff != "" {
 			t.Errorf("call order mismatch (-want +got):\n%s", diff)
