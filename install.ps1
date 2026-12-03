@@ -123,8 +123,8 @@ function Test-PathSegment([string]$segment) {
       ($segment -notmatch $reservedNamePattern)
 }
 
-# Returns $path as X:\segment\... or \\server\share\segment\... with
-# backslashes and no trailing separator, or throws if it is not of that form.
+# Returns $path as X:\segment\... with backslashes and no trailing separator,
+# or throws if it is not of that form.
 function Resolve-GooGetRootPath([string]$path) {
   if ($path -notmatch '\S') {
     throw 'GooGetRoot must not be empty.'
@@ -133,14 +133,11 @@ function Resolve-GooGetRootPath([string]$path) {
   if ($normalized -match '^([A-Za-z]:)\\(.*)$') {
     $prefix = $Matches[1]
     $rest = $Matches[2]
-  } elseif ($normalized -match '^\\\\([^\\]+)\\([^\\]+)(?:\\(.*))?$') {
-    $server = $Matches[1]
-    $share = $Matches[2]
-    $rest = $Matches[3]
-    if (-not ((Test-PathSegment $server) -and (Test-PathSegment $share))) {
-      throw "GooGetRoot must be an absolute path: $path"
-    }
-    $prefix = "\\$server\$share"
+  } elseif (($normalized -match '^\\\\([^\\]+)(?:\\|$)') -and (Test-PathSegment $Matches[1])) {
+    # fsutil hardlink list, which Get-GooGetLinkCount uses, works only on
+    # local volumes. Device paths such as \\?\ and \\.\ do not have a valid
+    # server name and get the error below.
+    throw "GooGetRoot must be on a local volume; network (UNC) paths are not supported: $path"
   } else {
     throw "GooGetRoot must be an absolute path: $path"
   }
@@ -166,7 +163,7 @@ function Split-GooGetPath([string]$path) {
   }
   $parent = $Matches[1]
   $leaf = $Matches[2]
-  $parentIsVolumeRoot = $parent -match '^([A-Za-z]:|\\\\[^\\]+\\[^\\]+)$'
+  $parentIsVolumeRoot = $parent -match '^[A-Za-z]:$'
   if ($parentIsVolumeRoot) {
     $parent += '\'
   }

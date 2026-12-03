@@ -666,6 +666,7 @@ func psChar(parts ...any) string {
 }
 
 func TestInstallScriptPathGrammar(t *testing.T) {
+	const unc = "ERROR: must be on a local volume; network (UNC) paths are not supported"
 	var cases []evalCase
 	for _, tc := range []struct {
 		name string
@@ -688,8 +689,6 @@ func TestInstallScriptPathGrammar(t *testing.T) {
 		{name: "InnerDot", input: psQuote(`C:\x\Goo.Get`), want: `C:\x\Goo.Get`},
 		{name: "DeviceNamePrefix", input: psQuote(`C:\x\CONSOLE\NULL\COM10\LPT\AUXILIARY`), want: `C:\x\CONSOLE\NULL\COM10\LPT\AUXILIARY`},
 		{name: "ShortName", input: psQuote(`C:\PROGRA~3\GooGet`), want: `C:\PROGRA~3\GooGet`},
-		{name: "UNCPath", input: psQuote(`\\server\share\GooGet`), want: `\\server\share\GooGet`},
-		{name: "UNCPathForwardSlashes", input: psQuote(`//server/share/GooGet/`), want: `\\server\share\GooGet`},
 
 		{name: "Empty", input: psQuote(""), want: "ERROR: must not be empty"},
 		{name: "Whitespace", input: psQuote("   "), want: "ERROR: must not be empty"},
@@ -706,14 +705,20 @@ func TestInstallScriptPathGrammar(t *testing.T) {
 		{name: "NTObjectPath", input: psQuote(`\??\C:\GooGet`), want: "ERROR: must be an absolute path"},
 		{name: "UNCPathWithDotDotServer", input: psQuote(`\\..\GooGet`), want: "ERROR: must be an absolute path"},
 		{name: "UNCPathWithSlashServer", input: psQuote(`\\/\GooGet`), want: "ERROR: must be an absolute path"},
-		{name: "UNCPathWithWildcardShare", input: psQuote(`\\server\sh*re\GooGet`), want: "ERROR: must be an absolute path"},
+		{name: "UNCPath", input: psQuote(`\\server\share\GooGet`), want: unc},
+		{name: "UNCPathForwardSlashes", input: psQuote(`//server/share/GooGet/`), want: unc},
+		{name: "UNCPathMixedSlashes", input: psQuote(`\\server/share\GooGet`), want: unc},
+		{name: "UNCShareRoot", input: psQuote(`\\server\share`), want: unc},
+		{name: "UNCShareRootTrailingBackslash", input: psQuote(`\\server\share\`), want: unc},
+		{name: "UNCShareRootForwardSlashes", input: psQuote(`//server/share`), want: unc},
+		{name: "UNCServerOnly", input: psQuote(`\\server`), want: unc},
+		{name: "AdministrativeShare", input: psQuote(`\\localhost\C$`), want: unc},
+		{name: "AdministrativeShareSubdir", input: psQuote(`\\localhost\C$\GooGet`), want: unc},
+		{name: "UNCPathWithWildcardShare", input: psQuote(`\\server\sh*re\GooGet`), want: unc},
+		{name: "UNCDots", input: psQuote(`\\server\share\...`), want: unc},
 		{name: "VolumeRoot", input: psQuote(`C:\`), want: "ERROR: volume root"},
 		{name: "VolumeRootForwardSlash", input: psQuote(`C:/`), want: "ERROR: volume root"},
 		{name: "VolumeRootBackslashes", input: psQuote(`C:\\\`), want: "ERROR: volume root"},
-		{name: "UNCShareRoot", input: psQuote(`\\server\share`), want: "ERROR: volume root"},
-		{name: "UNCShareRootTrailingBackslash", input: psQuote(`\\server\share\`), want: "ERROR: volume root"},
-		{name: "AdministrativeShare", input: psQuote(`\\localhost\C$`), want: "ERROR: volume root"},
-		{name: "UNCShareRootForwardSlashes", input: psQuote(`//server/share`), want: "ERROR: volume root"},
 		{name: "Dots", input: psQuote(`C:\...`), want: "ERROR: invalid segments"},
 		{name: "Space", input: psQuote(`C:\ `), want: "ERROR: invalid segments"},
 		{name: "Dot", input: psQuote(`C:\.`), want: "ERROR: invalid segments"},
@@ -724,7 +729,6 @@ func TestInstallScriptPathGrammar(t *testing.T) {
 		{name: "ParentInMiddle", input: psQuote(`C:\x\..\GooGet`), want: "ERROR: invalid segments"},
 		{name: "ParentWithSpace", input: psQuote(`C:\x\..\ `), want: "ERROR: invalid segments"},
 		{name: "EmptySegment", input: psQuote(`C:\a\\b`), want: "ERROR: invalid segments"},
-		{name: "UNCDots", input: psQuote(`\\server\share\...`), want: "ERROR: invalid segments"},
 		{name: "NUL", input: psQuote(`C:\x\NUL`), want: "ERROR: invalid segments"},
 		{name: "NULWithExtension", input: psQuote(`C:\x\nul.txt`), want: "ERROR: invalid segments"},
 		{name: "NULSpaceExtension", input: psQuote(`C:\x\NUL .txt`), want: "ERROR: invalid segments"},
@@ -822,8 +826,6 @@ func TestInstallScriptSplitPath(t *testing.T) {
 	for _, tc := range []struct{ name, path, want string }{
 		{name: "Nested", path: `C:\x\GooGet`, want: `C:\x|GooGet|False`},
 		{name: "DriveRoot", path: `C:\GooGet`, want: `C:\|GooGet|True`},
-		{name: "ShareRoot", path: `\\server\share\GooGet`, want: `\\server\share\|GooGet|True`},
-		{name: "UnderShare", path: `\\server\share\x\GooGet`, want: `\\server\share\x|GooGet|False`},
 		{name: "NoParent", path: "GooGet", want: "ERROR: Cannot find the parent of GooGet"},
 	} {
 		expr := fmt.Sprintf("& { $s = Split-GooGetPath %s; $s.Parent + '|' + $s.Leaf + '|' + $s.ParentIsVolumeRoot }", psQuote(tc.path))

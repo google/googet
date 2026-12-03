@@ -1818,6 +1818,7 @@ func TestInstallScriptRefusesUnusableRoot(t *testing.T) {
 
 func TestInstallScriptRefusesUncanonicalPath(t *testing.T) {
 	requireElevated(t)
+	const unc = "must be on a local volume; network (UNC) paths are not supported"
 	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
 		dir := t.TempDir()
 		target := filepath.Join(dir, "GooGet")
@@ -1841,12 +1842,17 @@ func TestInstallScriptRefusesUncanonicalPath(t *testing.T) {
 			{`C:\ `, "invalid segments"},
 			{`C:\.`, "invalid segments"},
 			{`C:\x\..`, "invalid segments"},
-			{`\\server\share\...`, "invalid segments"},
-			{`\\server\share`, "volume root"},
-			{`\\server\share\`, "volume root"},
-			{`\\localhost\C$`, "volume root"},
-			{`//server/share`, "volume root"},
+			{`\\server\share\GooGet`, unc},
+			{`//server/share/GooGet`, unc},
+			{`\\server\share\...`, unc},
+			{`\\server\share`, unc},
+			{`\\server\share\`, unc},
+			{`\\localhost\C$`, unc},
+			{`\\localhost\C$\GooGet`, unc},
+			{`//server/share`, unc},
 			{`\\?\UNC\server\share\GooGet`, "must be an absolute path"},
+			{`\\?\C:\GooGet`, "must be an absolute path"},
+			{`\\.\C:\GooGet`, "must be an absolute path"},
 			{`\??\C:\GooGet`, "must be an absolute path"},
 		}
 		unchanged := []string{dir, `C:\`}
