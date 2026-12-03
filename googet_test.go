@@ -14,6 +14,7 @@ limitations under the License.
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -22,12 +23,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/googet/v2/client"
 	"github.com/google/googet/v2/googetdb"
+	"github.com/google/googet/v2/goolib"
 	"github.com/google/googet/v2/oswrap"
 	"github.com/google/googet/v2/settings"
 	"github.com/google/googet/v2/system"
@@ -231,8 +235,38 @@ func runGooget(t *testing.T, admin bool, args ...string) (int, string) {
 	return runGoogetEnv(t, admin, nil, args...)
 }
 
+// runGoogetEnv is runGooget with extraEnv added to the child's environment.
 func runGoogetEnv(t *testing.T, admin bool, extraEnv []string, args ...string) (int, string) {
 	t.Helper()
+	cmd := childCommand(admin, extraEnv, args)
+	out, err := cmd.CombinedOutput()
+	return childExitCode(t, args, err), string(out)
+}
+
+// runResult is the result of runGoogetSplit.
+type runResult struct {
+	code           int
+	stdout, stderr string
+	// trace lists the run() steps that the child called, in order.
+	trace []string
+}
+
+// runGoogetSplit runs googet with args in a child process like runGooget,
+// but keeps stdout and stderr apart and returns the child's trace.
+func runGoogetSplit(t *testing.T, admin bool, args ...string) runResult {
+	t.Helper()
+	trace := filepath.Join(t.TempDir(), "trace.txt")
+	cmd := childCommand(admin, []string{childTraceEnv + "=" + trace}, args)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	code := childExitCode(t, args, cmd.Run())
+	return runResult{code: code, stdout: stdout.String(), stderr: stderr.String(), trace: readTrace(t, trace)}
+}
+
+// childCommand returns the command that runs googet with args in a child
+// process. The GooGetRoot environment variable is unset, so only -root sets
+// the root.
+func childCommand(admin bool, extraEnv, args []string) *exec.Cmd {
 	cmd := exec.Command(os.Args[0], args...)
 	for _, kv := range os.Environ() {
 		if !strings.HasPrefix(strings.ToUpper(kv), strings.ToUpper(envVar)+"=") {
@@ -245,16 +279,21 @@ func runGoogetEnv(t *testing.T, admin bool, extraEnv []string, args ...string) (
 		cmd.Env = append(cmd.Env, childAdminEnv+"=1")
 	}
 	cmd.Env = append(cmd.Env, extraEnv...)
-	out, err := cmd.CombinedOutput()
+	return cmd
+}
+
+// childExitCode returns the exit code of a child that ended with err.
+func childExitCode(t *testing.T, args []string, err error) int {
+	t.Helper()
 	var exitErr *exec.ExitError
 	switch {
 	case err == nil:
-		return 0, string(out)
+		return 0
 	case errors.As(err, &exitErr):
-		return exitErr.ExitCode(), string(out)
+		return exitErr.ExitCode()
 	default:
 		t.Fatalf("running googet %q: %v", args, err)
-		return 0, ""
+		return 0
 	}
 }
 
@@ -329,12 +368,19 @@ func TestRunUnelevatedWithEmptyRoot(t *testing.T) {
 	}
 }
 
-func TestRunElevatedCreatesRoot(t *testing.T) {
-	// On Windows the root is created with an owner and ACL that need an
-	// elevated process. GitHub Actions runners are elevated.
+// skipUnlessElevatedOnWindows skips the test on Windows unless the process
+// is elevated, because the root is created with an owner and ACL that need
+// an elevated process. GitHub Actions runners are elevated, so there the test
+// runs and fails if it isn't.
+func skipUnlessElevatedOnWindows(t *testing.T) {
+	t.Helper()
 	if runtime.GOOS == "windows" && system.IsAdmin() != nil && os.Getenv("GITHUB_ACTIONS") == "" {
 		t.Skip("needs an elevated process on Windows")
 	}
+}
+
+func TestRunElevatedCreatesRoot(t *testing.T) {
+	skipUnlessElevatedOnWindows(t)
 	root := filepath.Join(t.TempDir(), "googet")
 	code, out := runGooget(t, true, "-root", root, "-system_log=false", "-noconfirm", "listrepos")
 	if code != 0 {
@@ -719,5 +765,168 @@ func TestRunRejectsMisplacedFlags(t *testing.T) {
 				t.Errorf("googet %q created the root %q (Lstat error: %v), want it untouched", tc.args, root, err)
 			}
 		})
+	}
+}
+
+// fixtureRoot returns a googet root whose database has package A and package
+// B, which depends on A.
+func fixtureRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	db, err := googetdb.NewDB(filepath.Join(root, "googet.db"))
+	if err != nil {
+		t.Fatalf("googetdb.NewDB: %v", err)
+	}
+	state := client.GooGetState{
+		{PackageSpec: &goolib.PkgSpec{Name: "A", Arch: "noarch", Version: "1.0.0@1"}},
+		{PackageSpec: &goolib.PkgSpec{Name: "B", Arch: "noarch", Version: "1.0.0@1", PkgDependencies: map[string]string{"A": "1.0.0@1"}}},
+	}
+	if err := db.WriteStateToDB(state); err != nil {
+		db.Close()
+		t.Fatalf("db.WriteStateToDB: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+	// Backdate the database so that any later write moves its mtime forward,
+	// whatever the filesystem's timestamp granularity.
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(filepath.Join(root, "googet.db"), old, old); err != nil {
+		t.Fatalf("os.Chtimes: %v", err)
+	}
+	return root
+}
+
+// rootSnapshot records the googet root's file names and the database's
+// bytes and modification time.
+type rootSnapshot struct {
+	names   []string
+	db      []byte
+	dbMtime time.Time
+}
+
+func snapshotRoot(t *testing.T, root string) rootSnapshot {
+	t.Helper()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s rootSnapshot
+	for _, e := range entries {
+		s.names = append(s.names, e.Name())
+	}
+	dbFile := filepath.Join(root, "googet.db")
+	if s.db, err = os.ReadFile(dbFile); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(dbFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.dbMtime = fi.ModTime()
+	return s
+}
+
+// installed reports whether package name is in the database under root.
+func installed(t *testing.T, root, name string) bool {
+	t.Helper()
+	db, err := googetdb.NewDB(filepath.Join(root, "googet.db"))
+	if err != nil {
+		t.Fatalf("googetdb.NewDB: %v", err)
+	}
+	defer db.Close()
+	ps, err := db.FetchPkg(goolib.PackageInfo{Name: name, Arch: "noarch"})
+	if err != nil {
+		t.Fatalf("db.FetchPkg: %v", err)
+	}
+	return ps.PackageSpec != nil
+}
+
+// TestIsUnprivilegedRemove checks the command name and database conditions.
+// The remove flag combinations are covered by remove.TestDryRunRequested.
+func TestIsUnprivilegedRemove(t *testing.T) {
+	for _, tc := range []struct {
+		cmd      string
+		args     string
+		dbExists bool
+		want     bool
+	}{
+		{"remove", "-dry_run pkg", true, true},
+		{"remove", "pkg", true, false},
+		{"remove", "-dry_run pkg", false, false},
+		{"install", "-dry_run pkg", true, false},
+	} {
+		t.Run(fmt.Sprintf("%s %s dbExists=%v", tc.cmd, tc.args, tc.dbExists), func(t *testing.T) {
+			if got := isUnprivilegedRemove(tc.cmd, strings.Fields(tc.args), tc.dbExists); got != tc.want {
+				t.Errorf("isUnprivilegedRemove(%q, %q, %v) = %v, want %v", tc.cmd, tc.args, tc.dbExists, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRunRemoveDryRunUnprivileged checks that remove -dry_run runs without
+// the admin check or the lock and leaves the googet root untouched.
+func TestRunRemoveDryRunUnprivileged(t *testing.T) {
+	root := fixtureRoot(t)
+	before := snapshotRoot(t, root)
+
+	res := runGoogetSplit(t, false, "-root", root, "remove", "-dry_run", "A")
+
+	if res.code != 0 {
+		t.Errorf("googet remove -dry_run A exited %d, want 0; stderr:\n%s", res.code, res.stderr)
+	}
+	if !strings.Contains(res.stdout, "B.noarch") || !strings.Contains(res.stdout, "Dry run") {
+		t.Errorf("googet remove -dry_run A printed %q, want the dry-run list naming B", res.stdout)
+	}
+	// Without -verbose, the logger set up for this path prints nothing.
+	if res.stderr != "" {
+		t.Errorf("googet remove -dry_run A wrote %q to stderr, want nothing without -verbose", res.stderr)
+	}
+	if len(res.trace) != 0 {
+		t.Errorf("run() steps called: %v, want none", res.trace)
+	}
+	after := snapshotRoot(t, root)
+	if !slices.Equal(after.names, before.names) {
+		t.Errorf("root files changed from %q to %q; want no log, lock, journal, cache or repo files", before.names, after.names)
+	}
+	if !bytes.Equal(after.db, before.db) || !after.dbMtime.Equal(before.dbMtime) {
+		t.Error("googet.db changed, want its bytes and mtime unchanged")
+	}
+}
+
+// TestRunRemoveUnprivileged checks that a remove that isn't a dry run still
+// goes through the admin check and stops when it fails.
+func TestRunRemoveUnprivileged(t *testing.T) {
+	root := fixtureRoot(t)
+
+	res := runGoogetSplit(t, false, "-root", root, "remove", "A")
+
+	if res.code != 1 {
+		t.Errorf("googet remove A exited %d, want 1; stderr:\n%s", res.code, res.stderr)
+	}
+	if diff := cmp.Diff([]string{"isAdmin"}, res.trace); diff != "" {
+		t.Errorf("run() steps mismatch (-want +got), want only the failed admin check:\n%s", diff)
+	}
+	if !installed(t, root, "A") {
+		t.Error("package A was removed, want it still installed")
+	}
+}
+
+// TestRunRemovePrivileged checks that run() marks the context as privileged
+// once the admin check and the lock succeed, so remove still removes.
+func TestRunRemovePrivileged(t *testing.T) {
+	skipUnlessElevatedOnWindows(t)
+	root := fixtureRoot(t)
+
+	res := runGoogetSplit(t, true, "-root", root, "-noconfirm", "-system_log=false", "remove", "-db_only", "B")
+
+	if res.code != 0 {
+		t.Errorf("googet remove -db_only B with privileges exited %d, want 0; stderr:\n%s", res.code, res.stderr)
+	}
+	if want := []string{"isAdmin", "setDefaultOwner", "prepareRoot:repos,cache", "obtainLock"}; !cmp.Equal(want, res.trace) {
+		t.Errorf("run() steps = %v, want %v", res.trace, want)
+	}
+	if installed(t, root, "B") {
+		t.Error("package B is still installed, want it removed")
 	}
 }
