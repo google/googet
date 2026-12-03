@@ -45,6 +45,15 @@ type AllowUnelevated interface {
 // Other AllowUnelevated commands run that way only when the admin check
 // fails, so an elevated run of them keeps the lock, the log and the cache
 // refresh.
+//
+// A LockFree command never gets the privileged context marker when it runs
+// lock-free, so OpenDB opens the database read-only for it even in an
+// elevated process. (When the root or the database is missing, run() sends it
+// down the privileged path instead, which creates them.) A read-only
+// connection can't roll back a hot journal left by a writer that crashed, so
+// a lock-free run gets googetdb.ErrHotJournal until a command that takes the
+// lock opens the database read-write and rolls the journal back. That is
+// accepted to keep LockFree commands free of the lock.
 type LockFree interface {
 	AllowUnelevated
 	// LockFree marks the command. It is never called.
@@ -179,4 +188,12 @@ func ReportUsage(cmdr *subcommands.Commander, cmd subcommands.Command, args []st
 // have classified it correctly.
 func RefuseUnlessAllowed(ctx context.Context, cmd AllowUnelevated) bool {
 	return !IsPrivileged(ctx) && !cmd.AllowUnelevated()
+}
+
+// RefuseUnlessPrivileged reports whether a command's Execute must refuse to
+// run because ctx isn't marked privileged. Every command that doesn't
+// implement AllowUnelevated calls it as the first statement of Execute, so
+// the command never relies on run() to have classified it correctly.
+func RefuseUnlessPrivileged(ctx context.Context) bool {
+	return !IsPrivileged(ctx)
 }

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"io/ioutil"
 	"net"
 	"net/http"
@@ -30,6 +31,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -41,6 +43,7 @@ import (
 	"github.com/google/googet/v2/goolib"
 	"github.com/google/googet/v2/oswrap"
 	"github.com/google/googet/v2/priority"
+	"github.com/google/googet/v2/testutil"
 	"github.com/google/logger"
 )
 
@@ -1280,6 +1283,139 @@ func TestUnmarshalRepoPackagesCacheClosedAfterRead(t *testing.T) {
 	assertNoOpenHandle(t, cf)
 }
 
+// TestUnmarshalRepoPackagesReadOnlyCache checks that a Downloader with
+// ReadOnlyCache uses a fresh cache entry without any network request, fetches
+// a stale, missing, empty or truncated entry into memory, and never changes
+// the cache directory: no file is written, replaced or created, and a missing
+// directory isn't created. A writable Downloader is the control: it writes
+// the fetched index into the cache, or, when the directory is missing, logs
+// the failed write, returns the fetched index and creates nothing.
+func TestUnmarshalRepoPackagesReadOnlyCache(t *testing.T) {
+	cached := []goolib.RepoSpec{{Source: "cached"}}
+	served := []goolib.RepoSpec{{Source: "served"}}
+	servedJSON, err := json.Marshal(served)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cachedJSON, err := json.Marshal(cached)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, transport := range []string{"http", "gcs"} {
+		for _, tc := range []struct {
+			desc      string
+			content   []byte // nil means no cache file.
+			age       time.Duration
+			noDir     bool
+			wantSpecs []goolib.RepoSpec
+			wantHits  int32
+		}{
+			{desc: "fresh", content: cachedJSON, wantSpecs: cached, wantHits: 0},
+			{desc: "stale", content: cachedJSON, age: 2 * cacheLife, wantSpecs: served, wantHits: 1},
+			{desc: "missing", wantSpecs: served, wantHits: 1},
+			{desc: "empty", content: []byte{}, wantSpecs: served, wantHits: 1},
+			{desc: "truncated", content: cachedJSON[:len(cachedJSON)/2], wantSpecs: served, wantHits: 1},
+			{desc: "missing directory", noDir: true, wantSpecs: served, wantHits: 1},
+		} {
+			for _, readOnly := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/%s/ReadOnlyCache=%v", transport, tc.desc, readOnly), func(t *testing.T) {
+					var hits atomic.Int32
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						// HTTP repos and the GCS emulator both ask for an
+						// object named index.gz first, then index.
+						if filepath.Base(r.URL.Path) != "index" {
+							http.NotFound(w, r)
+							return
+						}
+						hits.Add(1)
+						w.Header().Set("Content-Type", "application/json")
+						w.Write(servedJSON)
+					}))
+					defer srv.Close()
+					repo := srv.URL
+					if transport == "gcs" {
+						t.Setenv("STORAGE_EMULATOR_HOST", srv.URL)
+						repo = "gs://bkt"
+					}
+					cacheDir := filepath.Join(t.TempDir(), "cache")
+					if !tc.noDir {
+						if err := os.Mkdir(cacheDir, 0755); err != nil {
+							t.Fatal(err)
+						}
+					}
+					cf := repoCacheFile(cacheDir, repo)
+					if tc.content != nil {
+						if err := os.WriteFile(cf, tc.content, 0644); err != nil {
+							t.Fatal(err)
+						}
+						mtime := time.Now().Add(-tc.age)
+						if err := os.Chtimes(cf, mtime, mtime); err != nil {
+							t.Fatal(err)
+						}
+					}
+					before := testutil.TreeSnapshot(t, cacheDir)
+
+					d, err := NewDownloader(proxyServer)
+					if err != nil {
+						t.Fatalf("NewDownloader: %v", err)
+					}
+					d.ReadOnlyCache = readOnly
+					got, err := d.unmarshalRepoPackages(context.Background(), repo, cacheDir, cacheLife)
+					if err != nil {
+						t.Fatalf("unmarshalRepoPackages: %v", err)
+					}
+					if diff := cmp.Diff(tc.wantSpecs, got); diff != "" {
+						t.Errorf("unmarshalRepoPackages diff (-want +got):\n%s", diff)
+					}
+					if n := hits.Load(); n != tc.wantHits {
+						t.Errorf("index requests = %d, want %d", n, tc.wantHits)
+					}
+					after := testutil.TreeSnapshot(t, cacheDir)
+					if readOnly || tc.wantHits == 0 || tc.noDir {
+						if diff := cmp.Diff(before, after); diff != "" {
+							t.Errorf("cache directory changed (-before +after):\n%s", diff)
+						}
+						return
+					}
+					b, err := os.ReadFile(cf)
+					if err != nil || !bytes.Equal(b, servedJSON) {
+						t.Errorf("writable control: cache file holds %q (error %v), want %q", b, err, servedJSON)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestNewDownloaderWritesCache checks that a Downloader from NewDownloader,
+// whose ReadOnlyCache is the zero value, still writes the cache, as library
+// users expect.
+func TestNewDownloaderWritesCache(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/index" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`[{"Source":"served"}]`))
+	}))
+	defer ts.Close()
+	cacheDir := t.TempDir()
+	d, err := NewDownloader(proxyServer)
+	if err != nil {
+		t.Fatalf("NewDownloader: %v", err)
+	}
+	if d.ReadOnlyCache {
+		t.Error("NewDownloader().ReadOnlyCache = true, want false")
+	}
+	if _, err := d.unmarshalRepoPackages(context.Background(), ts.URL, cacheDir, cacheLife); err != nil {
+		t.Fatalf("unmarshalRepoPackages: %v", err)
+	}
+	if _, err := os.Stat(repoCacheFile(cacheDir, ts.URL)); err != nil {
+		t.Errorf("NewDownloader's Downloader didn't write the cache: %v", err)
+	}
+}
+
 func TestUnmarshalRepoPackagesStaleCacheRefetched(t *testing.T) {
 	cacheDir := t.TempDir()
 	want := []goolib.RepoSpec{{Source: "fresh"}}
@@ -1342,6 +1478,53 @@ func TestIsCacheMiss(t *testing.T) {
 		t.Run(tc.desc, func(t *testing.T) {
 			if got := isCacheMiss(tc.err); got != tc.want {
 				t.Errorf("isCacheMiss(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestUnmarshalRepoPackagesUnreadableCache checks that a fresh cache entry
+// the caller can't read counts as a miss with ReadOnlyCache, so the index is
+// fetched into memory and the cache left alone, and stays an error without
+// it.
+func TestUnmarshalRepoPackagesUnreadableCache(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes don't restrict reading on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root can read files whatever their mode")
+	}
+	served := []goolib.RepoSpec{{Source: "served"}}
+	for _, readOnly := range []bool{true, false} {
+		t.Run(fmt.Sprintf("ReadOnlyCache=%v", readOnly), func(t *testing.T) {
+			ts, requests := indexServer(t, served)
+			cacheDir := t.TempDir()
+			repo := ts.URL
+			cf := repoCacheFile(cacheDir, repo)
+			if err := os.WriteFile(cf, []byte(`[{"Source":"cached"}]`), 0); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(cf, 0644) })
+			before := dirNames(t, cacheDir)
+			d := &Downloader{HTTPClient: ts.Client(), ReadOnlyCache: readOnly}
+			got, err := d.unmarshalRepoPackages(context.Background(), repo, cacheDir, time.Hour)
+			if !readOnly {
+				if err == nil || !errors.Is(err, fs.ErrPermission) {
+					t.Errorf("unmarshalRepoPackages with an unreadable cache = %v, %v; want a permission error", got, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unmarshalRepoPackages with an unreadable cache: %v", err)
+			}
+			if diff := cmp.Diff(served, got); diff != "" {
+				t.Errorf("unmarshalRepoPackages mismatch (-want +got):\n%s", diff)
+			}
+			if n := requests.Load(); n != 1 {
+				t.Errorf("index requests = %d, want 1", n)
+			}
+			if diff := cmp.Diff(before, dirNames(t, cacheDir)); diff != "" {
+				t.Errorf("cache directory changed (-before +after):\n%s", diff)
 			}
 		})
 	}

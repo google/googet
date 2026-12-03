@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -133,6 +134,15 @@ type Downloader struct {
 	// StallTimeout; zero or less falls back to StallTimeout in OpenGCS and
 	// NewStallReader.
 	StallTimeout time.Duration
+	// ReadOnlyCache makes the Downloader use the repo index cache without
+	// writing it, for runs that may not change the googet root. A fresh cache
+	// entry is used as usual. A stale, missing, empty or undecodable entry,
+	// one that can't be read because a writer is replacing it, or one that
+	// the caller isn't allowed to read, is fetched into memory and the cache
+	// is left as it was: no cache or .url file is written, and no folder is
+	// created. The zero value, false, writes the
+	// cache, as library users expect.
+	ReadOnlyCache bool
 }
 
 // NewDownloader returns a Downloader optionally using a specified proxyServer.
@@ -195,30 +205,37 @@ func repoCacheFile(cacheDir, repoURL string) string {
 
 // unmarshalRepoPackages gets and unmarshals a repository URL or uses the cached contents
 // if mtime is less than cacheLife.
-// Successfully unmarshalled contents are written to a cache; a failure to
-// write the cache is logged and doesn't fail the call.
+// Successfully unmarshalled contents are written to a cache, unless
+// d.ReadOnlyCache is set; a failure to write the cache is logged and doesn't
+// fail the call.
 // A cache entry that is empty or can't be decoded, or that can't be read
-// because a writer is replacing or removing it, counts as a cache miss.
+// because a writer is replacing or removing it, counts as a cache miss. With
+// d.ReadOnlyCache, the cache is only a shortcut, so an entry the caller isn't
+// allowed to read counts as a miss too.
 func (d *Downloader) unmarshalRepoPackages(ctx context.Context, p, cacheDir string, cacheLife time.Duration) ([]goolib.RepoSpec, error) {
 	pName := strings.TrimPrefix(p, "oauth-")
 
 	cf := repoCacheFile(cacheDir, p)
 
 	fi, err := oswrap.Stat(cf)
-	if err == nil && time.Since(fi.ModTime()) < cacheLife {
+	stale := err == nil && time.Since(fi.ModTime()) >= cacheLife
+	if err == nil && !stale {
 		rs, err := readCache(cf)
 		if err == nil {
 			logger.Infof("Using cached repo content for %s.", pName)
 			return rs, nil
 		}
-		if !isCacheMiss(err) {
+		if !d.isCacheMiss(err) {
 			return nil, err
 		}
 		logger.Infof("Ignoring cached repo content for %s: %v", pName, err)
-	} else if err != nil && !isCacheMiss(err) {
+	} else if err != nil && !d.isCacheMiss(err) {
 		return nil, err
 	}
 	logger.Infof("Fetching repo content for %s, cache either doesn't exist or is older than %v", pName, cacheLife)
+	if d.ReadOnlyCache && stale {
+		logger.Infof("Not refreshing the stale cached repo content for %s, because the cache is read-only, as it is in every unelevated run; an elevated run refreshes it.", pName)
+	}
 
 	isGCSURL, bucket, object := goolib.SplitGCSUrl(pName)
 	var rs []goolib.RepoSpec
@@ -234,6 +251,9 @@ func (d *Downloader) unmarshalRepoPackages(ctx context.Context, p, cacheDir stri
 	}
 	if err != nil {
 		return nil, err
+	}
+	if d.ReadOnlyCache {
+		return rs, nil
 	}
 	// The cache only saves a later fetch, so a failure to write it doesn't
 	// fail the fetch that already succeeded.
@@ -254,6 +274,13 @@ var errBadCache = errors.New("cache file is empty or corrupt")
 // (a transient Windows sharing error, see oswrap.IsTransientShareError).
 func isCacheMiss(err error) bool {
 	return errors.Is(err, errBadCache) || os.IsNotExist(err) || oswrap.IsTransientShareError(err)
+}
+
+// isCacheMiss is isCacheMiss, plus a permission error when d.ReadOnlyCache
+// is set: a run that can't read the cache fetches the index into memory, as
+// it does on a miss, instead of dropping the repo.
+func (d *Downloader) isCacheMiss(err error) bool {
+	return isCacheMiss(err) || (d.ReadOnlyCache && errors.Is(err, fs.ErrPermission))
 }
 
 // readCache reads and decodes the cache file cf. It reads the whole file and
