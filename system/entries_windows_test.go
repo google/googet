@@ -16,6 +16,8 @@ limitations under the License.
 package system
 
 import (
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -637,6 +639,66 @@ func TestClearReadOnly(t *testing.T) {
 	}
 }
 
+const (
+	// fsctlGetExternalBacking is FSCTL_GET_EXTERNAL_BACKING:
+	// CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 196, METHOD_BUFFERED, FILE_ANY_ACCESS).
+	fsctlGetExternalBacking = 0x00090310
+	// wofProviderFile is WOF_PROVIDER_FILE, the provider compact /exe uses.
+	wofProviderFile = 2
+	// fileProviderCompressionXpress4K is FILE_PROVIDER_COMPRESSION_XPRESS4K.
+	fileProviderCompressionXpress4K = 0
+	// ioReparseTagWOF is IO_REPARSE_TAG_WOF.
+	ioReparseTagWOF uint32 = 0x80000017
+)
+
+// wofBacking returns the WOF provider and compression algorithm backing the
+// file at path. It uses FSCTL_GET_EXTERNAL_BACKING, which wof.sys answers for
+// the files it manages even though it hides their IO_REPARSE_TAG_WOF reparse
+// point from user-mode attribute queries. It returns
+// ERROR_OBJECT_NOT_EXTERNALLY_BACKED if the file isn't WOF-backed.
+func wofBacking(path string) (provider, algorithm uint32, err error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	h, err := windows.CreateFile(p, windows.FILE_READ_ATTRIBUTES, shareAll, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer windows.CloseHandle(h)
+	// The output is a WOF_EXTERNAL_INFO followed, for WOF_PROVIDER_FILE, by a
+	// FILE_PROVIDER_EXTERNAL_INFO_V1. Other providers return more data, so
+	// leave trailing room in the buffer.
+	type wofExternalInfo struct {
+		Version  uint32
+		Provider uint32
+	}
+	type fileProviderExternalInfoV1 struct {
+		Version   uint32
+		Algorithm uint32
+		Flags     uint32
+	}
+	var out struct {
+		wof  wofExternalInfo
+		file fileProviderExternalInfoV1
+		pad  [11]uint32
+	}
+	var n uint32
+	if err := windows.DeviceIoControl(h, fsctlGetExternalBacking, nil, 0, (*byte)(unsafe.Pointer(&out)), uint32(unsafe.Sizeof(out)), &n, nil); err != nil {
+		return 0, 0, err
+	}
+	if wantMin := uint32(unsafe.Sizeof(out.wof)); n < wantMin {
+		return 0, 0, fmt.Errorf("FSCTL_GET_EXTERNAL_BACKING returned %d bytes, want at least %d", n, wantMin)
+	}
+	if out.wof.Provider != wofProviderFile {
+		return out.wof.Provider, 0, nil
+	}
+	if wantMin := uint32(unsafe.Sizeof(out.wof) + unsafe.Sizeof(out.file)); n < wantMin {
+		return 0, 0, fmt.Errorf("FSCTL_GET_EXTERNAL_BACKING returned %d bytes for WOF_PROVIDER_FILE, want at least %d", n, wantMin)
+	}
+	return out.wof.Provider, out.file.Algorithm, nil
+}
+
 func TestCheckEntriesWOFAndSymlinkAndPreOpenedWriter(t *testing.T) {
 	t.Run("non-surrogate reparse point is treated as regular", func(t *testing.T) {
 		requireElevated(t)
@@ -712,14 +774,47 @@ func TestCheckEntriesWOFAndSymlinkAndPreOpenedWriter(t *testing.T) {
 		logPath := filepath.Join(root, "googet.log")
 		content := strings.Repeat("googet log line for WOF compression\n", 2048)
 		writeFile(t, logPath, content)
-		if out, err := exec.Command("compact", "/c", "/f", "/exe:xpress4k", logPath).CombinedOutput(); err != nil {
+		out, err := exec.Command("compact", "/c", "/f", "/exe:xpress4k", logPath).CombinedOutput()
+		if err != nil {
 			t.Fatalf("compact /c /f /exe:xpress4k %q: %v\n%s", logPath, err, out)
+		}
+		// Check that compact applied WOF compression, so that the rest of this
+		// subtest exercises the WOF path rather than a plain file.
+		provider, algorithm, err := wofBacking(logPath)
+		switch {
+		case errors.Is(err, windows.ERROR_OBJECT_NOT_EXTERNALLY_BACKED), errors.Is(err, windows.ERROR_INVALID_FUNCTION), errors.Is(err, windows.ERROR_NOT_SUPPORTED):
+			t.Skipf("compact succeeded but %q isn't WOF-compressed (%v), so this volume can't exercise the WOF path; compact output:\n%s", logPath, err, out)
+		case err != nil:
+			t.Fatalf("wofBacking(%q): %v", logPath, err)
+		case provider != wofProviderFile || algorithm != fileProviderCompressionXpress4K:
+			t.Fatalf("wofBacking(%q) = provider %d, algorithm %d; want WOF_PROVIDER_FILE (%d) with XPRESS4K (%d)", logPath, provider, algorithm, wofProviderFile, fileProviderCompressionXpress4K)
+		}
+		// wof.sys usually hides FILE_ATTRIBUTE_REPARSE_POINT on the files it
+		// manages, so CheckEntries sees a regular file. If the attribute is
+		// visible, it must carry the non-surrogate IO_REPARSE_TAG_WOF.
+		h, err := openNoFollow(logPath, inspectAccess, shareAll)
+		if err != nil {
+			t.Fatalf("openNoFollow(%q): %v", logPath, err)
+		}
+		var tagInfo fileAttributeTagInfo
+		err = windows.GetFileInformationByHandleEx(h, windows.FileAttributeTagInfo, (*byte)(unsafe.Pointer(&tagInfo)), uint32(unsafe.Sizeof(tagInfo)))
+		windows.CloseHandle(h)
+		if err != nil {
+			t.Fatalf("GetFileInformationByHandleEx(%q): %v", logPath, err)
+		}
+		if tagInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+			t.Logf("%q: FILE_ATTRIBUTE_REPARSE_POINT is hidden by wof.sys (attrs=%#x)", logPath, tagInfo.FileAttributes)
+		} else if tagInfo.ReparseTag != ioReparseTagWOF || isNameSurrogateReparse(tagInfo.FileAttributes, tagInfo.ReparseTag) {
+			t.Fatalf("%q: attrs=%#x tag=%#x, want the non-surrogate IO_REPARSE_TAG_WOF (%#x)", logPath, tagInfo.FileAttributes, tagInfo.ReparseTag, ioReparseTagWOF)
 		}
 
 		if r := checkEntriesOK(t, root); r.Changed() || r.Failed() {
 			t.Errorf("CheckEntries on trusted WOF-compressed log = %+v, want no change and no failure", r)
 		}
 		checkContent(t, logPath, content)
+		if provider, algorithm, err := wofBacking(logPath); err != nil || provider != wofProviderFile || algorithm != fileProviderCompressionXpress4K {
+			t.Errorf("after CheckEntries, wofBacking(%q) = provider %d, algorithm %d, error %v; want WOF_PROVIDER_FILE (%d) with XPRESS4K (%d)", logPath, provider, algorithm, err, wofProviderFile, fileProviderCompressionXpress4K)
+		}
 
 		// An untrusted WOF-compressed log is still removed cleanly.
 		setDescriptor(t, logPath, usersOwner)
