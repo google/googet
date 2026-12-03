@@ -368,12 +368,19 @@ func TestRunUnelevatedWithEmptyRoot(t *testing.T) {
 	}
 }
 
-func TestRunElevatedCreatesRoot(t *testing.T) {
-	// On Windows the root is created with an owner and ACL that need an
-	// elevated process. GitHub Actions runners are elevated.
+// skipUnlessElevatedOnWindows skips the test on Windows unless the process
+// is elevated, because the root is created with an owner and ACL that need
+// an elevated process. GitHub Actions runners are elevated, so there the test
+// runs and fails if it isn't.
+func skipUnlessElevatedOnWindows(t *testing.T) {
+	t.Helper()
 	if runtime.GOOS == "windows" && system.IsAdmin() != nil && os.Getenv("GITHUB_ACTIONS") == "" {
 		t.Skip("needs an elevated process on Windows")
 	}
+}
+
+func TestRunElevatedCreatesRoot(t *testing.T) {
+	skipUnlessElevatedOnWindows(t)
 	root := filepath.Join(t.TempDir(), "googet")
 	code, out := runGooget(t, true, "-root", root, "-system_log=false", "-noconfirm", "listrepos")
 	if code != 0 {
@@ -908,6 +915,7 @@ func TestRunRemoveUnprivileged(t *testing.T) {
 // TestRunRemovePrivileged checks that run() marks the context as privileged
 // once the admin check and the lock succeed, so remove still removes.
 func TestRunRemovePrivileged(t *testing.T) {
+	skipUnlessElevatedOnWindows(t)
 	root := fixtureRoot(t)
 
 	res := runGoogetSplit(t, true, "-root", root, "-noconfirm", "-system_log=false", "remove", "-db_only", "B")
