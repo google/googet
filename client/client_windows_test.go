@@ -16,6 +16,7 @@ limitations under the License.
 package client
 
 import (
+	"os"
 	"testing"
 
 	"golang.org/x/sys/windows"
@@ -36,4 +37,15 @@ func assertNoOpenHandle(t *testing.T, name string) {
 		return
 	}
 	windows.CloseHandle(h)
+}
+
+// TestIsCacheMissWindows checks that a sharing error from a writer replacing
+// or removing the cache file counts as a cache miss.
+func TestIsCacheMissWindows(t *testing.T) {
+	for _, errno := range []windows.Errno{windows.ERROR_SHARING_VIOLATION, windows.ERROR_DELETE_PENDING} {
+		err := &os.PathError{Op: "open", Path: "x.rs", Err: errno}
+		if !isCacheMiss(err) {
+			t.Errorf("isCacheMiss(%v) = false, want true", err)
+		}
+	}
 }
