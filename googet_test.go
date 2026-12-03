@@ -678,3 +678,46 @@ func TestRunPrepareRootBeforeSettingsInit(t *testing.T) {
 		}
 	})
 }
+
+// TestRunRejectsMisplacedFlags checks that a flag after a package name, or a
+// positional argument for a command that takes none, is a usage error that
+// run() reports before the admin check, before it creates the root and
+// before it runs the command.
+func TestRunRejectsMisplacedFlags(t *testing.T) {
+	const hint = `put flags before package names, or put "--" before all package names`
+	for _, tc := range []struct {
+		args    []string
+		wantOut []string
+	}{
+		{args: []string{"install", "pkg", "-dry_run"}, wantOut: []string{`"-dry_run" after "pkg"`, hint}},
+		{args: []string{"install", "-dry_run", "pkg", "-reinstall"}, wantOut: []string{`"-reinstall" after "pkg"`}},
+		{args: []string{"remove", "pkg", "-dry_run"}, wantOut: []string{`"-dry_run" after "pkg"`}},
+		{args: []string{"update", "foo", "-dry_run"}, wantOut: []string{`update takes no arguments, got "foo"`}},
+		{args: []string{"clean", "foo", "-all"}, wantOut: []string{`clean takes no arguments, got "foo"`}},
+		{args: []string{"check", "foo"}, wantOut: []string{`check takes no arguments, got "foo"`}},
+		{args: []string{"listrepos", "x"}, wantOut: []string{`listrepos takes no arguments, got "x"`}},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "googet")
+			trace := filepath.Join(t.TempDir(), "trace.txt")
+			args := append([]string{"-root", root, "-noconfirm", "-system_log=false"}, tc.args...)
+			// The run is elevated, so only the argument check can stop it
+			// before the root is created.
+			code, out := runGoogetEnv(t, true, []string{childTraceEnv + "=" + trace}, args...)
+			if code != 2 {
+				t.Errorf("googet %q exit code = %d, want 2; output:\n%s", tc.args, code, out)
+			}
+			for _, want := range tc.wantOut {
+				if !strings.Contains(out, want) {
+					t.Errorf("googet %q output = %q, want it to contain %q", tc.args, out, want)
+				}
+			}
+			if got := readTrace(t, trace); len(got) != 0 {
+				t.Errorf("googet %q trace = %v, want no run() steps", tc.args, got)
+			}
+			if _, err := os.Lstat(root); !os.IsNotExist(err) {
+				t.Errorf("googet %q created the root %q (Lstat error: %v), want it untouched", tc.args, root, err)
+			}
+		})
+	}
+}
