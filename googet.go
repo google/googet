@@ -161,7 +161,9 @@ func run(ctx context.Context) int {
 	// other command runs unelevated only if the admin check fails, so an
 	// elevated run keeps the lock, the log and the cache refresh.
 	rootExists := isDir(*rootDir)
-	canUnelevated := class == cli.UnelevatedRun && rootExists && googetdb.Exists(filepath.Join(*rootDir, rootDBName))
+	dbFile := filepath.Join(*rootDir, rootDBName)
+	dbExists := rootExists && googetdb.Exists(dbFile)
+	canUnelevated := class == cli.UnelevatedRun && dbExists
 	_, lockFree := cmd.(cli.LockFree)
 	runUnelevated := func() int {
 		if err := settings.Initialize(*rootDir, !*noConfirm); err != nil {
@@ -188,6 +190,12 @@ func run(ctx context.Context) int {
 	if err := adminErr; err != nil {
 		if !rootExists {
 			err = fmt.Errorf("%v; googet root %q doesn't exist, run googet elevated first", err, *rootDir)
+		} else if !dbExists {
+			err = fmt.Errorf("%v; googet database %q doesn't exist, run googet elevated first", err, dbFile)
+		} else if class == cli.Privileged && dryRunAllowsUnelevated(cmdr, flag.Args()) {
+			// The command never reaches its Execute, which would print the
+			// same hint.
+			err = fmt.Errorf("%v; use -dry_run to preview %s without administrator rights", err, cmdName)
 		}
 		logger.Errorf("Failed admin check: %v", err)
 		return 1
@@ -271,6 +279,23 @@ func run(ctx context.Context) int {
 // system.PrepareRoot checks.
 func rootSubdirs() []string {
 	return []string{"repos", "cache"}
+}
+
+// dryRunAllowsUnelevated reports whether the privileged command line args,
+// the subcommand name and its arguments, would run unelevated with -dry_run
+// added before its arguments. A command line that already runs unelevated
+// (including --dry_run or -dry_run=true), is usage-only, or isn't allowed as
+// a dry run (such as install -reinstall) gets false.
+func dryRunAllowsUnelevated(cmdr *subcommands.Commander, args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	if orig, _, _ := cli.Classify(cmdr, args); orig != cli.Privileged {
+		return false
+	}
+	withDryRun := append([]string{args[0], "-dry_run"}, args[1:]...)
+	class, _, _ := cli.Classify(cmdr, withDryRun)
+	return class == cli.UnelevatedRun
 }
 
 // isDir reports whether path exists and is a directory. Any error, including

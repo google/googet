@@ -680,7 +680,10 @@ func TestClassifyCommands(t *testing.T) {
 		{"verify -skip_files pkg", cli.Privileged},
 		{"clean", cli.Privileged},
 		{"clean -all", cli.Privileged},
+		{"addrepo -dry_run name https://example.com/repo", cli.UnelevatedRun},
+		{"addrepo -dry_run -priority 1500 -file x.repo name https://example.com/repo", cli.UnelevatedRun},
 		{"addrepo name https://example.com/repo", cli.Privileged},
+		{"rmrepo -dry_run name", cli.UnelevatedRun},
 		{"rmrepo name", cli.Privileged},
 	} {
 		t.Run(tc.args, func(t *testing.T) {
@@ -695,7 +698,7 @@ func TestClassifyCommands(t *testing.T) {
 // implement cli.AllowUnelevated and cli.LockFree, so adding one is a visible,
 // reviewed change.
 func TestAllowUnelevatedAllowlist(t *testing.T) {
-	wantAllow := []string{"available", "install", "installed", "latest", "listrepos", "remove", "update"}
+	wantAllow := []string{"addrepo", "available", "install", "installed", "latest", "listrepos", "remove", "rmrepo", "update"}
 	wantLockFree := []string{"installed", "listrepos"}
 	var gotAllow, gotLockFree []string
 	subcommands.DefaultCommander.VisitCommands(func(_ *subcommands.CommandGroup, c subcommands.Command) {
@@ -1027,6 +1030,8 @@ func TestRunUnelevatedReadsLeaveRootUnchanged(t *testing.T) {
 		{args: []string{"install", "-dry_run", "C"}, wantOut: "C.noarch"},
 		{args: []string{"installed"}, wantOut: "A.noarch", lockFree: true},
 		{args: []string{"listrepos"}, wantOut: "test", lockFree: true},
+		{args: []string{"addrepo", "-dry_run", "new", "https://example.com/new"}, wantOut: "Dry run: Would add repo"},
+		{args: []string{"rmrepo", "-dry_run", "test"}, wantOut: "Dry run: Would remove repo"},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
 			root := readOnlyRoot(t)
@@ -1056,17 +1061,29 @@ func TestRunUnelevatedReadsLeaveRootUnchanged(t *testing.T) {
 // write or run package code still go through the admin check unelevated, and
 // that the failed check leaves the root unchanged.
 func TestRunUnelevatedWritesStayPrivileged(t *testing.T) {
-	for _, args := range [][]string{
-		{"update"},
-		{"install", "C"},
-		{"install", "-dry_run", "-reinstall", "A"},
-		{"install", "-dry_run", "-redownload", "-reinstall", "A"},
-		{"download", "C"},
-		{"check"},
-		{"check", "-dry_run"},
-		{"verify", "A"},
-		{"clean"},
+	const dryRunHint = "use -dry_run to preview"
+	for _, tc := range []struct {
+		args []string
+		// wantHint is whether the failed admin check says to use -dry_run,
+		// which only helps when a dry run of the same command line runs
+		// unelevated.
+		wantHint bool
+	}{
+		{args: []string{"update"}, wantHint: true},
+		{args: []string{"install", "C"}, wantHint: true},
+		{args: []string{"install", "-dry_run", "-reinstall", "A"}},
+		{args: []string{"install", "-dry_run", "-redownload", "-reinstall", "A"}},
+		{args: []string{"install", "-reinstall", "A"}},
+		{args: []string{"remove", "A"}, wantHint: true},
+		{args: []string{"download", "C"}},
+		{args: []string{"check"}},
+		{args: []string{"check", "-dry_run"}},
+		{args: []string{"verify", "A"}},
+		{args: []string{"clean"}},
+		{args: []string{"addrepo", "new", "https://example.com/new"}, wantHint: true},
+		{args: []string{"rmrepo", "test"}, wantHint: true},
 	} {
+		args := tc.args
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			root := readOnlyRoot(t)
 			before := testutil.TreeSnapshot(t, root)
@@ -1076,6 +1093,9 @@ func TestRunUnelevatedWritesStayPrivileged(t *testing.T) {
 			}
 			if diff := cmp.Diff([]string{"isAdmin"}, res.trace); diff != "" {
 				t.Errorf("unelevated googet %q run() steps mismatch (-want +got), want only the failed admin check:\n%s", args, diff)
+			}
+			if gotHint := strings.Contains(res.stderr, dryRunHint); gotHint != tc.wantHint {
+				t.Errorf("unelevated googet %q printed %q; says %q: %v, want %v", args, res.stderr, dryRunHint, gotHint, tc.wantHint)
 			}
 			if diff := cmp.Diff(before, testutil.TreeSnapshot(t, root)); diff != "" {
 				t.Errorf("unelevated googet %q changed the root (-before +after):\n%s", args, diff)
@@ -1243,6 +1263,72 @@ func TestRunHotJournal(t *testing.T) {
 			}
 			if res := runGoogetSplit(t, true, append(args, "installed")...); res.code != 0 || !strings.Contains(res.stdout, "A.noarch") {
 				t.Errorf("googet installed after the rollback = %d, %q; want 0 and A.noarch", res.code, res.output())
+			}
+		})
+	}
+}
+
+// TestDryRunAllowsUnelevated checks that dryRunAllowsUnelevated handles all
+// flag spellings and positional arguments after "--".
+func TestDryRunAllowsUnelevated(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want bool
+	}{
+		{args: []string{"update"}, want: true},
+		{args: []string{"install", "C"}, want: true},
+		{args: []string{"install", "--", "-dry_run"}, want: true},
+		{args: []string{"remove", "--", "-dry_run"}, want: true},
+		{args: []string{"install", "-dry_run", "C"}, want: false},
+		{args: []string{"install", "--dry_run", "C"}, want: false},
+		{args: []string{"install", "-dry_run=true", "C"}, want: false},
+		{args: []string{"install", "-reinstall", "A"}, want: false},
+		{args: []string{"install", "-dry_run", "-reinstall", "A"}, want: false},
+		{args: []string{"addrepo", "new", "https://example.com/new"}, want: true},
+		{args: []string{"rmrepo", "test"}, want: true},
+		{args: []string{"installed"}, want: false},
+		{args: []string{"nosuchcmd"}, want: false},
+		{args: nil, want: false},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			if got := dryRunAllowsUnelevated(subcommands.DefaultCommander, tc.args); got != tc.want {
+				t.Errorf("dryRunAllowsUnelevated(%q) = %v, want %v", tc.args, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRunUnelevatedMissingDB checks that when the googet root exists without
+// googet.db, unelevated runs report the missing database instead of printing
+// a -dry_run hint that would also fail.
+func TestRunUnelevatedMissingDB(t *testing.T) {
+	const dryRunHint = "use -dry_run to preview"
+	for _, args := range [][]string{
+		{"update"},
+		{"update", "-dry_run"},
+		{"install", "C"},
+		{"install", "-dry_run", "C"},
+		{"addrepo", "new", "https://example.com/new"},
+		{"addrepo", "-dry_run", "new", "https://example.com/new"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			root := t.TempDir()
+			before := testutil.TreeSnapshot(t, root)
+			res := runGoogetSplit(t, false, append([]string{"-root", root, "-noconfirm"}, args...)...)
+			if res.code != 1 {
+				t.Errorf("unelevated googet %q exit code = %d, want 1; output:\n%s", args, res.code, res.output())
+			}
+			if diff := cmp.Diff([]string{"isAdmin"}, res.trace); diff != "" {
+				t.Errorf("unelevated googet %q run() steps mismatch (-want +got), want only the failed admin check:\n%s", args, diff)
+			}
+			if !strings.Contains(res.stderr, "googet database") || !strings.Contains(res.stderr, "doesn't exist, run googet elevated first") {
+				t.Errorf("unelevated googet %q stderr = %q, want missing database hint", args, res.stderr)
+			}
+			if strings.Contains(res.stderr, dryRunHint) {
+				t.Errorf("unelevated googet %q stderr = %q, must not suggest %q when googet.db is missing", args, res.stderr, dryRunHint)
+			}
+			if diff := cmp.Diff(before, testutil.TreeSnapshot(t, root)); diff != "" {
+				t.Errorf("unelevated googet %q changed the root (-before +after):\n%s", args, diff)
 			}
 		})
 	}
