@@ -42,7 +42,7 @@ func TestParseVersion(t *testing.T) {
 		{"1.2.3@4", mkVer("1.2.3", 4)},
 		{"1.2.3", mkVer("1.2.3", 0)},
 		{"1.02.3", mkVer("1.2.3", 0)},
-		{"1.2@7", mkVer("0.1.2", 7)},
+		{"1.2@7", mkVer("1.2.0", 7)},
 		{"1.2.0", mkVer("1.2.0", 0)},
 		{"1.2.3+1", mkVer("1.2.3+1", 0)},
 		{"1.2.03-1", mkVer("1.2.3-1", 0)},
@@ -267,8 +267,8 @@ func TestWritePackageSpec(t *testing.T) {
 }
 
 func TestSortVersions(t *testing.T) {
-	got := SortVersions([]string{"1.2.3@4", "1.5.0", "1.0.0", "1.0", "1.2.A", "1.2.3@1"})
-	want := []string{"1.0", "1.0.0", "1.2.3@1", "1.2.3@4", "1.5.0"}
+	got := SortVersions([]string{"1.2.3@4", "1.5.0", "1.0.0", "1.1", "1.2.A", "1.2.3@1"})
+	want := []string{"1.0.0", "1.1", "1.2.3@1", "1.2.3@4", "1.5.0"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("did not get expected list: got %v, want %v", got, want)
 	}
@@ -454,6 +454,7 @@ func TestMarshal(t *testing.T) {
 			Source:       "github",
 			Replaces:     []string{"foo"},
 			Conflicts:    []string{"bar"},
+			Provides:     []string{"baz"},
 			Install: ExecFile{
 				Path: "install.ps1",
 			},
@@ -478,6 +479,9 @@ func TestMarshal(t *testing.T) {
     ],
     "Conflicts": [
       "bar"
+    ],
+    "Provides": [
+      "baz"
     ],
     "Install": {
       "Path": "install.ps1"
@@ -574,6 +578,7 @@ Description  : foo is a package with a very long description which should end
              : up being wrapped over multiple lines.
              : 
              : it also has newlines.
+InstallPath  : 
 Dependencies : bar 2.1.8
              : baz 3.1.4
              : quux 9
@@ -587,6 +592,7 @@ ReleaseNotes :
 				Version:      "7.4@300",
 				Arch:         "x86_64",
 				Description:  "zork is a text adventure game.",
+				InstallPath:  `C:\Program Files\Zork`,
 				Owners:       "infocom",
 				ReleaseNotes: []string{"1977.06.01 - initial development", "1979.11.15 - bug fixes", "1980.12.01 - published"},
 			},
@@ -600,10 +606,44 @@ Authors      :
 Owners       : infocom
 Source       : 
 Description  : zork is a text adventure game.
+InstallPath  : C:\Program Files\Zork
 Dependencies : None
 ReleaseNotes : 1977.06.01 - initial development
              : 1979.11.15 - bug fixes
              : 1980.12.01 - published
+`,
+		},
+		{
+			desc: "with-urls",
+			ps: PkgSpec{
+				Name:         "gimp",
+				Version:      "2.10.38@1",
+				Arch:         "x86_64",
+				Authors:      "The GIMP Team",
+				Owners:       "someone",
+				Description:  "The Free and Open Source Image Editor - GNU Image Manipulation Program (GIMP).",
+				Homepage:     "https://www.gimp.org/",
+				HelpURL:      "https://docs.gimp.org/",
+				Bugtracker:   "https://gitlab.gnome.org/GNOME/gimp/-/issues",
+				ReleaseNotes: []string{"2.10.38 - initial release"},
+			},
+			repo: "https://gooserver.com/repos/testing",
+			want: `
+Name         : gimp
+Arch         : x86_64
+Version      : 2.10.38@1
+Repo         : testing
+Authors      : The GIMP Team
+Owners       : someone
+Source       : 
+Description  : The Free and Open Source Image Editor - GNU Image Manipulation
+             : Program (GIMP).
+InstallPath  : 
+Homepage     : https://www.gimp.org/
+HelpURL      : https://docs.gimp.org/
+Bugtracker   : https://gitlab.gnome.org/GNOME/gimp/-/issues
+Dependencies : None
+ReleaseNotes : 2.10.38 - initial release
 `,
 		},
 	} {
@@ -615,5 +655,69 @@ ReleaseNotes : 1977.06.01 - initial development
 				t.Fatalf("PrettyPrint got unexpected diff (-want +got):\n%v", diff)
 			}
 		})
+	}
+}
+
+func TestPkgSpec_ExecutableNamesAndInstallPath(t *testing.T) {
+	ps := &PkgSpec{
+		Name:            "test_pkg",
+		Arch:            "x86_64",
+		Version:         "1.0.0@1",
+		ExecutableNames: []string{"test.exe", "helper.exe"},
+		InstallPath:     `C:\Program Files\TestVendor`,
+	}
+	data, err := MarshalPackageSpec(ps)
+	if err != nil {
+		t.Fatalf("MarshalPackageSpec failed: %v", err)
+	}
+	got, err := UnmarshalPackageSpec(data)
+	if err != nil {
+		t.Fatalf("UnmarshalPackageSpec failed: %v", err)
+	}
+	if diff := cmp.Diff(ps.ExecutableNames, got.ExecutableNames); diff != "" {
+		t.Errorf("ExecutableNames mismatch (-want +got):\n%s", diff)
+	}
+	if got.InstallPath != ps.InstallPath {
+		t.Errorf("InstallPath mismatch: got %q, want %q", got.InstallPath, ps.InstallPath)
+	}
+}
+
+func TestPkgSpec_URLFields(t *testing.T) {
+	ps := &PkgSpec{
+		Name:       "test_pkg",
+		Arch:       "x86_64",
+		Version:    "1.0.0@1",
+		Homepage:   "https://example.com/home",
+		HelpURL:    "https://example.com/help",
+		Bugtracker: "https://example.com/bugs",
+	}
+	data, err := MarshalPackageSpec(ps)
+	if err != nil {
+		t.Fatalf("MarshalPackageSpec(%v) failed: %v", ps, err)
+	}
+	got, err := UnmarshalPackageSpec(data)
+	if err != nil {
+		t.Fatalf("UnmarshalPackageSpec(%s) failed: %v", data, err)
+	}
+	if diff := cmp.Diff(ps, got); diff != "" {
+		t.Errorf("UnmarshalPackageSpec(MarshalPackageSpec(%v)) diff (-want +got):\n%s", ps, diff)
+	}
+}
+
+func TestVerifyPathValidation(t *testing.T) {
+	ps, err := UnmarshalPackageSpec([]byte(`{"name": "pkg", "version": "1.2.3@4", "arch": "noarch", "verify": {"path": "../../verify.ps1"}}`))
+	if err != nil {
+		t.Fatalf("UnmarshalPackageSpec: %v", err)
+	}
+	if want := "verify.ps1"; ps.Verify.Path != want {
+		t.Errorf("Verify.Path = %q, want %q", ps.Verify.Path, want)
+	}
+
+	abs := "/usr/bin/verify"
+	if runtime.GOOS == "windows" {
+		abs = `C:\\Windows\\verify.cmd`
+	}
+	if _, err := UnmarshalPackageSpec([]byte(`{"name": "pkg", "version": "1.2.3@4", "arch": "noarch", "verify": {"path": "` + abs + `"}}`)); err == nil {
+		t.Errorf("UnmarshalPackageSpec accepted absolute verify path %q", abs)
 	}
 }

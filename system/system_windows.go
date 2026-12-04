@@ -24,14 +24,18 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/google/googet/v2/client"
 	"github.com/google/googet/v2/goolib"
 	"github.com/google/googet/v2/oswrap"
 	"github.com/google/logger"
 	"github.com/yusufpapurcu/wmi"
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -110,10 +114,15 @@ func addUninstallEntry(dir string, ps *goolib.PkgSpec) error {
 	return nil
 }
 
-func removeUninstallEntry(name string) error {
+// RemoveUninstallEntry removes the "Add or remove programs" entry googet adds
+// for a package with an install command. A missing entry is not an error.
+func RemoveUninstallEntry(name string) error {
 	reg := uninstallBase + "GooGet - " + name
 	logger.Infof("Removing uninstall entry %q from registry.", reg)
-	return registry.DeleteKey(registry.LOCAL_MACHINE, reg)
+	if err := registry.DeleteKey(registry.LOCAL_MACHINE, reg); err != nil && !errors.Is(err, registry.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // AppAssociation locates and returns registry entry and name of installed application.
@@ -186,19 +195,15 @@ func AppAssociation(ps *goolib.PkgSpec, installSource string) (string, string) {
 			if err != nil {
 				continue
 			}
+			// Be more restrictive on publisher match for all software, to reduce the possibility of false positives.
+			if !strings.EqualFold(regPublisher, publisher) {
+				continue
+			}
 			if strings.Contains(strings.ToLower(strings.ReplaceAll(displayName, " ", "")), strings.ToLower(programName)) {
-				// Do an extra check for publisher for smaller package names and gain more confidence that we are returning the right package.
-				if len(programName) < 4 && !strings.Contains(strings.ToLower(strings.ReplaceAll(regPublisher, " ", "")), strings.ToLower(publisher)) {
-					return "", ""
-				}
 				return displayName, productReg
 			}
 			// Check if Package name is in display name removing dashes
 			if strings.Contains(strings.ToLower(strings.ReplaceAll(displayName, "-", "")), strings.ToLower(programName)) {
-				// Do an extra check for publisher for smaller package names and gain more confidence that we are returning the right package.
-				if len(programName) < 4 && !strings.Contains(strings.ToLower(strings.ReplaceAll(regPublisher, " ", "")), strings.ToLower(publisher)) {
-					return "", ""
-				}
 				return displayName, productReg
 			}
 			a, _, err := q.GetStringValue("InstallSource")
@@ -255,8 +260,18 @@ func Install(dir string, ps *goolib.PkgSpec) error {
 		return nil
 	}
 
+	s, err := scriptPath(dir, in.Path, "install")
+	if err != nil {
+		return err
+	}
+	// Check the log path on its own: a path naming dir itself would otherwise
+	// put the log next to dir.
+	logPath, err := scriptPath(dir, in.Path+".log", "install")
+	if err != nil {
+		return err
+	}
 	logger.Infof("Running install command: %q", in.Path)
-	out, err := oswrap.Create(filepath.Join(dir, in.Path+".log"))
+	out, err := oswrap.Create(logPath)
 	if err != nil {
 		return err
 	}
@@ -265,7 +280,6 @@ func Install(dir string, ps *goolib.PkgSpec) error {
 			logger.Error(err)
 		}
 	}()
-	s := filepath.Join(dir, in.Path)
 	msiLog := filepath.Join(dir, "msi_install.log")
 	ec := append(msiSuccessCodes, in.ExitCodes...)
 	switch filepath.Ext(s) {
@@ -299,14 +313,45 @@ func Install(dir string, ps *goolib.PkgSpec) error {
 	return nil
 }
 
+// specUninstall returns the uninstall command whose path comes from the spec,
+// and true: the spec's Uninstall command or, when it has none, the msix or
+// msixbundle install path. Otherwise it returns the spec's (empty) Uninstall
+// command and false, and the uninstaller, if any, comes from the registry.
+//
+// Uninstall resolves a spec path, and its log next to it, inside the
+// extraction directory, so the package must be extracted there. That holds
+// for msix too, although only its name is used to remove the app.
+func specUninstall(ps *goolib.PkgSpec) (goolib.ExecFile, bool) {
+	un := ps.Uninstall
+	if un.Path != "" {
+		return un, true
+	}
+	switch filepath.Ext(ps.Install.Path) {
+	case ".msix", ".msixbundle":
+		un.Path = ps.Install.Path
+		return un, true
+	}
+	return un, false
+}
+
+// UninstallNeedsPackage reports whether Uninstall needs the package extracted
+// into the directory passed to it. On Windows that is when the command's path
+// comes from the spec; see specUninstall.
+func UninstallNeedsPackage(ps *goolib.PkgSpec) bool {
+	_, ok := specUninstall(ps)
+	return ok
+}
+
 // Uninstall performs a system specfic uninstall given a packages PackageState.
 func Uninstall(dir string, state *client.PackageState) error {
 	var filePath string
 	ps := state.PackageSpec
-	un := ps.Uninstall
+	// A command from the spec is relative to dir; one found in the registry
+	// below is the installed program's own uninstaller and may be anywhere.
+	un, fromSpec := specUninstall(ps)
 	r := regexp.MustCompile(`[^\s"]+|"([^"]*)"`)
-	// Automatically determine uninstall script if none is specified in spec.
-	if un.Path == "" {
+	// Otherwise look the uninstaller up in the registry.
+	if !fromSpec {
 		switch filepath.Ext(ps.Install.Path) {
 		case ".msi":
 			u := uninstallString(state.InstalledApp.Reg, "msi")
@@ -318,10 +363,6 @@ func Uninstall(dir string, state *client.PackageState) error {
 			un.Path = strings.Replace(commands[0], "\"", "", -1)
 			un.Args = []string{"/qn", "/norestart"}
 			un.Args = append(commands[1:], un.Args...)
-			filePath = un.Path
-		case ".msix", ".msixbundle":
-			un.Path = ps.Install.Path
-			filePath = un.Path
 		default:
 			u := uninstallString(state.InstalledApp.Reg, "")
 			commands := r.FindAllString(u, -1)
@@ -329,7 +370,6 @@ func Uninstall(dir string, state *client.PackageState) error {
 				// Remove the quotes from the install string since we handle that below
 				un.Path = strings.Replace(commands[0], "\"", "", -1)
 				un.Args = commands[1:]
-				filePath = un.Path
 			}
 		}
 		if un.Path == "" {
@@ -338,10 +378,23 @@ func Uninstall(dir string, state *client.PackageState) error {
 	}
 	logger.Infof("Running uninstall command: %q", un.Path)
 	// logging is only useful for failed uninstall
-	// Only append the directory if the folder structure doesn't exist
-	logPath := fmt.Sprintf("%s.log", un.Path)
-	if _, err := os.Stat(un.Path); errors.Is(err, os.ErrNotExist) {
-		logPath = filepath.Join(dir, logPath)
+	var logPath string
+	if fromSpec {
+		var err error
+		if filePath, err = scriptPath(dir, un.Path, "uninstall"); err != nil {
+			return err
+		}
+		if logPath, err = scriptPath(dir, un.Path+".log", "uninstall"); err != nil {
+			return err
+		}
+	} else {
+		// A registry uninstaller runs from wherever it is installed, and is
+		// logged next to itself, or under dir if its folder doesn't exist.
+		filePath = un.Path
+		logPath = un.Path + ".log"
+		if _, err := os.Stat(un.Path); errors.Is(err, os.ErrNotExist) {
+			logPath = filepath.Join(dir, logPath)
+		}
 	}
 	out, err := oswrap.Create(logPath)
 	if err != nil {
@@ -352,9 +405,6 @@ func Uninstall(dir string, state *client.PackageState) error {
 			logger.Error(err)
 		}
 	}()
-	if filePath == "" {
-		filePath = filepath.Join(dir, un.Path)
-	}
 	ec := append(msiSuccessCodes, un.ExitCodes...)
 	switch filepath.Ext(filePath) {
 	case ".msi":
@@ -372,13 +422,13 @@ func Uninstall(dir string, state *client.PackageState) error {
 		args := append([]string{removeCmd}, un.Args...)
 		err = goolib.Run(exec.Command("powershell", args...), ec, out)
 	default:
-		err = goolib.Exec(filepath.Join(dir, un.Path), un.Args, un.ExitCodes, out)
+		err = goolib.Exec(filePath, un.Args, un.ExitCodes, out)
 	}
 	if err != nil {
 		return err
 	}
 
-	if err := removeUninstallEntry(ps.Name); err != nil {
+	if err := RemoveUninstallEntry(ps.Name); err != nil {
 		logger.Error(err)
 	}
 
@@ -397,28 +447,122 @@ func width() (int, error) {
 	return int(p[0].AddressWidth), nil
 }
 
-// InstallableArchs returns a slice of archs supported by this machine.
+// InstallableArchs returns a slice of archs supported by this machine,
+// ordered by preference (native architecture first, followed by compatible architectures, and lastly "noarch").
 // WMI errors are logged but not returned.
 func InstallableArchs() ([]string, error) {
 	switch {
 	case runtime.GOARCH == "386":
 		// Check if this is indeed a 32bit system.
 		aw, err := width()
-		if err != nil {
-			return []string{"noarch", "x86_32"}, nil
+		if err != nil || int(aw) == 32 {
+			return []string{"x86_32", "noarch"}, nil
 		}
-		if int(aw) == 32 {
-			return []string{"noarch", "x86_32"}, nil
-		}
-		return []string{"noarch", "x86_64", "x86_32"}, nil
+		return []string{"x86_64", "x86_32", "noarch"}, nil
 	case runtime.GOARCH == "amd64":
-		// TODO: Add check for 32bit support, make sure it works with servers and client OS's.
-		return []string{"noarch", "x86_32", "x86_64"}, nil
+		return []string{"x86_64", "x86_32", "noarch"}, nil
 	case runtime.GOARCH == "arm":
-		return []string{"noarch", "arm"}, nil
+		return []string{"arm", "noarch"}, nil
 	case runtime.GOARCH == "arm64":
-		return []string{"noarch", "x86_32", "x86_64", "arm64"}, nil
+		return []string{"arm64", "x86_64", "x86_32", "noarch"}, nil
 	default:
 		return nil, fmt.Errorf("runtime %s not supported", runtime.GOARCH)
 	}
+}
+
+// IsAdmin checks to see if a user is admin and in an elevated prompt.
+func IsAdmin() error {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		return fmt.Errorf("must be run in an elevated (administrative) session")
+	}
+	return nil
+}
+
+// isGooGetRunning checks if the process with the given PID is running and is a googet process.
+func isGooGetRunning(pid int) (bool, error) {
+	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_INFORMATION|windows.PROCESS_VM_READ, false, uint32(pid))
+	if err != nil {
+		if errors.Is(err, windows.ERROR_NOT_FOUND) {
+			return false, nil // Process not found.
+		}
+		return false, fmt.Errorf("failed to open process %d: %v", pid, err)
+	}
+	defer windows.CloseHandle(handle)
+
+	var buf [windows.MAX_PATH]uint16
+	err = windows.GetModuleFileNameEx(handle, 0, &buf[0], windows.MAX_PATH)
+	if err != nil {
+		return false, fmt.Errorf("failed to get module file name for PID %d: %v", pid, err)
+	}
+	exePath := windows.UTF16ToString(buf[:])
+	return strings.ToLower(filepath.Base(exePath)) == "googet.exe", nil
+}
+
+var (
+	kernel32         = windows.NewLazySystemDLL("kernel32.dll")
+	procLockFileEx   = kernel32.NewProc("LockFileEx")
+	procUnlockFileEx = kernel32.NewProc("UnlockFileEx")
+)
+
+const (
+	// https://docs.microsoft.com/en-us/windows/desktop/api/fileapi/nf-fileapi-lockfileex
+	LOCKFILE_EXCLUSIVE_LOCK   = 2
+	LOCKFILE_FAIL_IMMEDIATELY = 1
+)
+
+func lockFileEx(hFile uintptr, dwFlags, nNumberOfBytesToLockLow, nNumberOfBytesToLockHigh uint32, lpOverlapped *syscall.Overlapped) (err error) {
+	ret, _, _ := procLockFileEx.Call(
+		hFile,
+		uintptr(dwFlags),
+		0,
+		uintptr(nNumberOfBytesToLockLow),
+		uintptr(nNumberOfBytesToLockHigh),
+		uintptr(unsafe.Pointer(lpOverlapped)),
+	)
+	// If the function succeeds, the return value is nonzero.
+	if ret == 0 {
+		return errors.New("LockFileEx unable to obtain lock")
+	}
+	return nil
+}
+
+func unlockFileEx(hFile uintptr, nNumberOfBytesToLockLow, nNumberOfBytesToLockHigh uint32, lpOverlapped *syscall.Overlapped) (err error) {
+	ret, _, _ := procUnlockFileEx.Call(
+		hFile,
+		0,
+		uintptr(nNumberOfBytesToLockLow),
+		uintptr(nNumberOfBytesToLockHigh),
+		uintptr(unsafe.Pointer(lpOverlapped)),
+	)
+	// If the function succeeds, the return value is nonzero.
+	if ret == 0 {
+		return errors.New("UnlockFileEx unable to unlock")
+	}
+	return nil
+}
+
+// lock attempts to obtain an exclusive lock on the provided file.
+func lock(f *os.File) (func(), error) {
+	// We lock a single byte of the file at a large offset that won't interfere
+	// with reads. This allows us to read the PID from a held lock file.
+	const lockOffset = 1<<32 - 1
+	offset := &syscall.Overlapped{Offset: lockOffset}
+	if err := lockFileEx(f.Fd(), LOCKFILE_EXCLUSIVE_LOCK, 1, 0, offset); err != nil {
+		return nil, err
+	}
+	cleanup := func() {
+		unlockFileEx(f.Fd(), 1, 0, offset)
+		f.Close()
+		os.Remove(f.Name())
+	}
+
+	if err := f.Truncate(0); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("failed to truncate lockfile: %v", err)
+	}
+	if _, err := f.WriteString(strconv.Itoa(os.Getpid())); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("failed to write PID to lockfile: %v", err)
+	}
+	return cleanup, nil
 }

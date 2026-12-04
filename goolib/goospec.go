@@ -34,7 +34,7 @@ import (
 
 	"github.com/blang/semver"
 	"github.com/google/googet/v2/priority"
-	"github.com/olekukonko/tablewriter"
+	"github.com/olekukonko/tablewriter/pkg/twwarp"
 )
 
 type build struct {
@@ -76,9 +76,12 @@ var validArch = []string{"noarch", "x86_64", "x86_32", "arm", "arm64"}
 
 // PkgSpec is an individual package specification.
 type PkgSpec struct {
-	Name            string
-	Version         string
-	Arch            string
+	Name    string
+	Version string
+	Arch    string
+	// LockArch, if true, prevents upgrading an installed package to a different architecture
+	// unless the newer candidate version sets LockArch to false (or leaves it default).
+	LockArch        bool              `json:",omitempty"`
 	ReleaseNotes    []string          `json:",omitempty"`
 	Description     string            `json:",omitempty"`
 	License         string            `json:",omitempty"`
@@ -89,12 +92,23 @@ type PkgSpec struct {
 	PkgDependencies map[string]string `json:",omitempty"`
 	Replaces        []string
 	Conflicts       []string
+	Provides        []string
 	Install         ExecFile
 	Uninstall       ExecFile
 	Verify          ExecFile
 	Files           map[string]string `json:",omitempty"`
 	// The Display Name of the entry in "Add/Remove programs" for matching
 	ExternalProgramName string
+	// ExecutableNames contains binary executable filenames (e.g. "excel.exe" or "chrome.exe").
+	ExecutableNames []string `json:",omitempty"`
+	// InstallPath contains default target installation directory path (e.g. "C:\Program Files\Vendor").
+	InstallPath string `json:",omitempty"`
+	// Homepage contains the package's homepage URL.
+	Homepage string `json:",omitempty"`
+	// HelpURL contains the package's documentation or support URL.
+	HelpURL string `json:",omitempty"`
+	// Bugtracker contains the package's bug tracker or issue reporting URL.
+	Bugtracker string `json:",omitempty"`
 }
 
 func (ps PkgSpec) String() string {
@@ -164,13 +178,12 @@ func fixVer(ver string) string {
 	}
 	out := []string{"0", "0", "0"}
 	nums := strings.SplitN(ver, ".", 3)
-	offset := len(out) - len(nums)
 	for i, str := range nums {
 		trimmed := strings.TrimLeft(str, "0")
 		if trimmed == "" {
 			trimmed = "0"
 		}
-		out[i+offset] = trimmed
+		out[i] = trimmed
 	}
 	return strings.Join(out, ".") + suffix
 }
@@ -194,8 +207,7 @@ func ComparePriorityVersion(p1 priority.Value, v1 string, p2 priority.Value, v2 
 func ParseVersion(ver string) (Version, error) {
 	v := strings.SplitN(ver, "@", 2)
 	v[0] = fixVer(v[0])
-
-	sv, err := semver.Parse(v[0])
+	sv, err := semver.ParseTolerant(v[0])
 	if err != nil {
 		return Version{}, err
 	}
@@ -411,11 +423,14 @@ func (ps *PkgSpec) verify() error {
 	if filepath.IsAbs(ps.Uninstall.Path) {
 		return fmt.Errorf("%q is an absolute path, expected relative", ps.Uninstall.Path)
 	}
+	if filepath.IsAbs(ps.Verify.Path) {
+		return fmt.Errorf("%q is an absolute path, expected relative", ps.Verify.Path)
+	}
 	return nil
 }
 
 func (ps *PkgSpec) normalize() {
-	for _, str := range []*string{&ps.Install.Path, &ps.Uninstall.Path} {
+	for _, str := range []*string{&ps.Install.Path, &ps.Uninstall.Path, &ps.Verify.Path} {
 		if filepath.IsAbs(*str) {
 			continue
 		}
@@ -458,9 +473,10 @@ func UnmarshalPackageSpec(data []byte) (*PkgSpec, error) {
 // PrettyPrint writes a formatted description of the PkgSpec to w.
 // fromRepo indicates which repo the package was sourced from.
 func (ps PkgSpec) PrettyPrint(w io.Writer, fromRepo string) {
-	pkgInfo := []struct {
+	type infoField struct {
 		name, value string
-	}{
+	}
+	pkgInfo := []infoField{
 		{"Name", ps.Name},
 		{"Arch", ps.Arch},
 		{"Version", ps.Version},
@@ -469,9 +485,21 @@ func (ps PkgSpec) PrettyPrint(w io.Writer, fromRepo string) {
 		{"Owners", ps.Owners},
 		{"Source", ps.Source},
 		{"Description", ps.Description},
-		{"Dependencies", ""},
-		{"ReleaseNotes", ""},
+		{"InstallPath", ps.InstallPath},
 	}
+	if ps.Homepage != "" {
+		pkgInfo = append(pkgInfo, infoField{"Homepage", ps.Homepage})
+	}
+	if ps.HelpURL != "" {
+		pkgInfo = append(pkgInfo, infoField{"HelpURL", ps.HelpURL})
+	}
+	if ps.Bugtracker != "" {
+		pkgInfo = append(pkgInfo, infoField{"Bugtracker", ps.Bugtracker})
+	}
+	pkgInfo = append(pkgInfo,
+		infoField{"Dependencies", ""},
+		infoField{"ReleaseNotes", ""},
+	)
 	var width int
 	for _, pi := range pkgInfo {
 		if len(pi.name) > width {
@@ -489,7 +517,7 @@ func (ps PkgSpec) PrettyPrint(w io.Writer, fromRepo string) {
 			return
 		}
 		for _, line := range lines {
-			sl, _ := tablewriter.WrapString(line, 76-width)
+			sl, _ := twwarp.WrapString(line, 76-width)
 			for _, l := range sl {
 				write(label, l)
 				label = ""

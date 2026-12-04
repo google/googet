@@ -23,6 +23,7 @@ import (
 	"io/ioutil"
 	"net/http"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -79,6 +80,17 @@ func getReader(ctx context.Context, client *storage.Client, rootLoc, packageLoc,
 	}
 }
 
+// syncConcurrency bounds how many packages runSync reads at once. Reading a
+// zstd package allocates its decoder window (8 MiB for goopack output, up to
+// 128 MiB), so an unbounded scan could exhaust memory. GOMAXPROCS follows a
+// container's CPU limit, unlike NumCPU, so a capped gooserve on a large host
+// doesn't start a decoder per host core. Tests override it.
+var syncConcurrency = runtime.GOMAXPROCS(0)
+
+// openPackage opens a package for runSync. Tests replace it to observe how
+// many packages are open at once.
+var openPackage = getReader
+
 func runSync(ctx context.Context, rootLoc, packageLoc string) error {
 	logger.Info("Beginning sync run")
 
@@ -125,19 +137,25 @@ func runSync(ctx context.Context, rootLoc, packageLoc string) error {
 
 	repoContents = &repoPackages{}
 	var wg sync.WaitGroup
+	sem := make(chan struct{}, syncConcurrency)
 	for _, pkgPath := range pkgs {
 		wg.Add(1)
+		sem <- struct{}{}
 		go func(pkgPath string) {
-			defer wg.Done()
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
 
 			var r io.ReadCloser
 
-			r, err := getReader(ctx, client, rootLoc, packageLoc, pkgPath)
+			r, err := openPackage(ctx, client, rootLoc, packageLoc, pkgPath)
 			if err != nil {
 				logger.Error(err)
 				return
 			}
 			spec, err := goolib.ExtractPkgSpec(r)
+			r.Close()
 			if err != nil {
 				logger.Error(err)
 				return
@@ -145,12 +163,13 @@ func runSync(ctx context.Context, rootLoc, packageLoc string) error {
 
 			// Re-get the reader so we can get the checksum, GCS does not
 			// provide a seeker.
-			r, err = getReader(ctx, client, rootLoc, packageLoc, pkgPath)
+			r, err = openPackage(ctx, client, rootLoc, packageLoc, pkgPath)
 			if err != nil {
 				logger.Error(err)
 				return
 			}
 			chksum := goolib.Checksum(r)
+			r.Close()
 
 			repoContents.add(pkgPath, chksum, spec)
 		}(pkgPath)

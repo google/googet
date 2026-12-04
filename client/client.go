@@ -15,18 +15,21 @@ limitations under the License.
 package client
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -35,6 +38,7 @@ import (
 	"github.com/google/googet/v2/oswrap"
 	"github.com/google/googet/v2/priority"
 	"github.com/google/logger"
+	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/googleapi"
 )
@@ -119,13 +123,31 @@ type RepoMap map[string]Repo
 
 // Downloader is a wrapper around http.Client
 type Downloader struct {
+	// HTTPClient makes the Downloader's HTTP requests, including the oauth
+	// token requests for "oauth-" URLs. Requests to the GCE metadata server
+	// use the cloud.google.com/go/compute/metadata package's own client.
 	HTTPClient       *http.Client
 	UsingProxyServer bool
+	// StallTimeout is how long a response body may deliver no data, or a GCS
+	// object take to open, before the transfer is canceled. NewDownloader
+	// sets it, along with the response header timeout, to the package-level
+	// StallTimeout; zero or less falls back to StallTimeout in OpenGCS and
+	// NewStallReader.
+	StallTimeout time.Duration
+	// ReadOnlyCache makes the Downloader use the repo index cache without
+	// writing it, for runs that may not change the googet root. A fresh cache
+	// entry is used as usual. A stale, missing, empty or undecodable entry,
+	// one that can't be read because a writer is replacing it, or one that
+	// the caller isn't allowed to read, is fetched into memory and the cache
+	// is left as it was: no cache or .url file is written, and no folder is
+	// created. The zero value, false, writes the
+	// cache, as library users expect.
+	ReadOnlyCache bool
 }
 
 // NewDownloader returns a Downloader optionally using a specified proxyServer.
+// The Downloader gets its own http.Client; http.DefaultClient is not modified.
 func NewDownloader(proxyServer string) (*Downloader, error) {
-	httpClient := http.DefaultClient
 	proxy := http.ProxyFromEnvironment
 	if proxyServer != "" {
 		proxyURL, err := url.Parse(proxyServer)
@@ -134,7 +156,8 @@ func NewDownloader(proxyServer string) (*Downloader, error) {
 		}
 		proxy = http.ProxyURL(proxyURL)
 	}
-	httpClient.Transport = &http.Transport{
+	timeout := stallTimeout(0)
+	transport := &http.Transport{
 		Proxy: proxy,
 		DialContext: (&net.Dialer{
 			Timeout:   30 * time.Second,
@@ -145,8 +168,15 @@ func NewDownloader(proxyServer string) (*Downloader, error) {
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
+		// Response bodies are guarded by NewStallReader; this bounds the
+		// wait for the response headers.
+		ResponseHeaderTimeout: timeout,
 	}
-	return &Downloader{HTTPClient: httpClient, UsingProxyServer: proxyServer != ""}, nil
+	return &Downloader{
+		HTTPClient:       &http.Client{Transport: transport},
+		UsingProxyServer: proxyServer != "",
+		StallTimeout:     timeout,
+	}, nil
 }
 
 // AvailableVersions builds a RepoMap from a list of sources.
@@ -166,67 +196,143 @@ func (d *Downloader) AvailableVersions(ctx context.Context, srcs map[string]prio
 	return rm
 }
 
+// repoCacheFile returns the path in cacheDir of the cached index for repoURL.
+// An "oauth-" prefix doesn't change the name.
+func repoCacheFile(cacheDir, repoURL string) string {
+	pName := strings.TrimPrefix(repoURL, "oauth-")
+	return filepath.Join(cacheDir, fmt.Sprintf("%x.rs", sha256.Sum256([]byte(pName))))
+}
+
 // unmarshalRepoPackages gets and unmarshals a repository URL or uses the cached contents
 // if mtime is less than cacheLife.
-// Successfully unmarshalled contents will be written to a cache.
+// Successfully unmarshalled contents are written to a cache, unless
+// d.ReadOnlyCache is set; a failure to write the cache is logged and doesn't
+// fail the call.
+// A cache entry that is empty or can't be decoded, or that can't be read
+// because a writer is replacing or removing it, counts as a cache miss. With
+// d.ReadOnlyCache, the cache is only a shortcut, so an entry the caller isn't
+// allowed to read counts as a miss too.
 func (d *Downloader) unmarshalRepoPackages(ctx context.Context, p, cacheDir string, cacheLife time.Duration) ([]goolib.RepoSpec, error) {
 	pName := strings.TrimPrefix(p, "oauth-")
 
-	cf := filepath.Join(cacheDir, fmt.Sprintf("%x.rs", sha256.Sum256([]byte(pName))))
+	cf := repoCacheFile(cacheDir, p)
 
 	fi, err := oswrap.Stat(cf)
-	if err == nil && time.Since(fi.ModTime()) < cacheLife {
-		logger.Infof("Using cached repo content for %s.", pName)
-		f, err := oswrap.Open(cf)
-		if err != nil {
+	stale := err == nil && time.Since(fi.ModTime()) >= cacheLife
+	if err == nil && !stale {
+		rs, err := readCache(cf)
+		if err == nil {
+			logger.Infof("Using cached repo content for %s.", pName)
+			return rs, nil
+		}
+		if !d.isCacheMiss(err) {
 			return nil, err
 		}
-		var m []goolib.RepoSpec
-		dec := json.NewDecoder(f)
-		for dec.More() {
-			if err := dec.Decode(&m); err != nil {
-				return nil, err
-			}
-		}
-		return m, nil
-	}
-	if err != nil && !os.IsNotExist(err) {
+		logger.Infof("Ignoring cached repo content for %s: %v", pName, err)
+	} else if err != nil && !d.isCacheMiss(err) {
 		return nil, err
 	}
 	logger.Infof("Fetching repo content for %s, cache either doesn't exist or is older than %v", pName, cacheLife)
+	if d.ReadOnlyCache && stale {
+		logger.Infof("Not refreshing the stale cached repo content for %s, because the cache is read-only, as it is in every unelevated run; an elevated run refreshes it.", pName)
+	}
 
 	isGCSURL, bucket, object := goolib.SplitGCSUrl(pName)
+	var rs []goolib.RepoSpec
 	if isGCSURL {
-		return d.unmarshalRepoPackagesGCS(ctx, bucket, object, pName, cf)
+		if d.UsingProxyServer {
+			logger.Errorf("Proxy server not supported with gs:// URLs, skipping repo 'gs://%s/%s'", bucket, object)
+			var empty []goolib.RepoSpec
+			return empty, nil
+		}
+		rs, err = d.unmarshalRepoPackagesGCS(ctx, bucket, object)
+	} else {
+		rs, err = d.unmarshalRepoPackagesHTTP(ctx, p)
 	}
-	return d.unmarshalRepoPackagesHTTP(ctx, p, cf)
-}
-
-// CanResume returns true if we can resume downloading the specified url.
-func (d *Downloader) CanResume(url string) (bool, int64, error) {
-	resp, err := d.HTTPClient.Head(url)
 	if err != nil {
-		return false, 0, err
+		return nil, err
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return false, 0, err
+	if d.ReadOnlyCache {
+		return rs, nil
 	}
-	if resp.Header.Get("Accept-Ranges") == "bytes" && resp.ContentLength >= 0 {
-		return true, resp.ContentLength, nil
+	// The cache only saves a later fetch, so a failure to write it doesn't
+	// fail the fetch that already succeeded.
+	if err := writeCache(rs, p, cf); err != nil {
+		logger.Errorf("Failed to cache repo content for %s: %v", pName, err)
 	}
-	return false, 0, nil
+	return rs, nil
 }
 
-// Get gets a url using an optional proxy server, retrying once on any error.
-func (d *Downloader) Get(ctx context.Context, path string) (*http.Response, error) {
-	useOauth := strings.HasPrefix(path, "oauth-")
-	path = strings.TrimPrefix(path, "oauth-")
-	req, err := http.NewRequest(http.MethodGet, path, nil)
+// errBadCache reports a cache file that is empty or can't be decoded, for
+// example because a writer crashed or a reader raced an older, non-atomic
+// writer.
+var errBadCache = errors.New("cache file is empty or corrupt")
+
+// isCacheMiss reports whether err, from reading the cache file, means the
+// cache should be ignored and the repo fetched again: the file is missing,
+// empty or corrupt, or it is being replaced or removed by an elevated writer
+// (a transient Windows sharing error, see oswrap.IsTransientShareError).
+func isCacheMiss(err error) bool {
+	return errors.Is(err, errBadCache) || os.IsNotExist(err) || oswrap.IsTransientShareError(err)
+}
+
+// isCacheMiss is isCacheMiss, plus a permission error when d.ReadOnlyCache
+// is set: a run that can't read the cache fetches the index into memory, as
+// it does on a miss, instead of dropping the repo.
+func (d *Downloader) isCacheMiss(err error) bool {
+	return isCacheMiss(err) || (d.ReadOnlyCache && errors.Is(err, fs.ErrPermission))
+}
+
+// readCache reads and decodes the cache file cf. It reads the whole file and
+// closes it before decoding, so the handle never blocks a writer replacing the
+// cache. An empty or undecodable file gives an error wrapping errBadCache.
+func readCache(cf string) ([]goolib.RepoSpec, error) {
+	b, err := oswrap.ReadFileShared(cf)
+	if err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(b)) == 0 {
+		return nil, errBadCache
+	}
+	rs, err := decode(io.NopCloser(bytes.NewReader(b)), "application/json")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errBadCache, err)
+	}
+	return rs, nil
+}
+
+// writeCache writes rs to the cache file cf, replacing it atomically, so that
+// a concurrent reader never sees a partial file. It also writes repo to a .url
+// file next to cf; a failure there is only logged.
+func writeCache(rs []goolib.RepoSpec, repo, cf string) error {
+	j, err := json.Marshal(rs)
+	if err != nil {
+		return err
+	}
+	if err := oswrap.WriteFileAtomic(cf, j, 0644); err != nil {
+		return err
+	}
+
+	// The .url files aren't used by googet but help identify which file belongs to which repo/URL.
+	mf := fmt.Sprintf("%s.url", strings.TrimSuffix(cf, filepath.Ext(cf)))
+	if err := oswrap.WriteFileAtomic(mf, []byte(repo), 0644); err != nil {
+		logger.Errorf("Failed to write '%s': %v", mf, err)
+	}
+	return nil
+}
+
+// NewRequest returns an http.Request, adding auth headers if the URL is
+// prefixed with "oauth-".
+func (d *Downloader) NewRequest(ctx context.Context, method, url string, body io.Reader) (*http.Request, error) {
+	u, useOauth := strings.CutPrefix(url, "oauth-")
+	req, err := http.NewRequestWithContext(ctx, method, u, body)
 	if err != nil {
 		return nil, err
 	}
 	if useOauth {
+		// Fetch credentials and tokens through d.HTTPClient, so that they use
+		// the configured proxy and timeouts rather than http.DefaultClient.
+		ctx := context.WithValue(ctx, oauth2.HTTPClient, d.HTTPClient)
 		creds, err := google.FindDefaultCredentials(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("failed to obtain creds: %v", err)
@@ -237,16 +343,61 @@ func (d *Downloader) Get(ctx context.Context, path string) (*http.Response, erro
 		}
 		req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", token.AccessToken))
 	}
+	return req, nil
+}
+
+// CanResume returns true if we can resume downloading the specified url.
+func (d *Downloader) CanResume(ctx context.Context, url string) (bool, int64, error) {
+	req, err := d.NewRequest(ctx, http.MethodHead, url, nil)
+	if err != nil {
+		return false, 0, err
+	}
 	resp, err := d.HTTPClient.Do(req)
-	// We retry on any error once as this mitigates some
-	// connection issues in certain situations.
-	if err == nil {
-		return resp, nil
+	if err != nil {
+		return false, 0, err
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, 0, fmt.Errorf("HEAD request returned status: %q", resp.Status)
+	}
+	if resp.Header.Get("Accept-Ranges") == "bytes" && resp.ContentLength >= 0 {
+		return true, resp.ContentLength, nil
+	}
+	return false, 0, nil
+}
+
+// Get gets a url using an optional proxy server. It retries once on a
+// transport error, unless ctx is done or the error is a timeout; see
+// shouldRetry.
+func (d *Downloader) Get(ctx context.Context, path string) (*http.Response, error) {
+	req, err := d.NewRequest(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := d.HTTPClient.Do(req)
+	if err == nil || !shouldRetry(ctx, err) {
+		return resp, err
 	}
 	return d.HTTPClient.Do(req)
 }
 
-func (d *Downloader) unmarshalRepoPackagesHTTP(ctx context.Context, repoURL string, cf string) ([]goolib.RepoSpec, error) {
+// shouldRetry reports whether Get should retry a request that failed with
+// err. A single retry mitigates some connection issues, such as a reset or
+// an EOF on a reused connection. Timeouts are not retried, so that a server
+// that stalls before sending the response headers isn't waited on twice;
+// this also covers dial and TLS handshake timeouts. Requests whose context
+// is done are not retried either.
+func shouldRetry(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	var netErr net.Error
+	return !errors.As(err, &netErr) || !netErr.Timeout()
+}
+
+func (d *Downloader) unmarshalRepoPackagesHTTP(ctx context.Context, repoURL string) ([]goolib.RepoSpec, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	indexURL := repoURL + "/index.gz"
 	trimmedIndexURL := strings.TrimPrefix(indexURL, "oauth-")
 	ct := "application/x-gzip"
@@ -256,6 +407,7 @@ func (d *Downloader) unmarshalRepoPackagesHTTP(ctx context.Context, repoURL stri
 		return nil, err
 	}
 	if res.StatusCode != http.StatusOK {
+		res.Body.Close()
 		indexURL = repoURL + "/index"
 		trimmedIndexURL = strings.TrimPrefix(indexURL, "oauth-")
 		ct = "application/json"
@@ -265,19 +417,14 @@ func (d *Downloader) unmarshalRepoPackagesHTTP(ctx context.Context, repoURL stri
 			return nil, err
 		}
 		if res.StatusCode != http.StatusOK {
+			res.Body.Close()
 			return nil, fmt.Errorf("index GET request returned status: %q", res.Status)
 		}
 	}
-	return decode(res.Body, ct, repoURL, cf)
+	return decode(NewStallReader(res.Body, d.StallTimeout, func() { cancel(ErrStalled) }), ct)
 }
 
-func (d *Downloader) unmarshalRepoPackagesGCS(ctx context.Context, bucket, object, url, cf string) ([]goolib.RepoSpec, error) {
-	if d.UsingProxyServer {
-		logger.Errorf("Proxy server not supported with gs:// URLs, skipping repo 'gs://%s/%s'", bucket, object)
-		var empty []goolib.RepoSpec
-		return empty, nil
-	}
-
+func (d *Downloader) unmarshalRepoPackagesGCS(ctx context.Context, bucket, object string) ([]goolib.RepoSpec, error) {
 	client, err := storage.NewClient(ctx)
 	if err != nil {
 		return nil, err
@@ -290,25 +437,35 @@ func (d *Downloader) unmarshalRepoPackagesGCS(ctx context.Context, bucket, objec
 
 	indexPath := object + "index.gz"
 	logger.Infof("Fetching 'gs://%s/%s", bucket, indexPath)
-	if r, err := bkt.Object(indexPath).NewReader(ctx); err == nil {
-		return decode(r, "application/x-gzip", url, cf)
+	r, _, err := d.OpenGCS(ctx, bkt.Object(indexPath))
+	if err == nil {
+		return decode(r, "application/x-gzip")
 	}
 
-	if gErr, ok := err.(*googleapi.Error); ok && gErr.Code != http.StatusNotFound {
+	if !IsGCSNotFound(err) {
 		return nil, err
 	}
 
 	logger.Info("Failed to read gzipped index, trying plain JSON.")
 	indexPath = object + "index"
-	r, err := bkt.Object(indexPath).NewReader(ctx)
+	r, _, err = d.OpenGCS(ctx, bkt.Object(indexPath))
 	if err != nil {
 		return nil, err
 	}
 
-	return decode(r, "application/json", url, cf)
+	return decode(r, "application/json")
 }
 
-func decode(index io.ReadCloser, ct, url, cf string) ([]goolib.RepoSpec, error) {
+// IsGCSNotFound reports whether err means that a Google Cloud Storage object
+// does not exist.
+func IsGCSNotFound(err error) bool {
+	var gErr *googleapi.Error
+	return errors.Is(err, storage.ErrObjectNotExist) || (errors.As(err, &gErr) && gErr.Code == http.StatusNotFound)
+}
+
+// decode decodes the repo index read from index, whose content type is ct, and
+// closes index. It writes nothing.
+func decode(index io.ReadCloser, ct string) ([]goolib.RepoSpec, error) {
 	defer index.Close()
 
 	var dec *json.Decoder
@@ -326,32 +483,18 @@ func decode(index io.ReadCloser, ct, url, cf string) ([]goolib.RepoSpec, error) 
 	}
 
 	var m []goolib.RepoSpec
-	for dec.More() {
-		if err := dec.Decode(&m); err != nil {
+	// Decode until io.EOF rather than looping on dec.More, which reports false
+	// on a read error and so would let a stalled or truncated index be cached.
+	for {
+		err := dec.Decode(&m)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
 			return nil, err
 		}
 	}
-
-	f, err := oswrap.Create(cf)
-	if err != nil {
-		return nil, err
-	}
-	j, err := json.Marshal(m)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := f.Write(j); err != nil {
-		return nil, err
-	}
-
-	// The .url files aren't used by googet but help developers and the
-	// curious figure out which file belongs to which repo/URL.
-	mf := fmt.Sprintf("%s.url", strings.TrimSuffix(cf, filepath.Ext(cf)))
-	if err = ioutil.WriteFile(mf, []byte(url), 0644); err != nil {
-		logger.Errorf("Failed to write '%s': %v", mf, err)
-	}
-
-	return m, f.Close()
+	return m, nil
 }
 
 // FindRepoSpec returns the RepoSpec in repo whose PackageSpec matches pi.
@@ -365,103 +508,162 @@ func FindRepoSpec(pi goolib.PackageInfo, repo Repo) (goolib.RepoSpec, error) {
 	return goolib.RepoSpec{}, fmt.Errorf("no match found for package %s.%s.%s in repo", pi.Name, pi.Arch, pi.Ver)
 }
 
-// latest returns the version and repo having the greatest (priority, version) from the set of
+// latest returns the package spec and repo having the greatest (priority, version) from the set of
 // package specs in psm.
-func latest(psm map[string][]*goolib.PkgSpec, rm RepoMap) (string, string) {
-	var ver, repo string
+func latest(psm map[string][]*goolib.PkgSpec, rm RepoMap) (*goolib.PkgSpec, string) {
+	var bestPkg *goolib.PkgSpec
+	var repoURL string
 	var pri priority.Value
-	for r, pl := range psm {
+	for u, pl := range psm {
 		for _, pkg := range pl {
-			q := rm[r].Priority
+			q := rm[u].Priority
 			c := 1
-			if ver != "" {
+			if bestPkg != nil {
 				var err error
-				if c, err = goolib.ComparePriorityVersion(q, pkg.Version, pri, ver); err != nil {
-					logger.Errorf("compare of %s to %s failed with error: %v", pkg.Version, ver, err)
+				if c, err = goolib.ComparePriorityVersion(q, pkg.Version, pri, bestPkg.Version); err != nil {
+					logger.Errorf("compare of %s to %s failed with error: %v", pkg.Version, bestPkg.Version, err)
 					continue
 				}
 			}
 			if c == 1 {
-				repo = r
-				ver = pkg.Version
+				repoURL = u
+				bestPkg = pkg
 				pri = q
 			}
 		}
 	}
-	return ver, repo
+	return bestPkg, repoURL
 }
 
 // FindRepoLatest returns the latest version of a package along with its repo and arch.
-// The archs are searched in order; if a matching package is found for any arch, it is
-// returned immediately even if a later arch might have a later version.
-func FindRepoLatest(pi goolib.PackageInfo, rm RepoMap, archs []string) (string, string, string, error) {
-	psm := make(map[string][]*goolib.PkgSpec)
+// It checks both direct name matches and "Provides" entries.
+// The search order is:
+// 1. Repo Priority (High > Low)
+// 2. Version (New > Old)
+// 3. Architecture Preference (as defined by archs slice order)
+func FindRepoLatest(pi goolib.PackageInfo, rm RepoMap, archs []string, installedArch string, isLocked bool) (*goolib.PkgSpec, string, string, error) {
 	name := pi.Name
 	if pi.Arch != "" {
 		archs = []string{pi.Arch}
 		name = fmt.Sprintf("%s.%s", pi.Name, pi.Arch)
 	}
-	for _, a := range archs {
-		for r, repo := range rm {
-			for _, p := range repo.Packages {
-				if p.PackageSpec.Name == pi.Name && p.PackageSpec.Arch == a {
-					psm[r] = append(psm[r], p.PackageSpec)
+
+	archPref := make(map[string]int)
+	for i, a := range archs {
+		archPref[a] = i
+	}
+
+	type candidate struct {
+		spec     *goolib.PkgSpec
+		repo     string
+		priority priority.Value
+	}
+	var directCandidates []candidate
+	var providesCandidates []candidate
+
+	for u, r := range rm {
+		for _, p := range r.Packages {
+			ps := p.PackageSpec
+
+			if _, ok := archPref[ps.Arch]; !ok {
+				continue
+			}
+
+			if ps.Name == pi.Name {
+				if satisfiesVersion(ps.Version, pi.Ver) {
+					directCandidates = append(directCandidates, candidate{ps, u, r.Priority})
+				}
+				continue
+			}
+
+			for _, prov := range ps.Provides {
+				if SatisfiesProvider(prov, pi.Name, pi.Ver) {
+					providesCandidates = append(providesCandidates, candidate{ps, u, r.Priority})
+					break
 				}
 			}
 		}
-		if len(psm) != 0 {
-			v, r := latest(psm, rm)
-			return v, r, a, nil
+	}
+
+	cmpFunc := func(a, b candidate) int {
+		c, err := goolib.ComparePriorityVersion(a.priority, a.spec.Version, b.priority, b.spec.Version)
+		if err != nil {
+			logger.Errorf("Error comparing priority/version: %v", err)
+			return 0
+		}
+		if c != 0 {
+			return -c // reverse for descending order
+		}
+		if archPref[a.spec.Arch] < archPref[b.spec.Arch] {
+			return -1
+		}
+		if archPref[a.spec.Arch] > archPref[b.spec.Arch] {
+			return 1
+		}
+		return 0
+	}
+
+	bestCandidate := func(list []candidate) (*goolib.PkgSpec, string, string, error) {
+		if len(list) == 0 {
+			return nil, "", "", fmt.Errorf("no package found")
+		}
+		slices.SortFunc(list, cmpFunc)
+		for _, cand := range list {
+			if isLocked && cand.spec.Arch != installedArch && cand.spec.LockArch {
+				continue // Ignore this candidate
+			}
+			return cand.spec, cand.repo, cand.spec.Arch, nil
+		}
+		return nil, "", "", fmt.Errorf("no package found satisfying lock conditions")
+	}
+
+	for _, cands := range [][]candidate{directCandidates, providesCandidates} {
+		if len(cands) == 0 {
+			continue
+		}
+		spec, repo, arch, err := bestCandidate(cands)
+		if err == nil {
+			return spec, repo, arch, nil
 		}
 	}
-	return "", "", "", fmt.Errorf("no versions of package %s found in any repo", name)
+
+	return nil, "", "", fmt.Errorf("no package found satisfying %s in any repo", name)
+}
+
+func satisfiesVersion(pkgVer, reqVer string) bool {
+	if reqVer == "" || pkgVer == "" {
+		return true
+	}
+	c, err := goolib.Compare(pkgVer, reqVer)
+	if err != nil {
+		logger.Errorf("Error comparing versions %s vs %s: %v", pkgVer, reqVer, err)
+		return false
+	}
+	return c >= 0
+}
+
+// SatisfiesProvider checks if a provider string satisfies a requirement.
+func SatisfiesProvider(prov, reqName, reqVer string) bool {
+	pName, pVer, _ := strings.Cut(prov, "=")
+
+	return pName == reqName && satisfiesVersion(pVer, reqVer)
 }
 
 // WhatRepo returns what repo a package is in.
 // Name, Arch, and Ver fields of PackageInfo must be provided.
 func WhatRepo(pi goolib.PackageInfo, rm RepoMap) (string, error) {
-	for r, repo := range rm {
-		for _, p := range repo.Packages {
+	for u, r := range rm {
+		for _, p := range r.Packages {
 			if p.PackageSpec.Name == pi.Name && p.PackageSpec.Arch == pi.Arch && p.PackageSpec.Version == pi.Ver {
-				return r, nil
+				return u, nil
 			}
 		}
 	}
 	return "", fmt.Errorf("package %s %s version %s not found in any repo", pi.Arch, pi.Name, pi.Ver)
 }
 
-// RemoveOrRename attempts to remove a file or directory. If it fails
-// and it's a file, attempt to rename it into a temp file on windows so
-// that it can be effectively overridden returning the name of the temp file.
+// RemoveOrRename calls oswrap.RemoveOrPark with os.TempDir() as the park
+// directory; see oswrap.RemoveOrPark.
 func RemoveOrRename(filename string) (string, error) {
-	rmErr := oswrap.Remove(filename)
-	if rmErr == nil || os.IsNotExist(rmErr) {
-		return "", nil
-	}
-	fi, err := oswrap.Stat(filename)
-	if err != nil {
-		return "", err
-	}
-	if fi.IsDir() {
-		return "", rmErr
-	}
-
-	tmpDir := os.TempDir()
-	if filepath.VolumeName(tmpDir) != filepath.VolumeName(filename) {
-		tmpDir = filepath.Dir(filename)
-	}
-
-	tmpFile, err := ioutil.TempFile(tmpDir, filepath.Base(filename)+".old")
-	if err != nil {
-		return "", err
-	}
-	newName := tmpFile.Name()
-	tmpFile.Close()
-	if err := oswrap.Remove(newName); err != nil {
-		return "", err
-	}
-	if err := oswrap.Rename(filename, newName); err != nil {
-		return "", err
-	}
-	return newName, oswrap.RemoveOnReboot(newName)
+	return oswrap.RemoveOrPark(filename, os.TempDir())
 }
