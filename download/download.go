@@ -60,14 +60,14 @@ func Package(ctx context.Context, pkgURL, dst, chksum string, downloader *client
 		if !isGCSURL {
 			return packageHTTP(ctx, pkgURL, dst, chksum, downloader)
 		}
-		if err := oswrap.RemoveAll(dst); err != nil {
+		if err := removeFile(dst); err != nil {
 			return err
 		}
 		return packageGCS(ctx, bucket, object, dst, chksum, downloader)
 	}
 	for attempt := 1; ; attempt++ {
 		err := try()
-		if err == nil || ctx.Err() != nil || attempt == maxAttempts || IsPermanent(err) {
+		if err == nil || ctx.Err() != nil || attempt == maxAttempts || IsPermanent(err) || errors.Is(err, errNotRegularFile) {
 			return err
 		}
 		d := retryDelay(attempt)
@@ -240,8 +240,8 @@ func packageHTTP(ctx context.Context, url, dst, chksum string, downloader *clien
 	bar.Finish()
 	// Verify the checksum of the fully downloaded file.
 	if sum := hex.EncodeToString(hash.Sum(nil)); sum != chksum {
-		f.Close()         // Windows cannot delete an open file.
-		os.RemoveAll(dst) // delete the bad file
+		f.Close()       // Windows cannot delete an open file.
+		removeFile(dst) // delete the bad file
 		return fmt.Errorf("checksum doesn't match: got %s, want %s", sum, chksum)
 	}
 	logger.Infof("Successfully downloaded %s bytes", humanize.IBytes(uint64(n)))
@@ -330,6 +330,44 @@ func download(r io.Reader, size int64, dst, chksum string) (err error) {
 	}
 
 	logger.Infof("Successfully downloaded %s", humanize.IBytes(uint64(b)))
+	return nil
+}
+
+// errNotRegularFile is returned when a download destination exists but is not
+// a regular file, so it is left in place rather than replaced.
+var errNotRegularFile = errors.New("not a regular file")
+
+// checkReplaceable reports whether a download may replace dst. It returns nil
+// when dst is missing or is a regular file. When dst is a directory, symlink or
+// anything else other than a regular file, it returns an error wrapping
+// errNotRegularFile. Any other error from Lstat is returned as is.
+func checkReplaceable(dst string) error {
+	fi, err := oswrap.Lstat(dst)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("not replacing download destination %s: %w", dst, errNotRegularFile)
+	}
+	return nil
+}
+
+// removeFile removes dst so a download can replace it. A missing dst is not an
+// error. A dst that checkReplaceable refuses is left in place and its error is
+// returned, so a mistaken destination is never deleted.
+func removeFile(dst string) error {
+	if err := checkReplaceable(dst); err != nil {
+		if errors.Is(err, errNotRegularFile) {
+			logger.Errorf("Refusing to remove %s: it isn't a regular file", dst)
+		}
+		return err
+	}
+	if err := oswrap.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	return nil
 }
 
