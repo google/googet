@@ -40,7 +40,8 @@ import (
 // but exit at once with code 0 or 3, and "exit-stubborn" does what "stubborn"
 // does but exits at once with code 0; "sleep", "sleep-stubborn" and
 // "sleep-hup" are the grandchild; "true" exits at once; "spin" uses CPU
-// without output for spinFor and exits; "breakaway" is Windows-only (see
+// without output for spinFor and exits; "breakaway", "dialog",
+// "hidden-helper-window" and "hidden-modal-dialog" are Windows-only (see
 // platformHelper).
 const helperEnv = "GOOLIB_TEST_HELPER"
 
