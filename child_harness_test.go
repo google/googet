@@ -284,6 +284,7 @@ func runChild() int {
 					Failures: []string{db + " has an untrusted owner"},
 				}, nil
 			}
+			return system.EntryReport{}, nil
 		case "post-err":
 			if phase == "post-lock" {
 				return system.EntryReport{}, errors.New("injected post-lock checkEntries error")
@@ -308,9 +309,9 @@ func runChild() int {
 		return system.ObtainLock(lockFile, maxAge)
 	}
 	origRotateLogFile := rotateLogFile
-	rotateLogFile = func(logPath string, ls int64) error {
+	rotateLogFile = func(logPath string, maxSize int64, keep int) error {
 		appendTrace("rotateLog")
-		return origRotateLogFile(logPath, ls)
+		return origRotateLogFile(logPath, maxSize, keep)
 	}
 	origCreateDB := createDB
 	createDB = func(dbFile string) error {
