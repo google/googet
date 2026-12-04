@@ -607,3 +607,268 @@ func TestWatchStateStep(t *testing.T) {
 		})
 	}
 }
+
+func TestAddActivity(t *testing.T) {
+	errA, errB := errors.New("a failed"), errors.New("b failed")
+	counters := func(cpu, io uint64, err error) func() (uint64, uint64, error) {
+		return func() (uint64, uint64, error) { return cpu, io, err }
+	}
+	for _, tt := range []struct {
+		name            string
+		a, b            func() (uint64, uint64, error)
+		wantCPU, wantIO uint64
+		wantErrs        []error
+	}{
+		{name: "sum", a: counters(1, 2, nil), b: counters(10, 20, nil), wantCPU: 11, wantIO: 22},
+		{name: "a fails", a: counters(0, 0, errA), b: counters(10, 20, nil), wantCPU: 10, wantIO: 20, wantErrs: []error{errA}},
+		{name: "b fails", a: counters(1, 2, nil), b: counters(0, 0, errB), wantCPU: 1, wantIO: 2, wantErrs: []error{errB}},
+		{name: "both fail", a: counters(0, 0, errA), b: counters(0, 0, errB), wantErrs: []error{errA, errB}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cpu, io, err := addActivity(tt.a, tt.b)()
+			if cpu != tt.wantCPU || io != tt.wantIO {
+				t.Errorf("addActivity()() = %d, %d, want %d, %d", cpu, io, tt.wantCPU, tt.wantIO)
+			}
+			if (err != nil) != (len(tt.wantErrs) > 0) {
+				t.Errorf("addActivity()() error = %v, want errors %v", err, tt.wantErrs)
+			}
+			for _, want := range tt.wantErrs {
+				if !errors.Is(err, want) {
+					t.Errorf("addActivity()() error = %v, want it to wrap %v", err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestWalkServiceTree(t *testing.T) {
+	// 1 (created 100) started 2 (200), which started 3 (300) and 4 (200);
+	// a reused PID makes 4 the parent of 2 with equal creation times, closing
+	// a cycle. 1 also appears as the stale Toolhelp parent of 7 (created 50,
+	// older than 1), whose child 8 (created 600) must not be reached through 7.
+	// 5 (created 100) and its child 6 (created 150) form a second tree; 9 is
+	// unreadable (ok=false) so its child 10 is not reached. 11 has a service
+	// name but not a service image, so neither it nor its child 12 counts
+	// unless reached from a root. 13 and 18 were created after the snapshot,
+	// so neither they nor child 14 count. 15 and 17 fail image lookup, so
+	// neither they nor child 16 count and only one warning is logged.
+	const root = `C:\Windows\System32\msiexec.exe`
+	errDenied := errors.New("access denied")
+	procs := map[uint32]procSample{
+		1:  {created: 100, cpu: 1, io: 10, ok: true, image: root},
+		2:  {created: 200, cpu: 2, io: 20, ok: true},
+		3:  {created: 300, cpu: 4, io: 40, ok: true},
+		4:  {created: 200, cpu: 8, io: 80, ok: true},
+		5:  {created: 100, cpu: 16, io: 160, ok: true, image: root},
+		6:  {created: 150, cpu: 32, io: 320, ok: true},
+		7:  {created: 50, cpu: 64, io: 640, ok: true, image: root},
+		8:  {created: 600, cpu: 128, io: 1280, ok: true},
+		9:  {ok: false, image: root},
+		10: {created: 500, cpu: 256, io: 2560, ok: true},
+		11: {created: 100, cpu: 512, io: 5120, ok: true, image: `C:\Temp\msiexec.exe`},
+		12: {created: 200, cpu: 1024, io: 10240, ok: true},
+		13: {created: 2000, cpu: 2048, io: 20480, ok: true, image: root},
+		14: {created: 2100, cpu: 4096, io: 40960, ok: true},
+		15: {ok: false, imageErr: errDenied},
+		16: {created: 200, cpu: 8192, io: 81920, ok: true},
+		17: {created: 100, cpu: 16384, io: 163840, ok: true, imageErr: errDenied},
+		18: {created: 2000, ok: true, imageErr: errDenied},
+	}
+	children := map[uint32][]uint32{
+		1:  {2, 7},
+		2:  {3, 4},
+		4:  {2},
+		5:  {6, 7},
+		7:  {8},
+		9:  {10},
+		11: {12},
+		13: {14},
+		15: {16},
+	}
+	for _, tt := range []struct {
+		name            string
+		candidates      []uint32
+		self            uint32
+		taken           uint64
+		wantCPU, wantIO uint64
+		wantWarns       int
+		notInspected    []uint32
+	}{
+		{
+			name:         "tree with cycle and stale older child",
+			candidates:   []uint32{1},
+			self:         99,
+			wantCPU:      1 + 2 + 4 + 8,
+			wantIO:       (10 + 1) + (20 + 1) + (40 + 1) + (80 + 1),
+			notInspected: []uint32{8},
+		},
+		{
+			name:       "older child still counted when also a root",
+			candidates: []uint32{7, 1},
+			self:       99,
+			wantCPU:    1 + 2 + 4 + 8 + 64 + 128,
+			wantIO:     (10 + 1) + (20 + 1) + (40 + 1) + (80 + 1) + (640 + 1) + (1280 + 1),
+		},
+		{
+			name:         "self excluded as root and child",
+			candidates:   []uint32{1, 5},
+			self:         2,
+			wantCPU:      1 + 16 + 32,
+			wantIO:       (10 + 1) + (160 + 1) + (320 + 1),
+			notInspected: []uint32{3, 4},
+		},
+		{
+			name:         "self as root excluded",
+			candidates:   []uint32{5},
+			self:         5,
+			wantCPU:      0,
+			wantIO:       0,
+			notInspected: []uint32{6},
+		},
+		{
+			name:         "unreadable parent skips subtree",
+			candidates:   []uint32{9},
+			self:         99,
+			wantCPU:      0,
+			wantIO:       0,
+			notInspected: []uint32{10},
+		},
+		{
+			name:         "candidate with another image is not a root",
+			candidates:   []uint32{11},
+			self:         99,
+			notInspected: []uint32{12},
+		},
+		{
+			// 3 is a candidate but not a root, yet descends from 1. Candidates
+			// are popped last first, so 1 reaches 3 before 3 is tried as a
+			// root.
+			name:       "rejected candidate counted as a descendant",
+			candidates: []uint32{3, 1},
+			self:       99,
+			wantCPU:    1 + 2 + 4 + 8,
+			wantIO:     (10 + 1) + (20 + 1) + (40 + 1) + (80 + 1),
+		},
+		{
+			// Here 3 is rejected as a root before 1 reaches it.
+			name:       "candidate rejected before it is reached as a descendant",
+			candidates: []uint32{1, 3},
+			self:       99,
+			wantCPU:    1 + 2 + 4 + 8,
+			wantIO:     (10 + 1) + (20 + 1) + (40 + 1) + (80 + 1),
+		},
+		{
+			name:         "root created after the snapshot",
+			candidates:   []uint32{13, 18},
+			self:         99,
+			notInspected: []uint32{14},
+		},
+		{
+			name:         "unreadable candidate image skips subtree and warns once",
+			candidates:   []uint32{15, 17},
+			self:         99,
+			wantWarns:    1,
+			notInspected: []uint32{16},
+		},
+		{
+			name:       "descendant created after the snapshot",
+			candidates: []uint32{1},
+			self:       99,
+			taken:      250,
+			wantCPU:    1 + 2 + 8,
+			wantIO:     (10 + 1) + (20 + 1) + (80 + 1),
+		},
+		{
+			name: "no roots",
+			self: 99,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.taken == 0 {
+				tt.taken = 1000
+			}
+			seen := map[uint32]bool{}
+			inspect := func(pid uint32) procSample {
+				if seen[pid] {
+					t.Errorf("walkServiceTree() inspected PID %d more than once", pid)
+				}
+				seen[pid] = true
+				return procs[pid]
+			}
+			warns := 0
+			match := serviceRootMatcher("setup.exe", `C:\Windows`, serviceImages, onceWarn(func(string, ...any) { warns++ }))
+			isRoot := func(pid uint32, s procSample) bool {
+				if s != procs[pid] {
+					t.Errorf("isRoot(%d, %+v) got another sample than inspect returned, %+v", pid, s, procs[pid])
+				}
+				return match(pid, s)
+			}
+			gotCPU, gotIO := walkServiceTree(tt.candidates, children, tt.self, tt.taken, inspect, isRoot)
+			if gotCPU != tt.wantCPU || gotIO != tt.wantIO {
+				t.Errorf("walkServiceTree(%v, self=%d) = %d, %d, want %d, %d",
+					tt.candidates, tt.self, gotCPU, gotIO, tt.wantCPU, tt.wantIO)
+			}
+			if warns != tt.wantWarns {
+				t.Errorf("walkServiceTree(%v) warnings = %d, want %d", tt.candidates, warns, tt.wantWarns)
+			}
+			if seen[tt.self] {
+				t.Errorf("walkServiceTree() inspected self PID %d", tt.self)
+			}
+			for _, pid := range tt.notInspected {
+				if seen[pid] {
+					t.Errorf("walkServiceTree() inspected unreachable PID %d", pid)
+				}
+			}
+		})
+	}
+}
+
+func TestIsServiceImage(t *testing.T) {
+	const windir = `C:\Windows`
+	for _, tt := range []struct {
+		image, windir string
+		want          bool
+	}{
+		{`C:\Windows\System32\msiexec.exe`, windir, true},
+		{`C:\Windows\SysWOW64\msiexec.exe`, windir, true},
+		{`C:\Windows\SysArm32\msiexec.exe`, windir, true},
+		{`c:\windows\system32\MSIEXEC.EXE`, windir, true},
+		{`\\?\C:\Windows\System32\msiexec.exe`, windir, true},
+		{`\\?\c:\windows\syswow64\MSIEXEC.EXE`, windir, true},
+		{`C:\Windows\System32\msiexec.exe`, `C:\Windows\`, true},
+		{`C:\Windows\servicing\TrustedInstaller.exe`, windir, true},
+		{`C:\Windows\WinSxS\amd64_microsoft-windows-servicingstack_31bf3856ad364e35_10.0.26100.1_none_0\TiWorker.exe`, windir, true},
+		{`D:\WINNT\System32\msiexec.exe`, `D:\WINNT`, true},
+		// Subdirectories and other directories do not count.
+		{`C:\Windows\System32\spool\drivers\color\msiexec.exe`, windir, false},
+		{`C:\Windows\System32_extra\msiexec.exe`, windir, false},
+		{`C:\Windows\Temp\msiexec.exe`, windir, false},
+		{`C:\Windows\msiexec.exe`, windir, false},
+		{`C:\Users\user\AppData\Local\Temp\msiexec.exe`, windir, false},
+		{`C:\WindowsApps\System32\msiexec.exe`, windir, false},
+		{`C:\Windows_System32\msiexec.exe`, windir, false},
+		{`C:\WindowsSystem32\msiexec.exe`, windir, false},
+		{`C:\Windowsservicing\TrustedInstaller.exe`, windir, false},
+		{`C:\WindowsWinSxS\amd64_component\TiWorker.exe`, windir, false},
+		{`C:\Windows\System32\..\Temp\msiexec.exe`, windir, false},
+		{`C:\Windows\System32\TrustedInstaller.exe`, windir, false},
+		{`C:\Windows\servicing\msiexec.exe`, windir, false},
+		{`C:\Windows\servicing\sub\TrustedInstaller.exe`, windir, false},
+		{`C:\Windows\servicing2\TrustedInstaller.exe`, windir, false},
+		{`C:\Windows\WinSxS\TiWorker.exe`, windir, false},
+		{`C:\Windows\WinSxS\.\TiWorker.exe`, windir, false},
+		{`C:\Windows\WinSxS\a\b\TiWorker.exe`, windir, false},
+		{`C:\Windows\WinSxS2\a\TiWorker.exe`, windir, false},
+		{`D:\Windows\System32\msiexec.exe`, windir, false},
+		{`C:\Windows\System32\other.exe`, windir, false},
+		{`C:\Windows\System32\msiexec.exe.exe`, windir, false},
+		{`System32\msiexec.exe`, windir, false},
+		{`\\?\`, windir, false},
+		{"", windir, false},
+		{`C:\Windows\System32\msiexec.exe`, "", false},
+	} {
+		if got := isServiceImage(serviceImages, tt.image, tt.windir); got != tt.want {
+			t.Errorf("isServiceImage(%q, %q) = %v, want %v", tt.image, tt.windir, got, tt.want)
+		}
+	}
+}
