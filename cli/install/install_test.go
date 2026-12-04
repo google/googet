@@ -543,7 +543,9 @@ func TestInstallReinstallNoOpKeepsDB(t *testing.T) {
 // TestInstallConfirmedReinstallWritesDB checks that a confirmed install
 // -reinstall that completes writes the database.
 func TestInstallConfirmedReinstallWritesDB(t *testing.T) {
-	settings.Initialize(t.TempDir(), false)
+	if err := settings.Initialize(t.TempDir(), false); err != nil {
+		t.Fatalf("settings.Initialize: %v", err)
+	}
 	dbFile := settings.DBFile()
 	db, err := googetdb.NewDB(dbFile)
 	if err != nil {
