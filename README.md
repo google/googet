@@ -96,6 +96,16 @@ work carries on; use `enforce` only for installers that avoid it. goopack build
 steps on Windows also run with these defaults and have no setting for them, so
 they can log the same `monitor` warnings.
 
+Any standard Windows dialog (window class `#32770`, which some progress windows
+also use) or owned window with a modal frame counts as a dialog.
+`enforce` does not kill a command while it shows a dialog a user can answer,
+including on a locked console or a disconnected RDP session; it logs the dialog
+and warns about the inactivity instead. A command that shows a dialog nobody
+can answer, as when googet runs as a service, and does no I/O, writes no output
+and starts no processes for `inactivitytimeout` is handled the same way as
+inactivity, even if it uses CPU time. `monitor` also logs when such a dialog
+goes away or the command does I/O again.
+
 ## Repo file
 
 GooGet has the ability to use a repo file to change some repo specific settings.
