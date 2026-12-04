@@ -442,8 +442,7 @@ func (d *Downloader) unmarshalRepoPackagesGCS(ctx context.Context, bucket, objec
 		return decode(r, "application/x-gzip")
 	}
 
-	var gErr *googleapi.Error
-	if !errors.Is(err, storage.ErrObjectNotExist) && (!errors.As(err, &gErr) || gErr.Code != http.StatusNotFound) {
+	if !IsGCSNotFound(err) {
 		return nil, err
 	}
 
@@ -455,6 +454,13 @@ func (d *Downloader) unmarshalRepoPackagesGCS(ctx context.Context, bucket, objec
 	}
 
 	return decode(r, "application/json")
+}
+
+// IsGCSNotFound reports whether err means that a Google Cloud Storage object
+// does not exist.
+func IsGCSNotFound(err error) bool {
+	var gErr *googleapi.Error
+	return errors.Is(err, storage.ErrObjectNotExist) || (errors.As(err, &gErr) && gErr.Code == http.StatusNotFound)
 }
 
 // decode decodes the repo index read from index, whose content type is ct, and
