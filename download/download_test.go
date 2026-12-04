@@ -796,6 +796,36 @@ func TestIsPermanent(t *testing.T) {
 	}
 }
 
+func TestIsAuthFailure(t *testing.T) {
+	status := func(code int) error {
+		return &statusError{url: "http://example.com/pkg.goo", code: code, status: fmt.Sprintf("%d %s", code, http.StatusText(code))}
+	}
+	for _, tc := range []struct {
+		desc string
+		err  error
+		want bool
+	}{
+		{"401", status(http.StatusUnauthorized), true},
+		{"403", status(http.StatusForbidden), true},
+		{"407", status(http.StatusProxyAuthRequired), true},
+		{"wrapped 407", fmt.Errorf("attempt: %w", status(http.StatusProxyAuthRequired)), true},
+		{"googleapi 401", &googleapi.Error{Code: http.StatusUnauthorized}, true},
+		{"googleapi 403", &googleapi.Error{Code: http.StatusForbidden}, true},
+		{"googleapi 407", &googleapi.Error{Code: http.StatusProxyAuthRequired}, true},
+		{"404", status(http.StatusNotFound), false},
+		{"410", status(http.StatusGone), false},
+		{"googleapi 404", &googleapi.Error{Code: http.StatusNotFound}, false},
+		{"other", errors.New("other"), false},
+		{"nil", nil, false},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			if got := IsAuthFailure(tc.err); got != tc.want {
+				t.Errorf("IsAuthFailure(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestPackageRetriesByStatus checks that Package stops after one attempt on a
 // permanent GET status and retries the rest up to maxAttempts.
 func TestPackageRetriesByStatus(t *testing.T) {
@@ -1085,6 +1115,9 @@ func TestExtractPkg(t *testing.T) {
 	if err != nil {
 		t.Fatalf("error running ExtractPkg: %v", err)
 	}
+	if want := ExtractDir(tempFile); dst != want {
+		t.Errorf("ExtractPkg(%q) extracted to %q, want ExtractDir's %q", tempFile, dst, want)
+	}
 
 	cts, err := os.ReadFile(filepath.Join(dst, filepath.Clean(name)))
 	if err != nil {
@@ -1258,5 +1291,22 @@ func TestRemoveFile(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); err != nil {
 		t.Errorf("removeFile(directory) removed it: %v", err)
+	}
+}
+
+func TestExtractDir(t *testing.T) {
+	dir := filepath.Join("cache", "dir.d")
+	for _, tc := range []struct {
+		src, want string
+	}{
+		{filepath.Join(dir, "foo.noarch.1.0.0@1.goo"), filepath.Join(dir, "foo.noarch.1.0.0@1")},
+		{filepath.Join(dir, "test.pkg"), filepath.Join(dir, "test")},
+		// With no extension, the directory is the package path itself.
+		{filepath.Join(dir, "foo"), filepath.Join(dir, "foo")},
+		{"", ""},
+	} {
+		if got := ExtractDir(tc.src); got != tc.want {
+			t.Errorf("ExtractDir(%q) = %q, want %q", tc.src, got, tc.want)
+		}
 	}
 }
