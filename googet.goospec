@@ -1,8 +1,13 @@
+{{/* .github/workflows/release.yml reads the version from the next line; keep its format. */ -}}
 {{$version := "3.5.0@0" -}}
+{{/* Pass -var:arch=arm64 to goopack to build the arm64 package; any other arch fails to build. */ -}}
+{{$arch := "x86_64" -}}{{$goarch := "amd64" -}}
+{{if .arch}}{{$arch = .arch}}{{end -}}
+{{if eq $arch "arm64"}}{{$goarch = "arm64"}}{{else if ne $arch "x86_64"}}{{$goarch = "unsupported"}}{{end -}}
 {
   "name": "googet",
   "version": "{{$version}}",
-  "arch": "x86_64",
+  "arch": "{{$arch}}",
   "authors": "ajackura@google.com",
   "license": "http://www.apache.org/licenses/LICENSE-2.0",
   "description": "GooGet Package Manager",
@@ -120,8 +125,8 @@
   }],
   "build": {
     "windows":  "c:/Windows/System32/cmd.exe",
-    "windowsArgs": ["/c", "go build -ldflags=-X=main.version={{$version}} -o googet.exe"],
+    "windowsArgs": ["/c", "set GOOS=windows&& set GOARCH={{$goarch}}&& go build -ldflags=-X=main.version={{$version}} -o googet.exe"],
     "linux": "/bin/bash",
-    "linuxArgs": ["-c", "GOOS=windows go build -ldflags='-X main.version={{$version}}'"]
+    "linuxArgs": ["-c", "GOOS=windows GOARCH={{$goarch}} go build -ldflags='-X main.version={{$version}}' -o googet.exe"]
   }
 }
