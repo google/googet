@@ -12,12 +12,20 @@
 # of the binary.
 set -euo pipefail
 
-# googet ships only as googet.exe (x86_64 in googet.goospec), and Windows build
-# tags pull in extra modules (for example go-ole and wmi), so both dependency
-# walks below target windows/amd64. GOARCH also matters: some modules keep
-# per-architecture licence copies.
+# googet ships only as googet.exe, and Windows build tags pull in extra modules
+# (for example go-ole and wmi), so both dependency walks below target Windows.
+# GOARCH also matters: some modules keep per-architecture licence copies. The
+# committed THIRD_PARTY_LICENSES is for amd64 (x86_64 in googet.goospec); set
+# TARGET_GOARCH=arm64 to generate the notices for the arm64 package.
 target_goos=windows
-target_goarch=amd64
+target_goarch="${TARGET_GOARCH:-amd64}"
+case "$target_goarch" in
+  amd64 | arm64) ;;
+  *)
+    echo "TARGET_GOARCH must be amd64 or arm64, not '$target_goarch'" >&2
+    exit 2
+    ;;
+esac
 go_licenses_version=v2.0.1
 
 if [[ $# -gt 1 || "${1:-}" == -* ]]; then

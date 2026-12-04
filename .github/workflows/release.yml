@@ -1,0 +1,358 @@
+name: Release
+
+# Builds googet for Windows x64 and ARM64 and publishes a GitHub release with,
+# per architecture, the googet package (.goo) built from googet.goospec and a
+# zip of the portable googet.exe with its licence notices, plus SHA256SUMS of
+# those files. The version comes from googet.goospec; a version with a
+# pre-release suffix, such as 3.5.0-rc1, is published as a pre-release. See
+# "Release builds" in README.md.
+#
+# To add an architecture, update this description, the build and smoke-test
+# matrices, and the release job's file list and release notes here, the
+# $goarch mapping in googet.goospec, the TARGET_GOARCH check in
+# update_third_party_licenses.sh, the arch cases in goospec_test.go and
+# lic_test.go, and "Release builds" in README.md.
+
+on:
+  workflow_dispatch:
+  push:
+    tags: [ 'v*' ]
+
+permissions:
+  contents: read
+
+# Queue repeat runs for the same ref; runs for different refs build in
+# parallel, and the release job serializes publishing on its own.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      pkg_version: ${{ steps.version.outputs.pkg_version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        persist-credentials: false
+
+    - name: Read version from googet.goospec
+      id: version
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      run: |
+        # A run started by hand creates the tag, so it must run on the
+        # default branch.
+        if [[ $EVENT_NAME == workflow_dispatch && $GITHUB_REF != "refs/heads/$DEFAULT_BRANCH" ]]; then
+          echo "Start the release workflow from $DEFAULT_BRANCH, not $GITHUB_REF" >&2
+          exit 1
+        fi
+        # goospec_test.go checks googet.goospec against copies of this
+        # pattern and of the version format below; keep them in sync.
+        pkg_version=$(sed -n 's/^{{\$version := "\(.*\)" -}}$/\1/p' googet.goospec | head -n 1)
+        version=${pkg_version%@*}
+        if [[ ! $pkg_version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?@[0-9]+$ ]]; then
+          echo "Unexpected version '$pkg_version' in googet.goospec" >&2
+          exit 1
+        fi
+        tag="v$version"
+        if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "$tag" ]]; then
+          echo "Tag $GITHUB_REF_NAME does not match googet.goospec version $tag" >&2
+          exit 1
+        fi
+        # Fail early if the tag already points to another commit; the release
+        # job, which has no checkout, repeats this check before publishing.
+        refs=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$tag" "refs/tags/$tag^{}")
+        tag_sha=$(awk -v t="refs/tags/$tag^{}" '$2 == t { print $1 }' <<<"$refs")
+        if [[ -z $tag_sha ]]; then
+          tag_sha=$(awk '{ print $1 }' <<<"$refs")
+        fi
+        if [[ -n $tag_sha && $tag_sha != "$GITHUB_SHA" ]]; then
+          echo "$tag points to $tag_sha, not $GITHUB_SHA" >&2
+          exit 1
+        fi
+        prerelease=false
+        if [[ $version == *-* ]]; then
+          prerelease=true
+        fi
+        {
+          echo "version=$version"
+          echo "pkg_version=$pkg_version"
+          echo "prerelease=$prerelease"
+        } >> "$GITHUB_OUTPUT"
+
+  # The checks in go.yml, so a release is only built from a commit whose tests
+  # pass on Linux and Windows.
+  test:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/go.yml
+
+  build:
+    needs: [ version, test ]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+        - { label: x64, goarch: amd64, arch: x86_64 }
+        - { label: arm64, goarch: arm64, arch: arm64 }
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PKG_VERSION: ${{ needs.version.outputs.pkg_version }}
+      LABEL: ${{ matrix.label }}
+      TARGET_GOARCH: ${{ matrix.goarch }}
+      ARCH: ${{ matrix.arch }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        persist-credentials: false
+
+    - name: Set up Go
+      uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      with:
+        go-version: 'stable'
+        check-latest: true
+        cache: false
+
+    # The committed THIRD_PARTY_LICENSES covers windows/amd64. Some modules
+    # keep per-architecture licence copies, so regenerate the notices for the
+    # architecture being built (update_third_party_licenses.sh reads
+    # TARGET_GOARCH).
+    - name: Generate licence notices
+      run: ./update_third_party_licenses.sh
+
+    # goopack runs the build step in googet.goospec, which builds googet.exe,
+    # then packs it with install.ps1 and the licence notices.
+    - name: Build googet.exe and the googet package
+      run: |
+        mkdir -p out
+        go run goopack/goopack.go "-var:arch=$ARCH" -output_dir=out googet.goospec
+
+    - name: Check the build
+      run: |
+        go version -m googet.exe | tee buildinfo.txt
+        grep -q "GOOS=windows" buildinfo.txt
+        grep -q "GOARCH=$TARGET_GOARCH" buildinfo.txt
+        grep -q -- "-X main.version=$PKG_VERSION" buildinfo.txt
+        goo="out/googet.$ARCH.$PKG_VERSION.goo"
+        tar -tzf "$goo" | sort
+        spec=$(tar -xzOf "$goo" googet.pkgspec)
+        test "$(jq -r .Arch <<<"$spec")" = "$ARCH"
+        test "$(jq -r .Version <<<"$spec")" = "$PKG_VERSION"
+
+    - name: Stage release files
+      run: |
+        mkdir -p portable dist
+        cp googet.exe portable/
+        cp LICENSE portable/LICENSE.txt
+        cp -r THIRD_PARTY_LICENSES portable/
+        (cd portable && zip -q -r -X "../dist/googet-$VERSION-windows-$LABEL.zip" .)
+        cp "out/googet.$ARCH.$PKG_VERSION.goo" dist/
+        ls -l dist
+
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: release-${{ matrix.label }}
+        path: dist/*
+        if-no-files-found: error
+
+  # Installs each package on a fresh runner of its architecture with the
+  # googet.exe from the zip, as on a fresh machine (see README.md), then
+  # reinstalls it with the installed googet, as an upgrade does.
+  smoke-test:
+    needs: [ version, build ]
+    strategy:
+      matrix:
+        include:
+        - { label: x64, runner: windows-latest, arch: x86_64 }
+        - { label: arm64, runner: windows-11-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PKG_VERSION: ${{ needs.version.outputs.pkg_version }}
+      LABEL: ${{ matrix.label }}
+      ARCH: ${{ matrix.arch }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      with:
+        name: release-${{ matrix.label }}
+        path: dist
+
+    - name: Check the zip
+      run: |
+        Expand-Archive -LiteralPath "dist\googet-$env:VERSION-windows-$env:LABEL.zip" -DestinationPath portable
+        foreach ($name in 'googet.exe', 'LICENSE.txt', 'THIRD_PARTY_LICENSES') {
+          if (-not (Test-Path -LiteralPath (Join-Path portable $name))) { throw "$name is missing from the zip" }
+        }
+
+    - name: Install GooGet
+      run: |
+        $root = Join-Path $env:ProgramData 'GooGet'
+        if (Test-Path -LiteralPath $root) { throw "$root already exists on the runner" }
+        $goo = (Get-Item "dist\googet.$env:ARCH.$env:PKG_VERSION.goo").FullName
+        & .\portable\googet.exe -root $root -noconfirm install $goo
+        if ($LASTEXITCODE -ne 0) { throw "googet install exited with $LASTEXITCODE" }
+
+        foreach ($name in 'googet.exe', 'googet.db', 'LICENSE.txt', 'THIRD_PARTY_LICENSES') {
+          if (-not (Test-Path -LiteralPath (Join-Path $root $name))) { throw "$name is missing from $root" }
+        }
+        if ([Environment]::GetEnvironmentVariable('GooGetRoot', 'Machine') -ne $root) { throw 'GooGetRoot is not set' }
+        if (([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';') -notcontains $root) { throw "$root is not on the machine Path" }
+
+        $googet = Join-Path $root 'googet.exe'
+        $version = & $googet -version
+        Write-Host $version
+        if ($version -notlike "*$env:PKG_VERSION*") { throw "googet -version printed '$version'" }
+        $installed = (& $googet -root $root installed googet) -join "`n"
+        Write-Host $installed
+        if ($installed -notlike "*$env:PKG_VERSION*") { throw 'The googet package is not recorded as installed' }
+
+    # Reinstalling runs install.ps1 again: it must restore GooGetRoot and the
+    # machine Path, and leave an existing googet.conf alone.
+    - name: Reinstall the googet package
+      run: |
+        $root = Join-Path $env:ProgramData 'GooGet'
+        $googet = Join-Path $root 'googet.exe'
+        $conf = Join-Path $root 'googet.conf'
+        Set-Content -LiteralPath $conf -Value 'cachelife: 10m'
+        # googet only trusts files owned by Administrators, SYSTEM or
+        # TrustedInstaller; on Windows 11 a new file is owned by its creator.
+        & icacls.exe $conf /setowner '*S-1-5-32-544' /Q
+        if ($LASTEXITCODE -ne 0) { throw "icacls exited with $LASTEXITCODE" }
+        $before = (Get-FileHash -LiteralPath $conf).Hash
+        [Environment]::SetEnvironmentVariable('GooGetRoot', $null, 'Machine')
+        $path = ([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' | Where-Object { $_ -and $_ -ne $root }) -join ';'
+        [Environment]::SetEnvironmentVariable('Path', $path, 'Machine')
+
+        $goo = (Get-Item "dist\googet.$env:ARCH.$env:PKG_VERSION.goo").FullName
+        & $googet -root $root -noconfirm install -reinstall $goo
+        if ($LASTEXITCODE -ne 0) { throw "googet install -reinstall exited with $LASTEXITCODE" }
+
+        if ([Environment]::GetEnvironmentVariable('GooGetRoot', 'Machine') -ne $root) { throw 'Reinstalling did not restore GooGetRoot' }
+        if (([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';') -notcontains $root) { throw "Reinstalling did not put $root back on the machine Path" }
+        if ((Get-FileHash -LiteralPath $conf).Hash -ne $before) { throw 'Reinstalling changed googet.conf' }
+
+    # upload-artifact only takes files under the workspace.
+    - name: Collect logs
+      if: failure()
+      run: |
+        $log = Join-Path $env:ProgramData 'GooGet\googet.log'
+        if (Test-Path -LiteralPath $log) { Copy-Item -LiteralPath $log -Destination googet.log }
+
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      if: failure()
+      with:
+        name: smoke-test-logs-${{ matrix.label }}
+        path: googet.log
+        if-no-files-found: ignore
+
+  release:
+    needs: [ version, build, smoke-test ]
+    runs-on: ubuntu-latest
+    # Publish one release at a time, so a tag push and a manual run can't race
+    # to publish the same release.
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.version.outputs.version }}
+      PKG_VERSION: ${{ needs.version.outputs.pkg_version }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      with:
+        pattern: release-*
+        merge-multiple: true
+        path: dist
+
+    - name: Check the release files
+      working-directory: dist
+      run: |
+        files=(
+          "googet-$VERSION-windows-x64.zip"
+          "googet-$VERSION-windows-arm64.zip"
+          "googet.x86_64.$PKG_VERSION.goo"
+          "googet.arm64.$PKG_VERSION.goo"
+        )
+        want=$(printf '%s\n' "${files[@]}" | sort)
+        got=$(ls -1 | sort)
+        if [[ $got != "$want" ]]; then
+          printf 'Unexpected release files:\n%s\nwant:\n%s\n' "$got" "$want" >&2
+          exit 1
+        fi
+        sha256sum -- "${files[@]}" > SHA256SUMS
+        sha256sum -c SHA256SUMS
+
+    - name: Publish release
+      working-directory: dist
+      run: |
+        tag="v$VERSION"
+        # Never publish a release whose tag points to another commit, as a
+        # manual run on an older commit could. The version job runs the same
+        # check early.
+        # git ls-remote fails on any error and prints nothing for a missing
+        # tag; the peeled ^{} line, if any, is the commit of an annotated tag.
+        refs=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$tag" "refs/tags/$tag^{}")
+        tag_sha=$(awk -v t="refs/tags/$tag^{}" '$2 == t { print $1 }' <<<"$refs")
+        if [[ -z $tag_sha ]]; then
+          tag_sha=$(awk '{ print $1 }' <<<"$refs")
+        fi
+        if [[ -n $tag_sha && $tag_sha != "$GITHUB_SHA" ]]; then
+          echo "$tag points to $tag_sha, not $GITHUB_SHA; not publishing" >&2
+          exit 1
+        fi
+        # Create the release as a draft, upload its files, then publish it.
+        # A draft for this commit, left by a failed run, is completed; a draft
+        # that targets anything else is replaced, since a draft's tag only
+        # exists once it is published. A published release is never changed,
+        # so its files and checksums stay as first published.
+        files=(*.zip *.goo SHA256SUMS)
+        err="$RUNNER_TEMP/release-view.err"
+        create=true
+        if view=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,targetCommitish 2>"$err"); then
+          if [[ $(jq -r .isDraft <<<"$view") != true ]]; then
+            echo "Release $tag is already published; not replacing its files" >&2
+            exit 1
+          fi
+          target=$(jq -r .targetCommitish <<<"$view")
+          if [[ $target == "$GITHUB_SHA" ]]; then
+            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber -- "${files[@]}"
+            create=false
+          else
+            echo "Replacing the draft release $tag, which targets $target, not $GITHUB_SHA"
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes
+          fi
+        # gh release view exits 1 with "release not found" when the tag has no
+        # release or draft; any other error stops the run.
+        elif ! grep -q 'release not found' "$err"; then
+          cat "$err" >&2
+          exit 1
+        fi
+        if [[ $create == true ]]; then
+          flags=(--draft)
+          if [[ $PRERELEASE == true ]]; then
+            flags+=(--prerelease)
+          fi
+          notes="GooGet $VERSION for Windows x64 and ARM64, built from $GITHUB_SHA. See \"Release builds\" in README.md for the files."
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "GooGet $VERSION" --notes "$notes" "${flags[@]}" -- "${files[@]}"
+        fi
+        gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false

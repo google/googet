@@ -15,6 +15,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io/fs"
 	"maps"
 	"os"
@@ -22,6 +23,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -60,6 +62,9 @@ func TestThirdPartyLicensesCurrent(t *testing.T) {
 
 	outDir := filepath.Join(t.TempDir(), "THIRD_PARTY_LICENSES")
 	cmd := exec.Command("bash", "./update_third_party_licenses.sh", outDir)
+	// The committed notices are for amd64, whatever TARGET_GOARCH the caller
+	// exported to build another architecture's package.
+	cmd.Env = append(os.Environ(), "TARGET_GOARCH=amd64")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("update_third_party_licenses.sh failed: %v\n%s", err, out)
@@ -80,6 +85,63 @@ func TestThirdPartyLicensesCurrent(t *testing.T) {
 		if diff := cmp.Diff(string(want[p]), string(got[p])); diff != "" {
 			t.Errorf("THIRD_PARTY_LICENSES/%s differs from generated output (-generated +committed); run ./update_third_party_licenses.sh:\n%s", p, diff)
 		}
+	}
+}
+
+// TestUpdateThirdPartyLicensesTargetGOARCH checks that
+// update_third_party_licenses.sh accepts only the GOARCH values googet is
+// packaged for. The script runs with an empty PATH and GOPROXY=off, so it can
+// reach neither the Go toolchain nor the network.
+func TestUpdateThirdPartyLicensesTargetGOARCH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("update_third_party_licenses.sh runs in the Linux CI job")
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not available")
+	}
+	script, err := filepath.Abs("update_third_party_licenses.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(script); err != nil {
+		t.Skipf("update_third_party_licenses.sh not available: %v", err)
+	}
+	const rejected = "TARGET_GOARCH must be amd64 or arm64"
+	run := func(t *testing.T, goarch string) (string, string, error) {
+		t.Helper()
+		outDir := filepath.Join(t.TempDir(), "THIRD_PARTY_LICENSES")
+		cmd := exec.Command(bash, script, outDir)
+		cmd.Dir = t.TempDir()
+		cmd.Env = []string{"PATH=" + t.TempDir(), "GOPROXY=off", "TARGET_GOARCH=" + goarch}
+		out, err := cmd.CombinedOutput()
+		return string(out), outDir, err
+	}
+
+	for _, goarch := range []string{"x86_64", "386", "ARM64", "arm64 "} {
+		t.Run("reject "+goarch, func(t *testing.T) {
+			out, outDir, err := run(t, goarch)
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+				t.Fatalf("TARGET_GOARCH=%q: got %v, want exit status 2\n%s", goarch, err, out)
+			}
+			if want := rejected + ", not '" + goarch + "'"; !strings.Contains(out, want) {
+				t.Errorf("TARGET_GOARCH=%q: output %q does not contain %q", goarch, out, want)
+			}
+			if _, err := os.Stat(outDir); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("TARGET_GOARCH=%q: output directory exists or is unreadable: %v", goarch, err)
+			}
+		})
+	}
+	// Valid values get past the check; the run then fails without a PATH.
+	for _, goarch := range []string{"", "amd64", "arm64"} {
+		t.Run("accept "+goarch, func(t *testing.T) {
+			out, _, err := run(t, goarch)
+			var exitErr *exec.ExitError
+			if strings.Contains(out, rejected) || (errors.As(err, &exitErr) && exitErr.ExitCode() == 2) {
+				t.Errorf("TARGET_GOARCH=%q was rejected: %v\n%s", goarch, err, out)
+			}
+		})
 	}
 }
 
