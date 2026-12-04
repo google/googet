@@ -49,8 +49,10 @@ import (
 const (
 	// envVar is the environment variable which stores the googet root directory.
 	envVar = "GooGetRoot"
-	// logSize is the max allowed size of the log file.
-	logSize = 10 * 1024 * 1024
+	// logSize is the size at which the log file is rotated.
+	logSize = 25 * 1024 * 1024
+	// logKeep is the number of rotated log files to keep.
+	logKeep = 5
 )
 
 var (
@@ -76,32 +78,82 @@ var (
 	createDB       = googetdb.CreateIfMissing
 	mkdirAll       = os.MkdirAll
 	executeCommand = func(ctx context.Context) int { return int(subcommands.DefaultCommander.Execute(ctx)) }
+
+	// rotateRename is used by rotateLog so tests can simulate files that
+	// can't be moved, such as files locked on Windows.
+	rotateRename = os.Rename
 )
 
-// rotatedLogSuffix follows the log file name when rotateLog moves it aside.
+// rotatedLogSuffix follows the log file name in the name of every rotated log
+// generation.
 const rotatedLogSuffix = ".old"
 
-// rotatedLogPattern returns a filepath.Match pattern that matches the rotated
-// names of the log file named logName, such as googet.log.old* for
-// googet.log.
+// rotatedLogName returns the name of rotated log generation gen of logPath.
+// The newest generation, 1, is logPath.old and older ones are logPath.old.2
+// and up. It is the only place that names rotated logs; rotatedLogPattern
+// matches every name it returns.
+func rotatedLogName(logPath string, gen int) string {
+	if gen <= 1 {
+		return logPath + rotatedLogSuffix
+	}
+	return fmt.Sprintf("%s%s.%d", logPath, rotatedLogSuffix, gen)
+}
+
+// rotatedLogPattern returns a filepath.Match pattern that matches the name of
+// every rotated generation of the log file named logName, such as
+// googet.log.old* for googet.log. logName must not contain pattern
+// metacharacters, so pass a base name rather than a full path.
 func rotatedLogPattern(logName string) string {
 	return logName + rotatedLogSuffix + "*"
 }
 
-func rotateLog(logPath string, ls int64) error {
+// rotateLog moves logPath to rotatedLogName(logPath, 1) once it reaches
+// maxSize bytes, and keeps up to keep rotated generations (at least one). The
+// generations below the first missing one each move up one place, so a gap is
+// filled rather than the oldest generation deleted. Only when every generation
+// is present does the oldest go: the one below it is renamed over it.
+//
+// Rotation is best effort and never overwrites a generation that hasn't
+// moved. It stops at the first rename that fails, such as for a file locked
+// on Windows, and leaves the remaining files, including the live log, as they
+// are, so no generation is lost and the caller keeps appending to the live
+// log. rotateLog runs before the logger is set up, so it returns any problem
+// as a warning for the caller to log instead of logging it itself.
+func rotateLog(logPath string, maxSize int64, keep int) error {
 	fi, err := os.Stat(logPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
-		return err
+		return fmt.Errorf("unable to check log file size, not rotating: %v", err)
 	}
-	if fi.Size() < ls {
+	if fi.Size() < maxSize {
 		return nil
 	}
-	oldLog := logPath + rotatedLogSuffix
-	if err := os.Rename(logPath, oldLog); err != nil {
-		return fmt.Errorf("error moving log file: %v", err)
+	if keep < 1 {
+		keep = 1
+	}
+
+	// names[0] is the live log and names[n] is generation n.
+	names := []string{logPath}
+	for n := 1; n <= keep; n++ {
+		names = append(names, rotatedLogName(logPath, n))
+	}
+	free := keep
+	for n := 1; n <= keep; n++ {
+		if _, err := os.Lstat(names[n]); os.IsNotExist(err) {
+			free = n
+			break
+		}
+	}
+	for n := free; n >= 1; n-- {
+		src, dst := names[n-1], names[n]
+		if err := rotateRename(src, dst); err != nil {
+			if n == 1 {
+				return fmt.Errorf("unable to move log file %q to %q, appending to it instead: %v", src, dst, err)
+			}
+			return fmt.Errorf("unable to move old log file %q to %q, not rotating log file %q: %v", src, dst, logPath, err)
+		}
 	}
 	return nil
 }
@@ -304,10 +356,7 @@ func run(ctx context.Context) int {
 	}
 
 	logFile := settings.LogFile()
-	if err := rotateLogFile(logFile, logSize); err != nil {
-		logger.Errorf("Failed to rotate log file %q: %v", logFile, err)
-		return 1
-	}
+	rotateWarning := rotateLogFile(logFile, logSize, logKeep)
 	lf, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0660)
 	if err != nil {
 		logger.Errorf("failed to open log file %q: %v", logFile, err)
@@ -319,6 +368,9 @@ func run(ctx context.Context) int {
 	// Log reports explicitly while lf and logger are still open; the earlier
 	// defer would run after LIFO defer logger.Close() and miss googet.log.
 	logReports()
+	if rotateWarning != nil {
+		logger.Warningf("Log rotation: %v", rotateWarning)
+	}
 	if lockReport.Failed() || entryReport.Failed() {
 		return 1
 	}
