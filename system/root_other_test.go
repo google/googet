@@ -60,3 +60,28 @@ func TestPrepareRootNonWindows(t *testing.T) {
 		t.Errorf("second PrepareRoot(%q) report mismatch (-want +got):\n%s", root, diff)
 	}
 }
+
+func TestCheckEntriesNonWindows(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "missing")
+	r, err := CheckEntries(root, defaultEntryPolicy())
+	if err != nil {
+		t.Fatalf("CheckEntries(%q) failed: %v", root, err)
+	}
+	if diff := cmp.Diff(EntryReport{}, r); diff != "" {
+		t.Errorf("CheckEntries(%q) report mismatch (-want +got):\n%s", root, diff)
+	}
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Errorf("CheckEntries(%q) created the missing root (Lstat error: %v)", root, err)
+	}
+
+	for _, bad := range []EntryRule{
+		{Phase: EntryPreLock, Dir: "..", Pattern: "x", Action: EntryRemove},
+		{Phase: EntryPreLock, Pattern: "[", Action: EntryRemove},
+		{Phase: EntryPreLock, Pattern: "x"},
+		{Pattern: "x", Action: EntryRemove},
+	} {
+		if _, err := CheckEntries(root, []EntryRule{bad}); err == nil {
+			t.Errorf("CheckEntries with invalid rule %+v = nil, want an error", bad)
+		}
+	}
+}

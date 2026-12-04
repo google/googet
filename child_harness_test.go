@@ -47,8 +47,8 @@ const (
 	// childAdminEnv, when set to "1", makes the child's admin check pass.
 	// Otherwise the child behaves as an unelevated process.
 	childAdminEnv = childEnvPrefix + "CHILD_ADMIN"
-	// childTraceEnv is a file path where the child appends one line per hook
-	// call ("isAdmin", "prepareRoot", "obtainLock").
+	// childTraceEnv is a file path where the child appends one line per step
+	// of run() that it calls.
 	childTraceEnv = childEnvPrefix + "CHILD_TRACE"
 	// childPrepareModeEnv overrides prepareRoot in the child process:
 	// "fail" returns an error, "repaired" creates the root and returns a
@@ -57,9 +57,20 @@ const (
 	// returns Created with a warning.
 	childPrepareModeEnv = childEnvPrefix + "CHILD_PREPARE_MODE"
 	// childOwnerModeEnv overrides setDefaultOwner in the child process:
-	// "fail" returns an error and "warn" returns a warning. Otherwise it
-	// succeeds without changing the process token.
+	// "fail" returns an error, "warn" returns a warning, and "real" calls
+	// system.SetDefaultOwnerAdministrators. Otherwise it succeeds without
+	// changing the process token.
 	childOwnerModeEnv = childEnvPrefix + "CHILD_OWNER_MODE"
+	// childCheckModeEnv overrides checkEntries in the child process: "ok"
+	// reports no problems, "lock-fail" reports a quarantined googet.conf on
+	// the pre-lock check, "lock-err" returns an error on the pre-lock check,
+	// "post-fail" reports an untrusted googet.db on the post-lock check, and
+	// "post-err" returns an error on the post-lock check.
+	childCheckModeEnv = childEnvPrefix + "CHILD_CHECK_MODE"
+	// childRecordLockAgeEnv, when set to "1", makes obtainLock print the
+	// maxAge argument prefixed by lockAgePrefix.
+	childRecordLockAgeEnv = childEnvPrefix + "CHILD_RECORD_LOCK_AGE"
+	lockAgePrefix         = "googet-test-lock-age: "
 	// confineEnv, when set, makes the child deny itself every filesystem
 	// write outside the directories listed below before it runs googet,
 	// where the OS supports that. reexecGuardEnv marks the child after it has
@@ -163,6 +174,27 @@ func appendTrace(line string) {
 	fmt.Fprintln(f, line)
 }
 
+// rulePhase identifies which checkEntries phase rules belongs to.
+func rulePhase(rules []system.EntryRule) string {
+	if len(rules) == 0 {
+		return "empty"
+	}
+	phase := rules[0].Phase
+	for _, r := range rules[1:] {
+		if r.Phase != phase {
+			return "mixed"
+		}
+	}
+	switch phase {
+	case system.EntryPreLock:
+		return "pre-lock"
+	case system.EntryPostLock:
+		return "post-lock"
+	default:
+		return "unknown"
+	}
+}
+
 // runChild runs run() in a child process started by runGooget. isAdmin fails
 // unless the parent allowed admin rights. obtainLock fails if the googet root
 // doesn't exist yet, because the root must be created, with its own mode,
@@ -179,6 +211,7 @@ func runChild() int {
 			return errors.New("test process is not elevated")
 		}
 	}
+	origSetDefaultOwner := setDefaultOwner
 	setDefaultOwner = func() (string, error) {
 		appendTrace("setDefaultOwner")
 		switch os.Getenv(childOwnerModeEnv) {
@@ -186,6 +219,8 @@ func runChild() int {
 			return "", errors.New("injected default owner failure")
 		case "warn":
 			return "injected default owner warning", nil
+		case "real":
+			return origSetDefaultOwner()
 		}
 		return "", nil
 	}
@@ -223,13 +258,74 @@ func runChild() int {
 			return system.PrepareRoot(root, subdirs)
 		}
 	}
+	origCheckEntries := checkEntries
+	checkEntries = func(root string, rules []system.EntryRule) (system.EntryReport, error) {
+		phase := rulePhase(rules)
+		appendTrace("checkEntries:" + phase)
+		switch os.Getenv(childCheckModeEnv) {
+		case "ok":
+			return system.EntryReport{}, nil
+		case "lock-fail":
+			if phase == "pre-lock" {
+				conf := filepath.Join(root, "googet.conf")
+				return system.EntryReport{
+					Quarantined: map[string]string{conf: conf + ".untrusted-1"},
+					Failures:    []string{conf + " was renamed to " + conf + ".untrusted-1"},
+				}, nil
+			}
+		case "lock-err":
+			if phase == "pre-lock" {
+				return system.EntryReport{}, errors.New("injected pre-lock checkEntries error")
+			}
+		case "post-fail":
+			if phase == "post-lock" {
+				db := filepath.Join(root, "googet.db")
+				return system.EntryReport{
+					Failures: []string{db + " has an untrusted owner"},
+				}, nil
+			}
+		case "post-err":
+			if phase == "post-lock" {
+				return system.EntryReport{}, errors.New("injected post-lock checkEntries error")
+			}
+		}
+		return origCheckEntries(root, rules)
+	}
+	origLoadConf := loadConf
+	loadConf = func() error {
+		appendTrace("loadConf")
+		return origLoadConf()
+	}
 	obtainLock = func(lockFile string, maxAge time.Duration) (func(), error) {
 		appendTrace("obtainLock")
+		if os.Getenv(childRecordLockAgeEnv) == "1" {
+			fmt.Println(lockAgePrefix + maxAge.String())
+		}
 		root := filepath.Dir(lockFile)
 		if !isDir(root) {
 			return nil, fmt.Errorf("googet root %q doesn't exist when taking the lock", root)
 		}
 		return system.ObtainLock(lockFile, maxAge)
+	}
+	origRotateLogFile := rotateLogFile
+	rotateLogFile = func(logPath string, ls int64) error {
+		appendTrace("rotateLog")
+		return origRotateLogFile(logPath, ls)
+	}
+	origCreateDB := createDB
+	createDB = func(dbFile string) error {
+		appendTrace("createDB")
+		return origCreateDB(dbFile)
+	}
+	origMkdirAll := mkdirAll
+	mkdirAll = func(path string, perm os.FileMode) error {
+		appendTrace("mkdirAll:" + filepath.Base(path))
+		return origMkdirAll(path, perm)
+	}
+	origExecuteCommand := executeCommand
+	executeCommand = func(ctx context.Context) int {
+		appendTrace("execute")
+		return origExecuteCommand(ctx)
 	}
 	return run(context.Background())
 }
