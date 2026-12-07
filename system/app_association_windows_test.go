@@ -22,6 +22,53 @@ import (
 	"github.com/google/googet/v2/goolib"
 )
 
+func TestNormalizedNames(t *testing.T) {
+	tests := []struct {
+		name     string
+		ps       *goolib.PkgSpec
+		wantPub  string
+		wantProg string
+	}{
+		{
+			name:     "plain",
+			ps:       &goolib.PkgSpec{Authors: "Google LLC", Name: "Google Chrome"},
+			wantPub:  "Google LLC",
+			wantProg: "Google Chrome",
+		},
+		{
+			// URIProtocol only matches a scheme preceded by exactly one
+			// letter, and ignores case.
+			name:     "uri_protocol_after_one_letter",
+			ps:       &goolib.PkgSpec{Authors: "xhttp://Google LLC", Name: "aFTP://Chrome"},
+			wantPub:  "Google LLC",
+			wantProg: "Chrome",
+		},
+		{
+			// Only the last pattern takes effect: the bracketed text that
+			// NonNestedBracket would strip is kept.
+			name:     "earlier_patterns_have_no_effect",
+			ps:       &goolib.PkgSpec{Authors: "Google LLC (US)", Name: "Chrome [x64]"},
+			wantPub:  "Google LLC (US)",
+			wantProg: "Chrome [x64]",
+		},
+		{
+			name:     "empty",
+			ps:       &goolib.PkgSpec{},
+			wantPub:  "",
+			wantProg: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotPub, gotProg := normalizedNames(tc.ps)
+			if gotPub != tc.wantPub || gotProg != tc.wantProg {
+				t.Errorf("normalizedNames(%+v) = (%q, %q), want (%q, %q)", tc.ps, gotPub, gotProg, tc.wantPub, tc.wantProg)
+			}
+		})
+	}
+}
+
 func TestAppAssociationPortablePackage(t *testing.T) {
 	ps := &goolib.PkgSpec{
 		Name:    "Google Chrome",
