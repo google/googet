@@ -18,8 +18,8 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/google/googet/v2/client"
-	"github.com/google/googet/v2/goolib"
+	"github.com/google/googet/v3/client"
+	"github.com/google/googet/v3/goolib"
 )
 
 func TestUninstallNeedsPackage(t *testing.T) {

@@ -29,13 +29,13 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/googet/v2/client"
-	"github.com/google/googet/v2/googetdb"
-	"github.com/google/googet/v2/goolib"
-	"github.com/google/googet/v2/priority"
-	"github.com/google/googet/v2/remove"
-	"github.com/google/googet/v2/settings"
-	"github.com/google/googet/v2/testutil"
+	"github.com/google/googet/v3/client"
+	"github.com/google/googet/v3/googetdb"
+	"github.com/google/googet/v3/goolib"
+	"github.com/google/googet/v3/priority"
+	"github.com/google/googet/v3/remove"
+	"github.com/google/googet/v3/settings"
+	"github.com/google/googet/v3/testutil"
 )
 
 // relFixture is a test repository served over HTTP plus a database holding

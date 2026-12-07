@@ -19,8 +19,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/googet/v2/goolib"
-	"github.com/google/googet/v2/system"
+	"github.com/google/googet/v3/goolib"
+	"github.com/google/googet/v3/system"
 	"golang.org/x/sys/windows/registry"
 )
 

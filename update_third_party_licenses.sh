@@ -58,7 +58,7 @@ GOOS="$(go env GOHOSTOS)" GOARCH="$(go env GOHOSTARCH)" GOBIN="$tmp/bin" \
 # log is shown only on failure, or always when VERBOSE is set. googet's own
 # licence is left out because the package already ships it as LICENSE.txt.
 if ! GOOS="$target_goos" GOARCH="$target_goarch" "$tmp/bin/go-licenses" save . \
-  --ignore github.com/google/googet/v2 \
+  --ignore github.com/google/googet/v3 \
   --save_path="$tmp/licenses" 2>"$tmp/go-licenses.log"; then
   cat "$tmp/go-licenses.log" >&2
   exit 1

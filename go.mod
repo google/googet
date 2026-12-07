@@ -1,4 +1,4 @@
-module github.com/google/googet/v2
+module github.com/google/googet/v3
 
 go 1.26.0
 

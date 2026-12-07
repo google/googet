@@ -39,6 +39,7 @@
     "       - Change: 'googet remove' downloads a package again only when its uninstall command needs the package, keeps the uninstall logs when an uninstall fails, and suggests -skip_uninstaller when a needed package can no longer be downloaded.",
     "       - Change: googet picks the same repo every time when several carry a package: the highest priority wins, now also when 'install', 'update' and 'download' look up the repo of the chosen version, and an exact tie of priority, version and architecture goes to the repo with the alphabetically first URL. On a priority tie, a version that parses is preferred over one that does not.",
     "       - Change: Installing a package whose dependencies depend back on it now fails with a dependency cycle error. Before, such an install could go through by first installing another version or architecture of the package that met the dependency and then replacing it.",
+    "       - Change: The Go module path is now github.com/google/googet/v3, matching the release version. Go code that imports github.com/google/googet/v2 must change its imports.",
     "       - Fix: Downloads that fail permanently (for example HTTP 404) are no longer retried, a failed download no longer leaves an empty package file, and a GCS download never deletes a directory at its destination.",
     "       - Fix: googet uses its own HTTP client instead of changing the process-wide default, and no longer retries a request that timed out.",
     "       - Fix: Package paths that would land outside the extraction directory are rejected.",

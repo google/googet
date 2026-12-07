@@ -19,7 +19,7 @@ import (
 	"io/fs"
 	"testing"
 
-	"github.com/google/googet/v2/oswrap"
+	"github.com/google/googet/v3/oswrap"
 	"golang.org/x/sys/windows"
 )
 

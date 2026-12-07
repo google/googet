@@ -27,10 +27,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/google/googet/v2/client"
-	"github.com/google/googet/v2/googetdb"
-	"github.com/google/googet/v2/goolib"
-	"github.com/google/googet/v2/system"
+	"github.com/google/googet/v3/client"
+	"github.com/google/googet/v3/googetdb"
+	"github.com/google/googet/v3/goolib"
+	"github.com/google/googet/v3/system"
 )
 
 // writeTestGoo creates a gzip-compressed .goo package at path containing
