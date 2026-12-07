@@ -66,6 +66,24 @@ jobs:
           echo "Tag $GITHUB_REF_NAME does not match googet.goospec version $tag" >&2
           exit 1
         fi
+        # Go module versions v2+ require a matching /vN suffix in go.mod;
+        # publishing a v3.x tag from a /v2 module makes that version
+        # permanently invalid on proxy.golang.org.
+        module_path=$(awk '$1 == "module" { gsub(/\r$/, "", $2); print $2; exit }' go.mod)
+        if [[ -z $module_path ]]; then
+          echo "No module directive found in go.mod" >&2
+          exit 1
+        fi
+        major=$((10#${version%%.*}))
+        if (( major >= 2 )); then
+          if [[ $module_path != */v$major ]]; then
+            echo "go.mod module '$module_path' does not end with /v$major for release $tag" >&2
+            exit 1
+          fi
+        elif [[ $module_path =~ /v[0-9]+$ ]]; then
+          echo "go.mod module '$module_path' must not have a /vN suffix for release $tag" >&2
+          exit 1
+        fi
         # Fail early if the tag already points to another commit; the release
         # job, which has no checkout, repeats this check before publishing.
         refs=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$tag" "refs/tags/$tag^{}")
@@ -237,8 +255,30 @@ jobs:
         [Environment]::SetEnvironmentVariable('Path', $path, 'Machine')
 
         $goo = (Get-Item "dist\googet.$env:ARCH.$env:PKG_VERSION.goo").FullName
-        & $googet -root $root -noconfirm install -reinstall $goo
-        if ($LASTEXITCODE -ne 0) { throw "googet install -reinstall exited with $LASTEXITCODE" }
+        # A newly written googet.exe can be briefly locked by background
+        # scanners on Windows runners during self-replacement. Retry only on
+        # that sharing violation so other reinstall failures fail at once.
+        $log = Join-Path $root 'googet.log'
+        $maxAttempts = 3
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+          # googet may log the sharing violation only to googet.log, so note
+          # where this attempt's log lines start.
+          $logLines = if (Test-Path -LiteralPath $log) { @(Get-Content -LiteralPath $log).Count } else { 0 }
+          # Capture stdout and stderr together. 'Continue' keeps native
+          # stderr lines from becoming terminating errors in this step.
+          $output = & { $ErrorActionPreference = 'Continue'; & $googet -root $root -noconfirm install -reinstall $goo 2>&1 }
+          $exitCode = $LASTEXITCODE
+          $output | ForEach-Object { Write-Host $_ }
+          if ($exitCode -eq 0) { break }
+          $recentLog = if (Test-Path -LiteralPath $log) { (Get-Content -LiteralPath $log | Select-Object -Skip $logLines) -join "`n" } else { '' }
+          $combined = (($output | Out-String) + "`n" + $recentLog)
+          if ($attempt -lt $maxAttempts -and $combined -match 'being used by another process') {
+            Write-Warning "Transient sharing violation on reinstall attempt $attempt/$maxAttempts; retrying in 5s."
+            Start-Sleep -Seconds 5
+            continue
+          }
+          throw "googet install -reinstall exited with $exitCode"
+        }
 
         if ([Environment]::GetEnvironmentVariable('GooGetRoot', 'Machine') -ne $root) { throw 'Reinstalling did not restore GooGetRoot' }
         if (([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';') -notcontains $root) { throw "Reinstalling did not put $root back on the machine Path" }

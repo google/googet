@@ -47,8 +47,10 @@ pushed, or when started by hand on the default branch, in which case it creates
 the tag at the commit it ran on. The tag must be `v` followed by the version in
 `googet.goospec` without the `@release` suffix (`v3.5.0` for `3.5.0@0`), and a
 version with a pre-release suffix, such as `3.5.0-rc1`, is published as a
-pre-release. After the tests pass on Linux and Windows and each package has
-been installed on a fresh Windows x64 and ARM64 machine, it publishes:
+pre-release. For major version 2 and above, the module path in `go.mod` must end
+with `/vN` matching the release major version. After the tests pass on Linux and
+Windows and each package has been installed on a fresh Windows x64 and ARM64
+machine, it publishes:
 
 *   `googet-VERSION-windows-x64.zip` and `googet-VERSION-windows-arm64.zip`:
     the portable googet.exe with its licence notices.
