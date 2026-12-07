@@ -14,6 +14,7 @@ limitations under the License.
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -53,12 +54,15 @@ type psHost struct {
 	exe string
 }
 
+// powerShell7Name is the name of the PowerShell 7 host.
+const powerShell7Name = "PowerShell7"
+
 // powerShellHosts returns Windows PowerShell and PowerShell 7 on Windows, and
 // PowerShell 7 elsewhere.
 var powerShellHosts = sync.OnceValue(func() []psHost {
-	candidates := []psHost{{name: "PowerShell7", exe: "pwsh"}}
+	candidates := []psHost{{name: powerShell7Name, exe: "pwsh"}}
 	if runtime.GOOS == "windows" {
-		candidates = []psHost{{name: "WindowsPowerShell", exe: "powershell.exe"}, {name: "PowerShell7", exe: "pwsh.exe"}}
+		candidates = []psHost{{name: "WindowsPowerShell", exe: "powershell.exe"}, {name: powerShell7Name, exe: "pwsh.exe"}}
 	}
 	var hosts []psHost
 	for _, h := range candidates {
@@ -70,6 +74,16 @@ var powerShellHosts = sync.OnceValue(func() []psHost {
 	}
 	return hosts
 })
+
+// powerShell7 returns the PowerShell 7 host of powerShellHosts.
+func powerShell7(t *testing.T) psHost {
+	t.Helper()
+	i := slices.IndexFunc(powerShellHosts(), func(h psHost) bool { return h.name == powerShell7Name })
+	if i < 0 {
+		t.Fatalf("powerShellHosts has no %s", powerShell7Name)
+	}
+	return powerShellHosts()[i]
+}
 
 // requireHost skips the test if h was not found, except on GitHub Actions,
 // where both hosts are installed and a skip would hide a failure.
@@ -95,7 +109,138 @@ func installScriptPath(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return p
+	if !slices.ContainsFunc(powerShellHosts(), enforcesConstrainedLanguage) {
+		return p
+	}
+	// Under an application control policy, the language mode a script runs
+	// in depends on where it is. Run a copy from the test's temporary
+	// directory, where the canaries of requireConstrainedLanguage and
+	// requireFullLanguage run, so that they show the mode install.ps1 runs
+	// in.
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "install.ps1")
+	if err := os.WriteFile(dst, b, 0644); err != nil {
+		t.Fatal(err)
+	}
+	return dst
+}
+
+// hostCommandModes caches hostCommandMode for each PowerShell executable.
+var hostCommandModes sync.Map
+
+// hostCommandMode returns the language mode that a -Command session of h
+// starts in, or an empty string if it can't be determined. Tests replace it.
+var hostCommandMode = func(h psHost) string {
+	if h.exe == "" {
+		return ""
+	}
+	if mode, ok := hostCommandModes.Load(h.exe); ok {
+		return mode.(string)
+	}
+	out, _ := exec.Command(h.exe, "-ExecutionPolicy", "Bypass", "-NonInteractive", "-NoProfile", "-Command",
+		"Write-Output ('"+languageModeMarker+"' + $ExecutionContext.SessionState.LanguageMode)").CombinedOutput()
+	_, mode := splitLanguageMode(string(out))
+	stored, _ := hostCommandModes.LoadOrStore(h.exe, mode)
+	return stored.(string)
+}
+
+// enforcesConstrainedLanguage reports whether -Command sessions of h start in
+// ConstrainedLanguage, as they do on a machine whose application control
+// policy enforces it. There, the language mode can't be changed from inside
+// the session, and FullLanguage can't be reached with -Command.
+func enforcesConstrainedLanguage(h psHost) bool {
+	return hostCommandMode(h) == constrainedLanguage
+}
+
+// skipUnderEnforcedPolicy skips the test because of reason, which applies
+// only on machines whose policy enforces ConstrainedLanguage. It fails
+// instead on GitHub Actions, whose runners have no such policy, so a skip
+// there would hide a failure.
+func skipUnderEnforcedPolicy(t *testing.T, h psHost, reason string) {
+	t.Helper()
+	if os.Getenv("GITHUB_ACTIONS") != "" {
+		t.Fatalf("%s enforces ConstrainedLanguage on GitHub Actions: %s", h.name, reason)
+	}
+	t.Skipf("%s: this machine's policy enforces ConstrainedLanguage for -Command: %s", h.name, reason)
+}
+
+// Reasons that requireFullLanguage skips a FullLanguage runner.
+const (
+	fullLanguageCommandReason = "FullLanguage -Command runners can't run"
+	fullLanguageFileReason    = "-File scripts in the test's temporary directory, where install.ps1 is copied, don't run in FullLanguage"
+)
+
+// fileCanaryResult is the outcome of running canaryScript with -File.
+type fileCanaryResult struct {
+	// problem describes why the canary didn't complete, or is empty if it
+	// did, which shows that -File scripts where it is run in FullLanguage.
+	problem string
+	// blocked reports whether the canary failed the way it does in
+	// ConstrainedLanguage, rather than in some other way, such as the host
+	// not starting.
+	blocked bool
+}
+
+// fileCanaryResults caches fileCanary for each PowerShell executable.
+var fileCanaryResults sync.Map
+
+// fileCanary runs canaryScript with -File from dir in h. The result is cached
+// for each host, as every dir is a test's temporary directory. Tests replace
+// it.
+var fileCanary = func(h psHost, dir string) fileCanaryResult {
+	if c, ok := fileCanaryResults.Load(h.exe); ok {
+		return c.(fileCanaryResult)
+	}
+	var c fileCanaryResult
+	if script, err := writeCanary(dir); err != nil {
+		c.problem = err.Error()
+	} else {
+		out, err := exec.Command(h.exe, fileArgs(script, nil)...).CombinedOutput()
+		c = classifyFileCanary(h, string(out), err)
+	}
+	stored, _ := fileCanaryResults.LoadOrStore(h.exe, c)
+	return stored.(fileCanaryResult)
+}
+
+// classifyFileCanary returns the result of a -File canary run in h that
+// printed out and returned err. The canary is blocked if it failed the way it
+// does in ConstrainedLanguage, and broken if it failed any other way.
+func classifyFileCanary(h psHost, out string, err error) fileCanaryResult {
+	completed := strings.Contains(out, canaryCompleted)
+	if err == nil && completed {
+		return fileCanaryResult{}
+	}
+	return fileCanaryResult{
+		problem: fmt.Sprintf("-File canary failed in %s: error %v\n%s", h.name, err, out),
+		blocked: strings.Contains(out, constrainedLanguageSignature) && !completed,
+	}
+}
+
+// requireFullLanguage skips the test if r is a FullLanguage runner that can't
+// run in FullLanguage on a machine that enforces ConstrainedLanguage for
+// -Command. A -Command runner never can there. A -File runner can only if
+// -File scripts in a test's temporary directory, where installScriptPath
+// copies install.ps1, run in FullLanguage. It fails the test if the -File
+// canary fails other than the way it does in ConstrainedLanguage.
+func requireFullLanguage(t *testing.T, r scriptRunner) {
+	t.Helper()
+	if r.mode != fullLanguage || !enforcesConstrainedLanguage(r.host) {
+		return
+	}
+	if !r.file {
+		skipUnderEnforcedPolicy(t, r.host, fullLanguageCommandReason)
+	}
+	c := fileCanary(r.host, t.TempDir())
+	if c.problem == "" {
+		return
+	}
+	if c.blocked {
+		skipUnderEnforcedPolicy(t, r.host, fullLanguageFileReason+": "+c.problem)
+	}
+	t.Fatalf("precondition: %s", c.problem)
 }
 
 // runnerKind is a language mode and a way to start scripts.
@@ -110,6 +255,7 @@ type runnerKind struct {
 var (
 	constrainedCommand = runnerKind{mode: constrainedLanguage}
 	fullCommand        = runnerKind{mode: fullLanguage}
+	fullFile           = runnerKind{mode: fullLanguage, file: true}
 )
 
 // constrainedKinds run the full scenario tables.
@@ -134,7 +280,9 @@ type scriptRunner struct {
 // prints the language mode and exits with $LASTEXITCODE.
 func (r scriptRunner) commandArgs(body string) []string {
 	var statements []string
-	if r.mode == constrainedLanguage {
+	// Setting the language mode fails in a session that already starts in
+	// ConstrainedLanguage, as it does under an enforcing policy.
+	if r.mode == constrainedLanguage && !enforcesConstrainedLanguage(r.host) {
 		statements = append(statements, "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'")
 	}
 	statements = append(statements,
@@ -205,6 +353,12 @@ func psInvocation(script string, args []string) string {
 	return strings.Join(words, " ")
 }
 
+// fileArgs returns the host arguments that run script with args through
+// -File.
+func fileArgs(script string, args []string) []string {
+	return append([]string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script}, args...)
+}
+
 // invoke runs script with args, with env added to the environment, and
 // returns its combined output.
 func (r scriptRunner) invoke(t *testing.T, env []string, script string, args ...string) (string, error) {
@@ -212,7 +366,7 @@ func (r scriptRunner) invoke(t *testing.T, env []string, script string, args ...
 	if !r.file {
 		return r.run(t, env, psInvocation(script, args))
 	}
-	cmd := exec.Command(r.host.exe, append([]string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script}, args...)...)
+	cmd := exec.Command(r.host.exe, fileArgs(script, args)...)
 	if len(env) != 0 {
 		cmd.Env = append(os.Environ(), env...)
 	}
@@ -220,53 +374,100 @@ func (r scriptRunner) invoke(t *testing.T, env []string, script string, args ...
 	return string(out), err
 }
 
+// canaryCompleted is the last line canaryScript prints.
+const canaryCompleted = "CANARY COMPLETED"
+
 // canaryScript fails only in ConstrainedLanguage, where calling a method of a
 // .NET type other than a core type is not allowed.
 const canaryScript = "$ErrorActionPreference = 'Stop'\r\n" +
 	"$null = [System.IO.Path]::GetFullPath('.')\r\n" +
-	"Write-Output 'CANARY COMPLETED'\r\n"
+	"Write-Output '" + canaryCompleted + "'\r\n"
 
-// canaryProblem runs canaryScript in r, both as a script and dot-sourced, and
-// returns an empty string if the outcome matches r.mode, or a description of
-// the difference otherwise.
-func canaryProblem(r scriptRunner, dir string) string {
+// constrainedLanguageSignature is part of the error that canaryScript fails
+// with in ConstrainedLanguage.
+const constrainedLanguageSignature = "core types"
+
+// writeCanary writes canaryScript to dir and returns its path.
+func writeCanary(dir string) (string, error) {
 	script := filepath.Join(dir, "canary.ps1")
-	if err := os.WriteFile(script, []byte(canaryScript), 0644); err != nil {
-		return err.Error()
+	return script, os.WriteFile(script, []byte(canaryScript), 0644)
+}
+
+// tempDirFullLanguageReason is why ConstrainedLanguage tests skip where
+// scripts in the test's temporary directory run in FullLanguage although the
+// host enforces ConstrainedLanguage for -Command.
+const tempDirFullLanguageReason = "scripts in the test's temporary directory run in FullLanguage, so these tests can't run install.ps1 in ConstrainedLanguage"
+
+// canaryResult is the outcome of running canaryScript in a runner.
+type canaryResult struct {
+	// problem describes how the outcome differs from the runner's language
+	// mode, or is empty if it matches.
+	problem string
+	// completed reports whether the canary completed in any run, which it
+	// does only in FullLanguage.
+	completed bool
+}
+
+// ranInFullLanguageUnderPolicy reports whether c, the result of running the
+// canary in r, shows that the canary ran in FullLanguage although r is a
+// ConstrainedLanguage runner whose host enforces ConstrainedLanguage for
+// -Command. There, a script's language mode depends on where the script is,
+// not on the runner. It is false for FullLanguage runners.
+func (c canaryResult) ranInFullLanguageUnderPolicy(r scriptRunner) bool {
+	return r.mode == constrainedLanguage && c.problem != "" && c.completed && enforcesConstrainedLanguage(r.host)
+}
+
+// runCanary runs canaryScript from dir in r, both as a script and
+// dot-sourced, and reports whether the outcome matches r.mode.
+func runCanary(r scriptRunner, dir string) canaryResult {
+	script, err := writeCanary(dir)
+	if err != nil {
+		return canaryResult{problem: err.Error()}
 	}
+	var c canaryResult
 	for _, operator := range []string{"&", "."} {
 		out, err := r.runRaw(nil, operator+" "+psQuote(script))
-		completed := strings.Contains(out, "CANARY COMPLETED")
+		completed := strings.Contains(out, canaryCompleted)
+		c.completed = c.completed || completed
 		switch r.mode {
 		case constrainedLanguage:
-			if err == nil || completed || !strings.Contains(out, "core types") {
-				return fmt.Sprintf("canary (%s) ran in %s %s: error %v\n%s", operator, r.host.name, r, err, out)
+			if err == nil || completed || !strings.Contains(out, constrainedLanguageSignature) {
+				c.problem = fmt.Sprintf("canary (%s) ran in %s %s: error %v\n%s", operator, r.host.name, r, err, out)
+				return c
 			}
 		case fullLanguage:
 			if _, mode := splitLanguageMode(out); err != nil || !completed || mode != fullLanguage {
-				return fmt.Sprintf("canary (%s) failed in %s %s: error %v\n%s", operator, r.host.name, r, err, out)
+				c.problem = fmt.Sprintf("canary (%s) failed in %s %s: error %v\n%s", operator, r.host.name, r, err, out)
+				return c
 			}
 		}
 	}
-	return ""
+	return c
 }
 
-// canaryResults caches canaryProblem for each host and language mode.
+// canaryResults caches runCanary for each host and language mode.
 var canaryResults sync.Map
 
 // requireConstrainedLanguage fails the test unless a script that calls a .NET
 // method fails when r runs it, which shows that scripts r runs really run in
-// ConstrainedLanguage. It never skips.
+// ConstrainedLanguage. It skips instead, through skipUnderEnforcedPolicy, if
+// the host enforces ConstrainedLanguage for -Command but the script runs in
+// FullLanguage.
 func requireConstrainedLanguage(t *testing.T, r scriptRunner) {
 	t.Helper()
 	key := r.host.exe + "|" + r.String()
-	problem, ok := canaryResults.Load(key)
+	v, ok := canaryResults.Load(key)
 	if !ok {
-		problem, _ = canaryResults.LoadOrStore(key, canaryProblem(r, t.TempDir()))
+		v, _ = canaryResults.LoadOrStore(key, runCanary(r, t.TempDir()))
 	}
-	if problem != "" {
-		t.Fatalf("precondition: %s", problem)
+	c := v.(canaryResult)
+	if c.problem == "" {
+		return
 	}
+	if c.ranInFullLanguageUnderPolicy(r) {
+		skipUnderEnforcedPolicy(t, r.host, tempDirFullLanguageReason)
+	}
+	t.Fatalf("precondition: %s", c.problem)
 }
 
 // forEachRunner runs fn in a <host>/<kind> subtest for each PowerShell host
@@ -279,6 +480,7 @@ func forEachRunner(t *testing.T, kinds []runnerKind, fn func(*testing.T, scriptR
 				t.Run(k.String(), func(t *testing.T) {
 					requireHost(t, h)
 					r := scriptRunner{host: h, runnerKind: k}
+					requireFullLanguage(t, r)
 					if r.mode == constrainedLanguage {
 						requireConstrainedLanguage(t, r)
 					}
@@ -331,9 +533,17 @@ func TestInstallScriptConstrainedLanguageCanary(t *testing.T) {
 		t.Run(h.name, func(t *testing.T) {
 			requireHost(t, h)
 			for _, k := range []runnerKind{constrainedCommand, fullCommand} {
-				if problem := canaryProblem(scriptRunner{host: h, runnerKind: k}, t.TempDir()); problem != "" {
-					t.Error(problem)
-				}
+				t.Run(k.String(), func(t *testing.T) {
+					r := scriptRunner{host: h, runnerKind: k}
+					requireFullLanguage(t, r)
+					c := runCanary(r, t.TempDir())
+					if c.ranInFullLanguageUnderPolicy(r) {
+						skipUnderEnforcedPolicy(t, h, tempDirFullLanguageReason)
+					}
+					if c.problem != "" {
+						t.Error(c.problem)
+					}
+				})
 			}
 		})
 	}
@@ -1264,4 +1474,273 @@ func TestInstallScriptSystemPathResolution(t *testing.T) {
 		},
 	}
 	checkEvalCases(t, cases)
+}
+
+// simulateHostCommandMode makes hostCommandMode report mode for every host
+// until the test ends.
+func simulateHostCommandMode(t *testing.T, mode string) {
+	t.Helper()
+	orig := hostCommandMode
+	hostCommandMode = func(psHost) string { return mode }
+	t.Cleanup(func() {
+		hostCommandMode = orig
+		hostCommandModes.Clear()
+	})
+}
+
+func TestHostCommandModeProbe(t *testing.T) {
+	t.Cleanup(hostCommandModes.Clear)
+	missing := filepath.Join(t.TempDir(), "missing-pwsh")
+	for _, h := range []psHost{{name: "NotFound"}, {name: "Missing", exe: missing}} {
+		if got := hostCommandMode(h); got != "" {
+			t.Errorf("hostCommandMode(%+v) = %q, want empty", h, got)
+		}
+	}
+	if mode, ok := hostCommandModes.Load(missing); !ok || mode != "" {
+		t.Errorf("cached mode for %s = %v, %v, want empty, true", missing, mode, ok)
+	}
+	for _, h := range powerShellHosts() {
+		t.Run(h.name, func(t *testing.T) {
+			requireHost(t, h)
+			if got := hostCommandMode(h); got != fullLanguage && got != constrainedLanguage {
+				t.Errorf("hostCommandMode(%s) = %q, want %s or %s", h.name, got, fullLanguage, constrainedLanguage)
+			}
+		})
+	}
+}
+
+func TestCommandArgsUnderEnforcedPolicy(t *testing.T) {
+	const assignment = "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'"
+	h := psHost{name: "FakeHost", exe: "fake"}
+	for _, tc := range []struct {
+		hostMode string
+		kind     runnerKind
+		want     bool
+	}{
+		{hostMode: fullLanguage, kind: constrainedCommand, want: true},
+		{hostMode: "", kind: constrainedCommand, want: true},
+		{hostMode: constrainedLanguage, kind: constrainedCommand, want: false},
+		{hostMode: fullLanguage, kind: fullCommand, want: false},
+		{hostMode: constrainedLanguage, kind: fullCommand, want: false},
+	} {
+		t.Run(fmt.Sprintf("%s/Host%s", tc.kind, tc.hostMode), func(t *testing.T) {
+			simulateHostCommandMode(t, tc.hostMode)
+			args := scriptRunner{host: h, runnerKind: tc.kind}.commandArgs("Write-Output 'body'")
+			command := args[len(args)-1]
+			if got := strings.Contains(command, assignment); got != tc.want {
+				t.Errorf("command sets ConstrainedLanguage = %v, want %v: %s", got, tc.want, command)
+			}
+			if !strings.Contains(command, "Write-Output 'body'") || !strings.Contains(command, languageModeMarker) {
+				t.Errorf("command lacks the body or the language mode line: %s", command)
+			}
+		})
+	}
+}
+
+func TestInstallScriptPathUnderEnforcedPolicy(t *testing.T) {
+	repoScript, err := filepath.Abs("install.ps1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(repoScript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("NotEnforced", func(t *testing.T) {
+		simulateHostCommandMode(t, fullLanguage)
+		if got := installScriptPath(t); got != repoScript {
+			t.Errorf("installScriptPath = %s, want %s", got, repoScript)
+		}
+	})
+	t.Run("Enforced", func(t *testing.T) {
+		simulateHostCommandMode(t, constrainedLanguage)
+		got := installScriptPath(t)
+		if got == repoScript || filepath.Base(got) != "install.ps1" {
+			t.Fatalf("installScriptPath = %s, want a copy named install.ps1 outside %s", got, filepath.Dir(repoScript))
+		}
+		b, err := os.ReadFile(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(b, want) {
+			t.Errorf("%s differs from %s", got, repoScript)
+		}
+	})
+}
+
+// simulateFileCanary makes fileCanary return c for every host until the test
+// ends.
+func simulateFileCanary(t *testing.T, c fileCanaryResult) {
+	t.Helper()
+	orig := fileCanary
+	fileCanary = func(psHost, string) fileCanaryResult { return c }
+	t.Cleanup(func() {
+		fileCanary = orig
+		fileCanaryResults.Clear()
+	})
+}
+
+func TestClassifyFileCanary(t *testing.T) {
+	h := psHost{name: "FakeHost"}
+	failed := errors.New("exit status 1")
+	blockedOut := "Cannot invoke method. Method invocation is supported only on core types in this language mode."
+	for _, tc := range []struct {
+		name        string
+		out         string
+		err         error
+		wantProblem bool
+		wantBlocked bool
+	}{
+		{name: "Completed", out: canaryCompleted + "\r\n"},
+		{name: "Blocked", out: blockedOut, err: failed, wantProblem: true, wantBlocked: true},
+		{name: "CompletedNonzeroExit", out: canaryCompleted + "\r\n", err: failed, wantProblem: true},
+		{name: "CompletedWithSignature", out: blockedOut + "\r\n" + canaryCompleted, err: failed, wantProblem: true},
+		{name: "OtherError", out: "The term 'x' is not recognized", err: failed, wantProblem: true},
+		{name: "NoOutput", wantProblem: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := classifyFileCanary(h, tc.out, tc.err)
+			if (got.problem != "") != tc.wantProblem || got.blocked != tc.wantBlocked {
+				t.Errorf("classifyFileCanary(%q, %v) = %+v, want problem %v, blocked %v", tc.out, tc.err, got, tc.wantProblem, tc.wantBlocked)
+			}
+		})
+	}
+}
+
+func TestFileCanaryProbe(t *testing.T) {
+	t.Cleanup(fileCanaryResults.Clear)
+	missing := filepath.Join(t.TempDir(), "missing-pwsh")
+	if got := fileCanary(psHost{name: "Missing", exe: missing}, t.TempDir()); got.problem == "" || got.blocked {
+		t.Errorf("fileCanary(%s) = %+v, want a problem, not blocked", missing, got)
+	}
+	if c, ok := fileCanaryResults.Load(missing); !ok || c.(fileCanaryResult).problem == "" || c.(fileCanaryResult).blocked {
+		t.Errorf("cached result for %s = %+v, %v, want a problem, not blocked, true", missing, c, ok)
+	}
+	for _, h := range powerShellHosts() {
+		t.Run(h.name, func(t *testing.T) {
+			requireHost(t, h)
+			c := fileCanary(h, t.TempDir())
+			// Without an enforcing policy, every script runs in FullLanguage.
+			if !enforcesConstrainedLanguage(h) && c != (fileCanaryResult{}) {
+				t.Errorf("fileCanary(%s) = %+v, want no problem", h.name, c)
+			}
+			if got := fileCanary(h, filepath.Join(t.TempDir(), "unused")); got != c {
+				t.Errorf("second fileCanary(%s) = %+v, want the cached %+v", h.name, got, c)
+			}
+		})
+	}
+}
+
+// policyHelperEnv names the case that TestInstallScriptPolicyHelper runs in a
+// child test process.
+const policyHelperEnv = childEnvPrefix + "POLICY_HELPER"
+
+// TestInstallScriptPolicyHelper runs the case named by policyHelperEnv as if
+// every PowerShell host enforced ConstrainedLanguage for -Command, so that
+// TestInstallScriptEnforcedPolicySkips can check whether it skips or fails.
+// It does nothing when policyHelperEnv is unset.
+func TestInstallScriptPolicyHelper(t *testing.T) {
+	name := os.Getenv(policyHelperEnv)
+	if name == "" {
+		return
+	}
+	simulateHostCommandMode(t, constrainedLanguage)
+	fake := psHost{name: "FakeHost", exe: "fake"}
+	blocked := fileCanaryResult{problem: "canary blocked", blocked: true}
+	switch name {
+	case "FullLanguageCommand":
+		requireFullLanguage(t, scriptRunner{host: fake, runnerKind: fullCommand})
+	case "FullLanguageFile":
+		simulateFileCanary(t, fileCanaryResult{})
+		requireFullLanguage(t, scriptRunner{host: fake, runnerKind: fullFile})
+	case "FullLanguageFileBlocked":
+		simulateFileCanary(t, blocked)
+		requireFullLanguage(t, scriptRunner{host: fake, runnerKind: fullFile})
+	case "FullLanguageFileBroken":
+		simulateFileCanary(t, fileCanaryResult{problem: "canary broken"})
+		requireFullLanguage(t, scriptRunner{host: fake, runnerKind: fullFile})
+	case "ConstrainedCommand":
+		requireFullLanguage(t, scriptRunner{host: fake, runnerKind: constrainedCommand})
+	case "ConstrainedCanary":
+		h := powerShell7(t)
+		requireHost(t, h)
+		requireConstrainedLanguage(t, scriptRunner{host: h, runnerKind: constrainedCommand})
+	case "CanaryTest":
+		TestInstallScriptConstrainedLanguageCanary(t)
+	case "ForEachRunner":
+		forEachRunner(t, []runnerKind{fullCommand}, func(t *testing.T, r scriptRunner) {
+			t.Errorf("%s %s ran", r.host.name, r)
+		})
+	case "ForEachRunnerFileBlocked":
+		simulateFileCanary(t, blocked)
+		forEachRunner(t, []runnerKind{fullFile}, func(t *testing.T, r scriptRunner) {
+			t.Errorf("%s %s ran", r.host.name, r)
+		})
+	default:
+		t.Fatalf("unknown %s case %q", policyHelperEnv, name)
+	}
+	t.Log("POLICY HELPER RETURNED")
+}
+
+func TestInstallScriptEnforcedPolicySkips(t *testing.T) {
+	pwsh := powerShell7(t)
+	// Fragments of the skip and failure messages.
+	skipped := func(h string) string { return h + ": this machine's policy enforces ConstrainedLanguage for -Command" }
+	failed := func(h string) string { return h + " enforces ConstrainedLanguage on GitHub Actions" }
+	const helperReturn = "POLICY HELPER RETURNED"
+	fileSkip := "--- SKIP: TestInstallScriptPolicyHelper/" + pwsh.name + "/" + fullFile.String()
+	for _, tc := range []struct {
+		name          string
+		githubActions bool
+		needsHost     bool
+		// want are substrings of the child's output; status is the result
+		// line of the helper test.
+		status string
+		want   []string
+	}{
+		{name: "FullLanguageCommand", status: "--- SKIP", want: []string{skipped("FakeHost"), fullLanguageCommandReason}},
+		{name: "FullLanguageCommand", githubActions: true, status: "--- FAIL", want: []string{failed("FakeHost"), fullLanguageCommandReason}},
+		{name: "FullLanguageFile", status: "--- PASS", want: []string{helperReturn}},
+		{name: "FullLanguageFileBlocked", status: "--- SKIP", want: []string{skipped("FakeHost"), fullLanguageFileReason, "canary blocked"}},
+		{name: "FullLanguageFileBlocked", githubActions: true, status: "--- FAIL", want: []string{failed("FakeHost"), fullLanguageFileReason, "canary blocked"}},
+		{name: "FullLanguageFileBroken", status: "--- FAIL", want: []string{"precondition: canary broken"}},
+		{name: "ConstrainedCommand", status: "--- PASS", want: []string{helperReturn}},
+		{name: "ConstrainedCanary", needsHost: true, status: "--- SKIP", want: []string{skipped(pwsh.name), tempDirFullLanguageReason}},
+		{name: "ConstrainedCanary", needsHost: true, githubActions: true, status: "--- FAIL", want: []string{failed(pwsh.name), tempDirFullLanguageReason}},
+		{name: "CanaryTest", needsHost: true, status: "--- PASS", want: []string{"--- SKIP: TestInstallScriptPolicyHelper/" + pwsh.name + "/ConstrainedLanguage", tempDirFullLanguageReason, "--- SKIP: TestInstallScriptPolicyHelper/" + pwsh.name + "/FullLanguage", helperReturn}},
+		{name: "ForEachRunner", needsHost: true, status: "--- PASS", want: []string{"--- SKIP: TestInstallScriptPolicyHelper/" + pwsh.name + "/FullLanguage", skipped(pwsh.name), fullLanguageCommandReason, helperReturn}},
+		{name: "ForEachRunnerFileBlocked", needsHost: true, status: "--- PASS", want: []string{fileSkip, skipped(pwsh.name), fullLanguageFileReason, helperReturn}},
+	} {
+		name := tc.name
+		if tc.githubActions {
+			name += "OnGitHubActions"
+		}
+		t.Run(name, func(t *testing.T) {
+			if tc.needsHost {
+				requireHost(t, pwsh)
+			}
+			// skipUnderEnforcedPolicy treats an empty GITHUB_ACTIONS as unset.
+			githubActions := ""
+			if tc.githubActions {
+				githubActions = "true"
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestInstallScriptPolicyHelper$", "-test.v", "-test.count=1")
+			cmd.Env = childEnv(map[string]string{
+				policyHelperEnv:  tc.name,
+				"GITHUB_ACTIONS": githubActions,
+				// Under -race, this avoids the race detector's exit delay in
+				// every child run.
+				"GORACE": strings.TrimSpace(os.Getenv("GORACE") + " atexit_sleep_ms=0"),
+			})
+			out, err := cmd.CombinedOutput()
+			if gotFail := err != nil; gotFail != (tc.status == "--- FAIL") {
+				t.Errorf("child error = %v, want status %s", err, tc.status)
+			}
+			for _, w := range append([]string{tc.status + ": TestInstallScriptPolicyHelper "}, tc.want...) {
+				if !strings.Contains(string(out), w) {
+					t.Errorf("child output lacks %q:\n%s", w, out)
+				}
+			}
+		})
+	}
 }

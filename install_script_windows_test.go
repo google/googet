@@ -43,7 +43,7 @@ import (
 
 // smokeKinds add a FullLanguage subset, with both ways of starting a script,
 // to constrainedKinds.
-var smokeKinds = []runnerKind{constrainedCommand, fullCommand, {mode: fullLanguage, file: true}}
+var smokeKinds = []runnerKind{constrainedCommand, fullCommand, fullFile}
 
 // icacls.exe trustee arguments for the trustees of canonicalRootACEs.
 const (
@@ -2059,6 +2059,7 @@ func TestInstallScriptWindowsPowerShellFromPwsh(t *testing.T) {
 	for _, k := range []runnerKind{constrainedCommand, fullCommand} {
 		t.Run(k.String(), func(t *testing.T) {
 			r := scriptRunner{host: windowsPowerShell, runnerKind: k}
+			requireFullLanguage(t, r)
 			if r.mode == constrainedLanguage {
 				requireConstrainedLanguage(t, r)
 			}
@@ -3267,7 +3268,9 @@ func TestInstallScriptRemovesDenyAfterFailure(t *testing.T) {
 			{name: "ACLDirectoryLock", o: replayOptions{fail: aclDirectoryPrefix + "[0-9]+ /inheritance:r"}, wantErr: `were not applied: icacls /inheritance:r`},
 			{name: "Restore", o: replayOptions{fail: "/restore"}, wantErr: `were not applied: icacls /restore`},
 		}
-		mutants := failureInjectionMutants(t, scriptRunner{host: r.host, runnerKind: fullCommand})
+		parser := scriptRunner{host: r.host, runnerKind: fullCommand}
+		requireFullLanguage(t, parser)
+		mutants := failureInjectionMutants(t, parser)
 		for i, m := range mutants {
 			failures = append(failures, failure{name: fmt.Sprintf("Statement%d", i+1), o: replayOptions{script: m}, wantErr: fmt.Sprintf("INJECTED FAILURE %d", i+1)})
 		}
