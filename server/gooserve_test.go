@@ -126,6 +126,9 @@ func TestGCSListPrefix(t *testing.T) {
 		{"repo", "packages", "repo/packages/"},
 		{"repo", "a/b", "repo/a/b/"},
 		{"repo", "", "repo"},
+		{"", "packages", "packages/"},
+		{"", "a/b", "a/b/"},
+		{"", "", ""},
 	} {
 		if got := gcsListPrefix(tc.folder, tc.packageLoc); got != tc.want {
 			t.Errorf("gcsListPrefix(%q, %q) = %q, want %q", tc.folder, tc.packageLoc, got, tc.want)

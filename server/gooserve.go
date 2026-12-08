@@ -202,12 +202,13 @@ func normalizePackagePath(p string) string {
 // gcsListPrefix returns the object prefix runSync lists in a GCS bucket for
 // the packages under folder/packageLoc. When packageLoc is set, the prefix
 // ends with a slash, which keeps sibling prefixes such as <packageLoc>_old out
-// of the listing. Otherwise it is folder unchanged.
+// of the listing, and has no leading slash for a bucket-only root, where
+// folder is empty. Otherwise it is folder unchanged.
 func gcsListPrefix(folder, packageLoc string) string {
 	if packageLoc == "" {
 		return folder
 	}
-	return fmt.Sprintf("%s/%s/", folder, packageLoc)
+	return path.Join(folder, packageLoc) + "/"
 }
 
 // newMux returns the handler gooserve serves: the index at /<repoName>/index,
