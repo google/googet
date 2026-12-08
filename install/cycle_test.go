@@ -179,9 +179,10 @@ func TestFromRepoAnnouncesResolvedPackages(t *testing.T) {
 // TestFromRepoDependencyCycles checks that cycles back to the package being
 // installed, longer cycles, cycles through a Provides entry, cycles that
 // don't pass through the package being installed, cycles that come back
-// through an arch-less dependency, and dependencies back to a different
-// version of the package being installed all fail with an error naming the
-// packages and versions, before any package is downloaded or installed.
+// through an arch-less dependency, and dependencies back to the same or a
+// different version of the package being installed all fail with an error
+// naming the packages and versions, before any package is downloaded or
+// installed.
 func TestFromRepoDependencyCycles(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -233,16 +234,38 @@ func TestFromRepoDependencyCycles(t *testing.T) {
 			want: "cannot install A.x86_64: dependency cycle A.x86_64.1 -> B.noarch.1 -> A.x86_64.1",
 		},
 		{
-			// B's arch-less dependency on A resolves to the preferred
-			// A.noarch, not to the A.x86_64 being installed.
-			name: "arch-less dependency resolving to another arch",
+			// B's arch-less dependency on A is met by the A.x86_64 being
+			// installed, as it would be by an installed A.x86_64, even
+			// though the repo prefers A.noarch.
+			name: "arch-less dependency met by the arch being installed",
 			packages: []goolib.PkgSpec{
 				{Name: "A", Arch: "x86_64", Version: "1", PkgDependencies: map[string]string{"B": "1"}},
 				{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"B": "1"}},
 				{Name: "B", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"A": "1"}},
 			},
 			arch: "x86_64",
-			want: "cannot install A.x86_64: dependency cycle B.noarch.1 -> A.noarch.1 -> B.noarch.1",
+			want: "cannot install A.x86_64: dependency cycle A.x86_64.1 -> B.noarch.1 -> A.x86_64.1",
+		},
+		{
+			// A dependency on the package itself keeps its own error.
+			name: "depends on itself",
+			packages: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"A": "1"}},
+			},
+			want: "dependency A of A.noarch resolves to the package itself",
+		},
+		{
+			// The A being installed meets B's dependency, so the cycle
+			// ends there rather than at the newer A in the repo.
+			name: "back to the installed version when a newer one exists",
+			packages: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "2", PkgDependencies: map[string]string{"B": "1"}},
+				{Name: "A", Arch: "noarch", Version: "3"},
+				{Name: "B", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"A": "1"}},
+			},
+			arch:    "noarch",
+			version: "2",
+			want:    "cannot install A.noarch: dependency cycle A.noarch.2 -> B.noarch.1 -> A.noarch.2",
 		},
 		{
 			// B needs a newer A than the one being installed, so both

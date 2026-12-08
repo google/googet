@@ -159,6 +159,14 @@ func installDeps(ctx context.Context, ps *goolib.PkgSpec, cache string, rm clien
 			logger.Infof("Dependency met: %s.%s with version greater than %s installed or provided", pi.Name, pi.Arch, ver)
 			continue
 		}
+		// A package further up the chain that meets the dependency closes a
+		// cycle at that version, whichever version the repo would pick. A
+		// dependency of ps on itself is left to the check below.
+		if i := slices.IndexFunc(chain, func(c goolib.PackageInfo) bool {
+			return !(c.Name == ps.Name && c.Arch == ps.Arch) && meetsDependency(c, pi.Name, pi.Arch, ver)
+		}); i >= 0 {
+			return cycleError(chain, i, chain[i])
+		}
 
 		installedArch, isLocked, _, _, err := db.InstalledLockState(pi.Name)
 		if err != nil {
@@ -180,6 +188,27 @@ func installDeps(ctx context.Context, ps *goolib.PkgSpec, cache string, rm clien
 	return resolveReplacements(ctx, ps, dbOnly, downloader, db)
 }
 
+// meetsDependency reports whether pi meets a dependency on name at version
+// ver or later, and on arch if arch isn't empty, matched as minInstalled
+// matches an installed package. A version that doesn't parse doesn't meet it.
+func meetsDependency(pi goolib.PackageInfo, name, arch, ver string) bool {
+	if pi.Name != name || (arch != "" && pi.Arch != arch) {
+		return false
+	}
+	c, err := goolib.Compare(ver, pi.Ver)
+	return err == nil && c < 1
+}
+
+// cycleError returns the error for a dependency cycle that runs from chain[i]
+// down the chain and back to back, the package that closes it.
+func cycleError(chain []goolib.PackageInfo, i int, back goolib.PackageInfo) error {
+	var path []string
+	for _, c := range append(slices.Clone(chain[i:]), back) {
+		path = append(path, c.String())
+	}
+	return fmt.Errorf("cannot install %s.%s: dependency cycle %s", chain[0].Name, chain[0].Arch, strings.Join(path, " -> "))
+}
+
 // FromRepo installs a package and all dependencies from a repository.
 func FromRepo(ctx context.Context, pi goolib.PackageInfo, repo, cache string, rm client.RepoMap, archs []string, dbOnly, force bool, downloader *client.Downloader, db *googetdb.GooDB) error {
 	return fromRepo(ctx, pi, repo, cache, rm, archs, dbOnly, force, downloader, db, nil)
@@ -188,8 +217,10 @@ func FromRepo(ctx context.Context, pi goolib.PackageInfo, repo, cache string, rm
 // fromRepo is FromRepo for a package that is a dependency of the packages in
 // chain. A package whose name and arch are already in chain depends on itself
 // through a cycle, which is an error: installing it would recurse forever.
-// That includes a dependency on a different version of a package in chain,
-// which can't be installed alongside it; the error shows the versions.
+// installDeps reports a cycle back to a package in chain whose version meets
+// the dependency; this check catches a dependency on a different version of a
+// package in chain, which can't be installed alongside it, and the error
+// shows the versions.
 func fromRepo(ctx context.Context, pi goolib.PackageInfo, repo, cache string, rm client.RepoMap, archs []string, dbOnly, force bool, downloader *client.Downloader, db *googetdb.GooDB, chain []goolib.PackageInfo) error {
 	if goolib.Interrupted() != nil {
 		return goolib.ErrInterrupted
@@ -221,11 +252,7 @@ func fromRepo(ctx context.Context, pi goolib.PackageInfo, repo, cache string, rm
 	}
 	this := goolib.PackageInfo{Name: rs.PackageSpec.Name, Arch: rs.PackageSpec.Arch, Ver: rs.PackageSpec.Version}
 	if i := slices.IndexFunc(chain, func(c goolib.PackageInfo) bool { return c.Name == this.Name && c.Arch == this.Arch }); i >= 0 {
-		var path []string
-		for _, c := range append(slices.Clone(chain[i:]), this) {
-			path = append(path, c.String())
-		}
-		return fmt.Errorf("cannot install %s.%s: dependency cycle %s", chain[0].Name, chain[0].Arch, strings.Join(path, " -> "))
+		return cycleError(chain, i, this)
 	}
 	// Announced only now, so that the resolved version is shown and a package
 	// that closes a dependency cycle isn't announced.
