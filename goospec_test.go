@@ -14,8 +14,10 @@ limitations under the License.
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -159,5 +161,53 @@ func TestGooSpecVersionLine(t *testing.T) {
 	}
 	if gs.PackageSpec.Version != vs[0] {
 		t.Errorf("rendered Version = %q, want %q from the version line", gs.PackageSpec.Version, vs[0])
+	}
+}
+
+// TestGooSpecReleaseNotes checks that release.yml's
+// sed -n '/^  "releaseNotes": \[$/,/^  \],$/p' googet.goospec
+// finds the same release notes as the rendered spec, and that the first entry
+// is for the version in the version line.
+func TestGooSpecReleaseNotes(t *testing.T) {
+	b, err := os.ReadFile("googet.goospec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var block []string
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if block == nil && line != `  "releaseNotes": [` {
+			continue
+		}
+		block = append(block, line)
+		if line == "  ]," {
+			break
+		}
+	}
+	if len(block) == 0 || block[len(block)-1] != "  ]," {
+		t.Fatal(`googet.goospec has no "releaseNotes" block in the format release.yml reads`)
+	}
+	block[len(block)-1] = "  ]"
+	var raw struct{ ReleaseNotes []string }
+	if err := json.Unmarshal([]byte("{"+strings.Join(block, "\n")+"}"), &raw); err != nil {
+		t.Fatalf("parsing the releaseNotes block as release.yml does: %v", err)
+	}
+	gs, err := goolib.ReadGooSpec("googet.goospec", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(raw.ReleaseNotes, gs.PackageSpec.ReleaseNotes) {
+		t.Errorf("releaseNotes read as release.yml does = %q, want the rendered %q", raw.ReleaseNotes, gs.PackageSpec.ReleaseNotes)
+	}
+	if len(raw.ReleaseNotes) == 0 {
+		t.Fatal("googet.goospec has no release notes")
+	}
+	vs := goospecVersions(t)
+	if len(vs) == 0 {
+		t.Fatal("googet.goospec has no version line in the format release.yml reads")
+	}
+	version, _, _ := strings.Cut(vs[0], "@")
+	if !regexp.MustCompile(`^` + regexp.QuoteMeta(version) + `\s`).MatchString(raw.ReleaseNotes[0]) {
+		t.Errorf("first releaseNotes entry %q does not start with version %s and a space, which release.yml requires", raw.ReleaseNotes[0], version)
 	}
 }

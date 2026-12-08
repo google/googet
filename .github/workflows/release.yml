@@ -3,9 +3,10 @@ name: Release
 # Builds googet for Windows x64 and ARM64 and publishes a GitHub release with,
 # per architecture, the googet package (.goo) built from googet.goospec and a
 # zip of the portable googet.exe with its licence notices, plus SHA256SUMS of
-# those files. The version comes from googet.goospec; a version with a
-# pre-release suffix, such as 3.5.0-rc1, is published as a pre-release. See
-# "Release builds" in README.md.
+# those files, and attests the build provenance of every file. The version and
+# release notes come from googet.goospec; a version with a pre-release suffix,
+# such as 3.5.0-rc1, is published as a pre-release. See "Release builds" in
+# README.md.
 #
 # To add an architecture, update this description, the build and smoke-test
 # matrices, and the release job's file list and release notes here, the
@@ -35,6 +36,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       pkg_version: ${{ steps.version.outputs.pkg_version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
+      notes: ${{ steps.version.outputs.notes }}
     steps:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:
@@ -99,10 +101,33 @@ jobs:
         if [[ $version == *-* ]]; then
           prerelease=true
         fi
+        # The release notes are the first releaseNotes entry, which must be
+        # for this version, and the indented entries that continue it.
+        # goospec_test.go reads releaseNotes the same way; keep them in sync.
+        notes=$(
+          {
+            echo '{'
+            sed -n '/^  "releaseNotes": \[$/,/^  \],$/p' googet.goospec | sed '$ s/,$//'
+            echo '}'
+          } | jq -r '.releaseNotes[]' |
+            awk 'NR == 1 || (!done && /^[[:space:]]/) { print; next } { done = 1 }'
+        )
+        first=${notes%%$'\n'*}
+        if [[ $first != "$version"[[:space:]]* ]]; then
+          echo "The first releaseNotes entry in googet.goospec is not for $version: '$first'" >&2
+          exit 1
+        fi
+        # Turn the entries into a Markdown list. Escape '<' so text such as
+        # <name> isn't taken as HTML.
+        notes=$(sed -e 's/^[[:space:]]*//' -e 's/^- *//' -e 's/^/- /' -e 's/</\&lt;/g' <<<"${notes#"$version"}")
+        delimiter="notes_$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
         {
           echo "version=$version"
           echo "pkg_version=$pkg_version"
           echo "prerelease=$prerelease"
+          echo "notes<<$delimiter"
+          printf '%s\n' "$notes"
+          echo "$delimiter"
         } >> "$GITHUB_OUTPUT"
 
   # The checks in go.yml, so a release is only built from a commit whose tests
@@ -308,11 +333,16 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: write
+      # For the build provenance attestation: id-token to get a signing
+      # certificate, attestations to store the attestation.
+      id-token: write
+      attestations: write
     env:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.version.outputs.version }}
       PKG_VERSION: ${{ needs.version.outputs.pkg_version }}
       PRERELEASE: ${{ needs.version.outputs.prerelease }}
+      NOTES: ${{ needs.version.outputs.notes }}
     defaults:
       run:
         shell: bash
@@ -339,7 +369,17 @@ jobs:
           exit 1
         fi
         sha256sum -- "${files[@]}" > SHA256SUMS
-        sha256sum -c SHA256SUMS
+
+    # Signs a SLSA build provenance attestation for every release file, so
+    # users can check with 'gh attestation verify' that a file was built by
+    # this workflow from this repository, not just that it matches SHA256SUMS.
+    - name: Attest build provenance
+      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      with:
+        subject-path: |
+          dist/*.zip
+          dist/*.goo
+          dist/SHA256SUMS
 
     - name: Publish release
       working-directory: dist
@@ -391,8 +431,12 @@ jobs:
           if [[ $PRERELEASE == true ]]; then
             flags+=(--prerelease)
           fi
-          notes="GooGet $VERSION for Windows x64 and ARM64, built from $GITHUB_SHA. See \"Release builds\" in README.md for the files."
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          {
+            printf 'GooGet %s for Windows x64 and ARM64, built from %s. See "Release builds" in README.md for the files and how to verify them.\n\n' "$VERSION" "$GITHUB_SHA"
+            printf '## Changes\n\n%s\n' "$NOTES"
+          } > "$notes_file"
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "GooGet $VERSION" --notes "$notes" "${flags[@]}" -- "${files[@]}"
+            --title "GooGet $VERSION" --notes-file "$notes_file" "${flags[@]}" -- "${files[@]}"
         fi
         gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false

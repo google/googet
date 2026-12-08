@@ -48,15 +48,26 @@ the tag at the commit it ran on. The tag must be `v` followed by the version in
 `googet.goospec` without the `@release` suffix (`v3.5.0` for `3.5.0@0`), and a
 version with a pre-release suffix, such as `3.5.0-rc1`, is published as a
 pre-release. For major version 2 and above, the module path in `go.mod` must end
-with `/vN` matching the release major version. After the tests pass on Linux and
-Windows and each package has been installed on a fresh Windows x64 and ARM64
-machine, it publishes:
+with `/vN` matching the release major version, so tag a new major version only
+after the module path has moved to it; otherwise the workflow stops before
+building anything. The first `releaseNotes` entry in `googet.goospec` must start
+with the version (`3.5.0 - ...`); it and the indented entries after it become
+the release notes. After the tests pass on Linux and Windows and each package
+has been installed on a fresh Windows x64 and ARM64 machine, it publishes:
 
 *   `googet-VERSION-windows-x64.zip` and `googet-VERSION-windows-arm64.zip`:
     the portable googet.exe with its licence notices.
 *   `googet.x86_64.VERSION@RELEASE.goo` and `googet.arm64.VERSION@RELEASE.goo`:
     the googet packages (googet calls the x64 architecture `x86_64`).
 *   `SHA256SUMS`: SHA-256 checksums of the files above.
+
+Each of these files also has a signed build provenance attestation, which shows
+that it was built by the Release workflow of this repository and from which
+commit. To check a downloaded file, use the GitHub CLI:
+
+```
+gh attestation verify googet-VERSION-windows-x64.zip -R google/googet
+```
 
 The release is created as a draft, its files are uploaded, and then it is
 published. The workflow refuses to publish if the tag points to a different
