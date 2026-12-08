@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/google/googet/v2/goolib"
 )
 
@@ -52,8 +51,8 @@ func (f *relFixture) listDeps(t *testing.T, archs ...string) []string {
 }
 
 // TestListDepsListsEachPackageOnce checks that the dependency listing shown
-// before an install names each package once, for a shared dependency and for
-// a dependency cycle.
+// before an install names each package once, depth first and in name order,
+// for a shared dependency and for a dependency cycle.
 func TestListDepsListsEachPackageOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -68,7 +67,7 @@ func TestListDepsListsEachPackageOnce(t *testing.T) {
 				{Name: "C", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"D": "1"}},
 				{Name: "D", Arch: "noarch", Version: "1"},
 			},
-			want: []string{"A.noarch.1", "B.noarch.1", "C.noarch.1", "D.noarch.1"},
+			want: []string{"A.noarch.1", "B.noarch.1", "D.noarch.1", "C.noarch.1"},
 		},
 		{
 			name: "cycle",
@@ -82,7 +81,7 @@ func TestListDepsListsEachPackageOnce(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRelFixture(t, nil, tc.packages)
 			got := f.listDeps(t, "noarch")
-			if diff := cmp.Diff(tc.want, got, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("ListDeps(A) (-want +got):\n%s", diff)
 			}
 		})
@@ -352,7 +351,7 @@ func TestListDepsKeepsEachArch(t *testing.T) {
 		{Name: "B", Arch: "noarch", Version: "1"},
 		{Name: "B", Arch: "x86_64", Version: "1"},
 	})
-	if diff := cmp.Diff([]string{"A.noarch.1", "B.noarch.1", "B.x86_64.1"}, f.listDeps(t, "noarch", "x86_64"), cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+	if diff := cmp.Diff([]string{"A.noarch.1", "B.noarch.1", "B.x86_64.1"}, f.listDeps(t, "noarch", "x86_64")); diff != "" {
 		t.Errorf("ListDeps(A) (-want +got):\n%s", diff)
 	}
 }
@@ -377,28 +376,26 @@ func TestPreviewDoesNotDetectCycle(t *testing.T) {
 }
 
 // TestCharacterizeCycleLeavesOffCycleDependencies pins that an install that
-// fails on a dependency cycle never installs a package on the cycle, but may
-// already have installed dependencies that aren't on it. Whether L is
-// installed depends on the order in which A's dependencies are visited, so
-// the test only checks that nothing other than L is installed.
+// fails on a dependency cycle never installs a package on the cycle, but
+// installs the dependencies that aren't on it and come before it in name
+// order: B is installed, while D, which comes after C, is not.
 //
 // Known wrong: a fix should detect the cycle before installing anything, and
 // then assert that nothing is installed.
 func TestCharacterizeCycleLeavesOffCycleDependencies(t *testing.T) {
 	f := newRelFixture(t, nil, []goolib.PkgSpec{
-		{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"L": "1", "B": "1"}},
-		{Name: "B", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"A": "1"}},
-		{Name: "L", Arch: "noarch", Version: "1"},
+		{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"D": "1", "C": "1", "B": "1"}},
+		{Name: "B", Arch: "noarch", Version: "1"},
+		{Name: "C", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"A": "1"}},
+		{Name: "D", Arch: "noarch", Version: "1"},
 	})
-	if err := fromRepoWithTimeout(t, f, "A", ""); err == nil || !strings.Contains(err.Error(), "dependency cycle A.noarch.1 -> B.noarch.1 -> A.noarch.1") {
+	if err := fromRepoWithTimeout(t, f, "A", ""); err == nil || !strings.Contains(err.Error(), "dependency cycle A.noarch.1 -> C.noarch.1 -> A.noarch.1") {
 		t.Fatalf("install A = %v, want a dependency cycle error", err)
 	}
-	for _, p := range f.installed(t) {
-		if p != "L.noarch.1" {
-			t.Errorf("installed %s, want at most L.noarch.1 installed", p)
-		}
+	if diff := cmp.Diff([]string{"B.noarch.1"}, f.installed(t)); diff != "" {
+		t.Errorf("installed packages (-want +got):\n%s", diff)
 	}
-	for _, name := range []string{"A", "B"} {
+	for _, name := range []string{"A", "C", "D"} {
 		if f.fileExists(name) {
 			t.Errorf("%s's file is installed, want it not installed", name)
 		}

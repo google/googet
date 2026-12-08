@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -146,8 +147,11 @@ func installDeps(ctx context.Context, ps *goolib.PkgSpec, cache string, rm clien
 	if err := resolveConflicts(ps, db); err != nil {
 		return err
 	}
-	// Check for and install any dependencies.
-	for p, ver := range ps.PkgDependencies {
+	// Check for and install any dependencies, in name order so that the
+	// packages installed before an error, and the cycle an error names, are
+	// the same on every run.
+	for _, p := range slices.Sorted(maps.Keys(ps.PkgDependencies)) {
+		ver := ps.PkgDependencies[p]
 		if goolib.Interrupted() != nil {
 			return goolib.ErrInterrupted
 		}
@@ -862,7 +866,7 @@ func installPkgInner(pkg string, ps *goolib.PkgSpec, dbOnly, force bool, db *goo
 }
 
 // listDeps adds pi and, transitively, its dependencies to dl for the install
-// prompt and dry run. It lists each package once and doesn't report a
+// prompt and dry run, depth first and in name order. It lists each package once and doesn't report a
 // dependency cycle, which fromRepo then refuses to install, so the preview of
 // a cyclic install succeeds while the install fails.
 func listDeps(pi goolib.PackageInfo, rm client.RepoMap, repo string, dl []goolib.PackageInfo, archs []string, db *googetdb.GooDB) ([]goolib.PackageInfo, error) {
@@ -874,7 +878,8 @@ func listDeps(pi goolib.PackageInfo, rm client.RepoMap, repo string, dl []goolib
 		return nil, err
 	}
 	dl = append(dl, pi)
-	for d, v := range rs.PackageSpec.PkgDependencies {
+	for _, d := range slices.Sorted(maps.Keys(rs.PackageSpec.PkgDependencies)) {
+		v := rs.PackageSpec.PkgDependencies[d]
 		di := goolib.PkgNameSplit(d)
 		installedArch, isLocked, _, _, err := db.InstalledLockState(di.Name)
 		if err != nil {
