@@ -393,32 +393,24 @@ func TestCharacterizeConflictsCheckedBeforeReplaces(t *testing.T) {
 	}
 }
 
-// TestCharacterizeReplaceDependentArchExact pins that an arch-less Replaces
-// entry misses dependents that name the replaced package with an arch, so
-// they stay installed with an unsatisfied dependency.
-//
-// Known wrong: a fix should treat D as a dependent of P.x86_64, whatever the
-// fix then decides to do with it.
-func TestCharacterizeReplaceDependentArchExact(t *testing.T) {
+// TestReplaceDependentArchExact checks that an arch-less Replaces entry also
+// removes dependents that name the replaced package with its installed arch,
+// so none is left installed with an unsatisfied dependency.
+func TestReplaceDependentArchExact(t *testing.T) {
 	f := newRelFixture(t,
 		[]goolib.PkgSpec{
 			{Name: "P", Arch: "x86_64", Version: "1"},
 			{Name: "D", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"P.x86_64": "1"}},
 		},
 		[]goolib.PkgSpec{{Name: "R", Arch: "noarch", Version: "1", Replaces: []string{"P"}}})
-	// Replace looks up P's dependents the same way.
-	deps, _, err := remove.EnumerateDeps(goolib.PackageInfo{Name: "P"}, f.db)
-	if err != nil {
-		t.Fatalf("EnumerateDeps(P): %v", err)
-	}
-	if _, ok := deps["D.noarch"]; ok {
-		t.Errorf("EnumerateDeps(P) = %v, want no D.noarch (today arch-qualified dependents are missed)", deps)
-	}
 	if err := f.install(t, "R"); err != nil {
 		t.Fatalf("install R: %v", err)
 	}
-	if diff := cmp.Diff([]string{"D.noarch.1", "R.noarch.1"}, f.installed(t)); diff != "" {
-		t.Errorf("installed packages after replace (-want +got):\n%s (today D is missed)", diff)
+	if diff := cmp.Diff([]string{"R.noarch.1"}, f.installed(t)); diff != "" {
+		t.Errorf("installed packages after replace (-want +got):\n%s", diff)
+	}
+	if f.fileExists("D") {
+		t.Errorf("D's file is still installed, want it removed")
 	}
 }
 

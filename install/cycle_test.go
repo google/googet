@@ -88,29 +88,31 @@ func TestListDepsListsEachPackageOnce(t *testing.T) {
 	}
 }
 
-// TestCharacterizeReplaceCycleWithoutArch pins that replacing a package that
-// is in a dependency cycle, when the Replaces entry doesn't name an arch,
-// removes the package and its dependent and then fails, leaving the
-// replacing package uninstalled. The replace path enumerates dependents under
-// the arch-less key "P.", while the cycle comes back to P under "P.noarch",
-// so P is removed as part of a cycle among its own dependents, and the final
-// removal of "P." finds it gone.
-//
-// Known wrong: a fix should resolve P to its installed arch first, so that D
-// is removed and then P, as googet remove P does, and R is installed.
-func TestCharacterizeReplaceCycleWithoutArch(t *testing.T) {
+// TestReplaceCycleWithoutArch checks that replacing a package that is in a
+// dependency cycle, when the Replaces entry doesn't name an arch, removes the
+// package and the dependent on the cycle, as googet remove does, and then
+// installs the replacing package. The entry is resolved to the installed
+// package's arch, so the cycle back to it is recognized.
+func TestReplaceCycleWithoutArch(t *testing.T) {
 	f := newRelFixture(t,
 		[]goolib.PkgSpec{
 			{Name: "P", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"D": "1"}},
 			{Name: "D", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"P": "1"}},
 		},
 		[]goolib.PkgSpec{{Name: "R", Arch: "noarch", Version: "1", Replaces: []string{"P"}}})
-	err := f.install(t, "R")
-	if want := "package P. is not installed"; err == nil || !strings.Contains(err.Error(), want) {
-		t.Fatalf("install R = %v, want an error containing %q", err, want)
+	if err := f.install(t, "R"); err != nil {
+		t.Fatalf("install R: %v", err)
 	}
-	if got := f.installed(t); len(got) != 0 {
-		t.Errorf("installed packages = %v, want none", got)
+	if diff := cmp.Diff([]string{"R.noarch.1"}, f.installed(t)); diff != "" {
+		t.Errorf("installed packages (-want +got):\n%s", diff)
+	}
+	for _, name := range []string{"P", "D"} {
+		if f.fileExists(name) {
+			t.Errorf("%s's file is still installed, want it removed", name)
+		}
+	}
+	if !f.fileExists("R") {
+		t.Errorf("R's file isn't installed")
 	}
 }
 

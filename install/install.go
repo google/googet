@@ -123,6 +123,15 @@ func resolveReplacements(ctx context.Context, ps *goolib.PkgSpec, dbOnly bool, d
 		if !ins {
 			continue
 		}
+		// An entry without an arch names the installed package by its own
+		// arch, so that a dependency cycle back to it is recognized.
+		if pi.Arch == "" {
+			ps, err := db.FetchPkg(pi)
+			if err != nil {
+				return err
+			}
+			pi.Arch = ps.PackageSpec.Arch
+		}
 		deps, _, err := remove.EnumerateDeps(pi, db)
 		if err != nil {
 			return err
