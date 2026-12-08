@@ -150,9 +150,9 @@ func TestBuildMatchesOldBuildWithoutCycles(t *testing.T) {
 
 // TestRemovalOrder covers chains, diamonds and cycles, including no map at
 // all, layers whose input isn't sorted, several packages in a cycle with
-// root, and cycle errors that must leave out the packages that are only
-// blocked by the cycle. It also checks that removalOrder doesn't modify
-// deps.
+// root, and cycles that don't include root, which must be broken before the
+// packages they block and after the cycles that depend on them. It also
+// checks that removalOrder doesn't modify deps.
 func TestRemovalOrder(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -160,7 +160,6 @@ func TestRemovalOrder(t *testing.T) {
 		root          string
 		want          []string
 		wantRootCycle []string
-		wantErr       string
 	}{
 		{name: "nil", deps: nil, root: "A"},
 		{name: "empty", deps: DepMap{}, root: "A"},
@@ -203,10 +202,10 @@ func TestRemovalOrder(t *testing.T) {
 			want: []string{"C", "B", "A."},
 		},
 		{
-			name:    "cycle not through root",
-			deps:    DepMap{"A": {"B", "L"}, "B": {"C"}, "C": {"B"}, "L": nil},
-			root:    "A",
-			wantErr: "cannot remove A: these packages depend on each other in a cycle: B, C; remove one of them first",
+			name: "cycle not through root",
+			deps: DepMap{"A": {"B", "L"}, "B": {"C"}, "C": {"B"}, "L": nil},
+			root: "A",
+			want: []string{"L", "B", "C"},
 		},
 		{
 			name: "dependent that isn't a key",
@@ -236,35 +235,36 @@ func TestRemovalOrder(t *testing.T) {
 		},
 		{
 			// B depends on A and C depends on B, but only C and D are
-			// on the cycle; removing B first would fail the same way.
-			name:    "packages blocked by a cycle aren't named",
-			deps:    DepMap{"A": {"B"}, "B": {"C"}, "C": {"D"}, "D": {"C"}},
-			root:    "A",
-			wantErr: "cannot remove A: these packages depend on each other in a cycle: C, D; remove one of them first",
+			// on the cycle, so B is removed after C.
+			name: "package blocked by a cycle",
+			deps: DepMap{"A": {"B"}, "B": {"C"}, "C": {"D"}, "D": {"C"}},
+			root: "A",
+			want: []string{"C", "B", "D"},
 		},
 		{
-			name:    "package that depends on itself",
-			deps:    DepMap{"A": {"B"}, "B": {"C", "B"}, "C": nil},
-			root:    "A",
-			wantErr: "cannot remove A: these packages depend on each other in a cycle: B; remove one of them first",
+			name: "package that depends on itself",
+			deps: DepMap{"A": {"B"}, "B": {"C", "B"}, "C": nil},
+			root: "A",
+			want: []string{"C", "B"},
 		},
 		{
-			name:    "two separate cycles",
-			deps:    DepMap{"A": {"B", "D"}, "B": {"C"}, "C": {"B"}, "D": {"E"}, "E": {"F"}, "F": {"D"}},
-			root:    "A",
-			wantErr: "cannot remove A: these packages depend on each other in a cycle: B, C, D, E, F; remove one of them first",
+			name: "two separate cycles",
+			deps: DepMap{"A": {"B", "D"}, "B": {"C"}, "C": {"B"}, "D": {"E"}, "E": {"F"}, "F": {"D"}},
+			root: "A",
+			want: []string{"B", "C", "D", "F", "E"},
+		},
+		{
+			// E depends on B, so the E and F cycle is broken first even
+			// though B comes first by name.
+			name: "cycle that depends on another cycle",
+			deps: DepMap{"A": {"B"}, "B": {"C", "E"}, "C": {"B"}, "E": {"F"}, "F": {"E"}},
+			root: "A",
+			want: []string{"E", "F", "B", "C"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := fmt.Sprint(tc.deps)
-			got, gotRootCycle, err := removalOrder(tc.deps, tc.root)
-			if tc.wantErr != "" {
-				if err == nil || err.Error() != tc.wantErr {
-					t.Fatalf("removalOrder() = %v, %v; want error %q", got, err, tc.wantErr)
-				}
-			} else if err != nil {
-				t.Fatalf("removalOrder(): %v", err)
-			}
+			got, gotRootCycle := removalOrder(tc.deps, tc.root)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("removalOrder() order (-want +got):\n%s", diff)
 			}
@@ -328,11 +328,10 @@ func installedNames(t *testing.T, db *googetdb.GooDB) []string {
 
 func TestAll(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		state   client.GooGetState
-		remove  string
-		want    []string // want lists the packages still installed afterwards.
-		wantErr string
+		name   string
+		state  client.GooGetState
+		remove string
+		want   []string // want lists the packages still installed afterwards.
 	}{
 		{
 			// D lists A twice in A's dependents. Before dependents were
@@ -348,21 +347,15 @@ func TestAll(t *testing.T) {
 			remove: "A",
 		},
 		{
-			name:    "cycle among dependents removes nothing",
-			state:   client.GooGetState{noarch("A"), noarch("L", "A"), noarch("B", "A", "C"), noarch("C", "B")},
-			remove:  "A",
-			want:    []string{"A", "B", "C", "L"},
-			wantErr: "B.noarch, C.noarch",
+			name:   "cycle among dependents",
+			state:  client.GooGetState{noarch("A"), noarch("L", "A"), noarch("B", "A", "C"), noarch("C", "B")},
+			remove: "A",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := newDB(t, tc.state)
-			err := allWithTimeout(t, db, tc.remove)
-			if tc.wantErr == "" && err != nil {
+			if err := allWithTimeout(t, db, tc.remove); err != nil {
 				t.Fatalf("All(%s): %v", tc.remove, err)
-			}
-			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
-				t.Fatalf("All(%s) = %v, want an error containing %q", tc.remove, err, tc.wantErr)
 			}
 			if diff := cmp.Diff(tc.want, installedNames(t, db)); diff != "" {
 				t.Errorf("installed packages (-want +got):\n%s", diff)
@@ -372,15 +365,15 @@ func TestAll(t *testing.T) {
 }
 
 // TestRemovalOrderLeavesBackingArrays checks that removalOrder doesn't write
-// to deps' slices, including the capacity beyond their length, on success and
-// on error.
+// to deps' slices, including the capacity beyond their length, with and
+// without a cycle that doesn't include root.
 func TestRemovalOrderLeavesBackingArrays(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		deps map[string][]string
 	}{
-		{name: "success", deps: map[string][]string{"A": {"B", "C"}, "B": {"C", "A"}, "C": nil}},
-		{name: "error", deps: map[string][]string{"A": {"B"}, "B": {"C", "D"}, "C": {"B"}, "D": nil}},
+		{name: "cycle through root", deps: map[string][]string{"A": {"B", "C"}, "B": {"C", "A"}, "C": nil}},
+		{name: "cycle not through root", deps: map[string][]string{"A": {"B"}, "B": {"C", "D"}, "C": {"B"}, "D": nil}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			deps := DepMap{}
@@ -437,15 +430,36 @@ func onCycle(deps DepMap, root string) []string {
 	return on
 }
 
+// reaches reports whether to can be reached from from through deps without
+// passing through root.
+func reaches(deps DepMap, from, to, root string) bool {
+	seen := map[string]bool{}
+	stack := []string{from}
+	for len(stack) > 0 {
+		d := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if d == to {
+			return true
+		}
+		if d == root || seen[d] {
+			continue
+		}
+		seen[d] = true
+		stack = append(stack, deps[d]...)
+	}
+	return false
+}
+
 // TestRemovalOrderProperties checks removalOrder over seeded random graphs
 // without cycles, with cycles through root and with cycles that don't pass
 // through root: every package but root is ordered once, after every package
 // that depends on it; rootCycle lists the packages root depends on; deps
-// isn't modified; the result doesn't depend on map order; and a cycle that
-// doesn't pass through root is an error naming exactly the packages on it.
+// isn't modified; and the result doesn't depend on map order. A package may
+// come before a package that depends on it only if the two are on a cycle
+// that doesn't pass through root.
 func TestRemovalOrderProperties(t *testing.T) {
 	rng := rand.New(rand.NewSource(2))
-	var cycleErrors, withRootCycle int
+	var otherCycles, withRootCycle int
 	for i := range 3000 {
 		n := 1 + rng.Intn(8)
 		name := func(j int) string { return fmt.Sprintf("p%d", j) }
@@ -481,20 +495,12 @@ func TestRemovalOrderProperties(t *testing.T) {
 			before[k] = slices.Clone(v)
 		}
 
-		order, rootCycle, err := removalOrder(deps, root)
+		order, rootCycle := removalOrder(deps, root)
 		if diff := cmp.Diff(before, map[string][]string(deps)); diff != "" {
 			t.Fatalf("graph %d %v: removalOrder modified deps (-before +after):\n%s", i, before, diff)
 		}
-		if wantOn := onCycle(deps, root); len(wantOn) > 0 {
-			want := fmt.Sprintf("cannot remove %s: these packages depend on each other in a cycle: %s; remove one of them first", root, strings.Join(wantOn, ", "))
-			if err == nil || err.Error() != want {
-				t.Fatalf("graph %d %v: removalOrder() = %v, %v; want error %q", i, deps, order, err, want)
-			}
-			cycleErrors++
-			continue
-		}
-		if err != nil {
-			t.Fatalf("graph %d %v: removalOrder(): %v", i, deps, err)
+		if len(onCycle(deps, root)) > 0 {
+			otherCycles++
 		}
 		pos := map[string]int{}
 		for p, pkg := range order {
@@ -520,7 +526,7 @@ func TestRemovalOrderProperties(t *testing.T) {
 				if _, ok := pos[d]; !ok {
 					t.Fatalf("graph %d %v: order %v leaves out %s", i, deps, order, d)
 				}
-				if pkg != root && pos[d] > pos[pkg] {
+				if pkg != root && pos[d] > pos[pkg] && !reaches(deps, d, pkg, root) {
 					t.Fatalf("graph %d %v: order %v removes %s before its dependent %s", i, deps, order, pkg, d)
 				}
 			}
@@ -536,34 +542,14 @@ func TestRemovalOrderProperties(t *testing.T) {
 		for k, v := range before {
 			again[k] = slices.Clone(v)
 		}
-		order2, rootCycle2, err := removalOrder(again, root)
-		if err != nil || !slices.Equal(order, order2) || !slices.Equal(rootCycle, rootCycle2) {
-			t.Fatalf("graph %d %v: second removalOrder() = %v, %v, %v; want %v, %v", i, deps, order2, rootCycle2, err, order, rootCycle)
+		order2, rootCycle2 := removalOrder(again, root)
+		if !slices.Equal(order, order2) || !slices.Equal(rootCycle, rootCycle2) {
+			t.Fatalf("graph %d %v: second removalOrder() = %v, %v; want %v, %v", i, deps, order2, rootCycle2, order, rootCycle)
 		}
 	}
-	t.Logf("%d graphs with a cycle error, %d with a cycle through root", cycleErrors, withRootCycle)
-	if cycleErrors == 0 || withRootCycle == 0 {
-		t.Errorf("generated %d graphs with a cycle error and %d with a cycle through root, want some of each", cycleErrors, withRootCycle)
-	}
-}
-
-// TestAllFollowingCycleAdvice checks that when removing A fails because C
-// and D depend on each other, the error names only C and D, and that
-// removing C, as the error advises, then succeeds and removes D first.
-func TestAllFollowingCycleAdvice(t *testing.T) {
-	db := newDB(t, client.GooGetState{noarch("A"), noarch("B", "A"), noarch("C", "B", "D"), noarch("D", "C")})
-	err := allWithTimeout(t, db, "A")
-	if want := "cannot remove A.noarch: these packages depend on each other in a cycle: C.noarch, D.noarch; remove one of them first"; err == nil || err.Error() != want {
-		t.Fatalf("All(A) = %v, want %q", err, want)
-	}
-	if diff := cmp.Diff([]string{"A", "B", "C", "D"}, installedNames(t, db)); diff != "" {
-		t.Errorf("installed packages after All(A) (-want +got):\n%s", diff)
-	}
-	if err := allWithTimeout(t, db, "C"); err != nil {
-		t.Fatalf("All(C): %v", err)
-	}
-	if diff := cmp.Diff([]string{"A", "B"}, installedNames(t, db)); diff != "" {
-		t.Errorf("installed packages after All(C) (-want +got):\n%s", diff)
+	t.Logf("%d graphs with a cycle not through root, %d with a cycle through root", otherCycles, withRootCycle)
+	if otherCycles == 0 || withRootCycle == 0 {
+		t.Errorf("generated %d graphs with a cycle not through root and %d with a cycle through root, want some of each", otherCycles, withRootCycle)
 	}
 }
 

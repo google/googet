@@ -305,11 +305,11 @@ func (deps DepMap) build(name, arch string, state client.GooGetState) {
 // package to its dependents, starting from root, so these are root's
 // transitive dependents. Root is removed last by contract, so a dependent of
 // root that root also depends on is removed before root; rootCycle lists the
-// dependents that root depends on directly. If the remaining packages depend
-// on each other in a cycle that doesn't include root, removalOrder returns an
-// error naming the packages on the cycle, and nothing should be removed. deps
-// is not modified.
-func removalOrder(deps DepMap, root string) (order, rootCycle []string, err error) {
+// dependents that root depends on directly. Every package is removed anyway,
+// so a cycle that doesn't include root is broken the same way: of a cycle
+// whose members have no dependents outside it, the first member by name is
+// removed before the rest. deps is not modified.
+func removalOrder(deps DepMap, root string) (order, rootCycle []string) {
 	pending := make(DepMap, len(deps))
 	for pkg, dependents := range deps {
 		pending[pkg] = slices.Clone(dependents)
@@ -336,7 +336,9 @@ func removalOrder(deps DepMap, root string) (order, rootCycle []string, err erro
 			}
 		}
 		if len(ready) == 0 {
-			return nil, nil, fmt.Errorf("cannot remove %s: these packages depend on each other in a cycle: %s; remove one of them first", root, strings.Join(cycleMembers(pending), ", "))
+			cycle := cycleToBreak(pending)
+			logger.Infof("Breaking the dependency cycle among %s by removing %s first", strings.Join(cycle, ", "), cycle[0])
+			ready = cycle[:1]
 		}
 		slices.Sort(ready)
 		for _, pkg := range ready {
@@ -344,20 +346,22 @@ func removalOrder(deps DepMap, root string) (order, rootCycle []string, err erro
 		}
 		order = append(order, ready...)
 	}
-	return order, rootCycle, nil
+	return order, rootCycle
 }
 
-// cycleMembers returns, sorted, the packages in deps that are on a
-// dependency cycle: the members of each strongly connected component with
-// more than one package, found with Tarjan's algorithm, and any package that
-// lists itself as a dependent.
-// Packages that are only blocked by a cycle, without being on one, are left
-// out. Dependents that aren't keys are ignored.
-func cycleMembers(deps DepMap) []string {
+// cycleToBreak returns, sorted, the members of a dependency cycle in deps, or
+// nil if there is none. It finds strongly connected components with Tarjan's
+// algorithm, which finishes a component only after every component that
+// depends on it, and returns the first one it finishes that is a cycle: more
+// than one package, or a package that lists itself as a dependent. When every
+// package in deps has a dependent, that component has no dependents outside
+// itself, so removing it first keeps every other package after its
+// dependents. Dependents that aren't keys are ignored.
+func cycleToBreak(deps DepMap) []string {
 	index := make(map[string]int, len(deps))
 	low := make(map[string]int, len(deps))
 	onStack := make(map[string]bool, len(deps))
-	var stack, members []string
+	var stack, cycle []string
 	var visit func(pkg string)
 	visit = func(pkg string) {
 		index[pkg] = len(index)
@@ -365,6 +369,9 @@ func cycleMembers(deps DepMap) []string {
 		stack = append(stack, pkg)
 		onStack[pkg] = true
 		for _, d := range deps[pkg] {
+			if cycle != nil {
+				return
+			}
 			if _, ok := deps[d]; !ok {
 				continue
 			}
@@ -375,7 +382,7 @@ func cycleMembers(deps DepMap) []string {
 				low[pkg] = min(low[pkg], index[d])
 			}
 		}
-		if low[pkg] != index[pkg] {
+		if cycle != nil || low[pkg] != index[pkg] {
 			return
 		}
 		i := slices.Index(stack, pkg)
@@ -385,16 +392,18 @@ func cycleMembers(deps DepMap) []string {
 			onStack[c] = false
 		}
 		if len(component) > 1 || slices.Contains(deps[pkg], pkg) {
-			members = append(members, component...)
+			cycle = slices.Sorted(slices.Values(component))
 		}
 	}
 	for _, pkg := range slices.Sorted(maps.Keys(deps)) {
+		if cycle != nil {
+			break
+		}
 		if _, seen := index[pkg]; !seen {
 			visit(pkg)
 		}
 	}
-	slices.Sort(members)
-	return members
+	return cycle
 }
 
 // EnumerateDeps returns a DepMap and list of dependencies for a package.
@@ -418,9 +427,9 @@ func EnumerateDeps(pi goolib.PackageInfo, db *googetdb.GooDB) (DepMap, []string,
 }
 
 // All removes a package and all dependent packages, each as mode describes.
-// Packages with no dependent packages will be removed first. The removal
-// order is worked out before anything is removed, so a dependency cycle that
-// prevents it fails without removing anything. deps is not modified.
+// Packages with no dependent packages will be removed first, and packages
+// that depend on each other in a cycle are ordered as removalOrder describes.
+// deps is not modified.
 func All(ctx context.Context, pi goolib.PackageInfo, deps DepMap, mode Mode, downloader *client.Downloader, db *googetdb.GooDB) error {
 	if !mode.valid() {
 		return fmt.Errorf("invalid removal mode %v", mode)
@@ -431,10 +440,7 @@ func All(ctx context.Context, pi goolib.PackageInfo, deps DepMap, mode Mode, dow
 	// deps includes an entry for pi itself, which removalOrder leaves out
 	// because pi is always uninstalled at the end.
 	root := pi.Name + "." + pi.Arch
-	order, rootCycle, err := removalOrder(deps, root)
-	if err != nil {
-		return err
-	}
+	order, rootCycle := removalOrder(deps, root)
 	for _, pkg := range rootCycle {
 		logger.Infof("%s, which %s depends on, also depends on %s; removing %s first", pkg, root, root, pkg)
 	}
