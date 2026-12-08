@@ -418,8 +418,9 @@ func (c canaryResult) ranInFullLanguageUnderPolicy(r scriptRunner) bool {
 }
 
 // runCanary runs canaryScript from dir in r, both as a script and
-// dot-sourced, and reports whether the outcome matches r.mode.
-func runCanary(r scriptRunner, dir string) canaryResult {
+// dot-sourced, and reports whether the outcome matches r.mode. Tests replace
+// it.
+var runCanary = func(r scriptRunner, dir string) canaryResult {
 	script, err := writeCanary(dir)
 	if err != nil {
 		return canaryResult{problem: err.Error()}
@@ -1580,6 +1581,45 @@ func simulateFileCanary(t *testing.T, c fileCanaryResult) {
 	})
 }
 
+// simulateCanary makes runCanary return c for every runner until the test
+// ends.
+func simulateCanary(t *testing.T, c canaryResult) {
+	t.Helper()
+	orig := runCanary
+	runCanary = func(scriptRunner, string) canaryResult { return c }
+	t.Cleanup(func() {
+		runCanary = orig
+		canaryResults.Clear()
+	})
+}
+
+func TestRanInFullLanguageUnderPolicy(t *testing.T) {
+	h := psHost{name: "FakeHost", exe: "fake"}
+	completed := canaryResult{problem: "canary completed", completed: true}
+	for _, tc := range []struct {
+		name     string
+		c        canaryResult
+		kind     runnerKind
+		hostMode string
+		want     bool
+	}{
+		{name: "CompletedUnderPolicy", c: completed, kind: constrainedCommand, hostMode: constrainedLanguage, want: true},
+		{name: "Blocked", c: canaryResult{}, kind: constrainedCommand, hostMode: constrainedLanguage},
+		{name: "Broken", c: canaryResult{problem: "canary broken"}, kind: constrainedCommand, hostMode: constrainedLanguage},
+		{name: "NotEnforced", c: completed, kind: constrainedCommand, hostMode: fullLanguage},
+		{name: "HostModeUnknown", c: completed, kind: constrainedCommand, hostMode: ""},
+		{name: "FullLanguageRunner", c: completed, kind: fullCommand, hostMode: constrainedLanguage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			simulateHostCommandMode(t, tc.hostMode)
+			r := scriptRunner{host: h, runnerKind: tc.kind}
+			if got := tc.c.ranInFullLanguageUnderPolicy(r); got != tc.want {
+				t.Errorf("%+v.ranInFullLanguageUnderPolicy(%s) with host mode %q = %v, want %v", tc.c, r, tc.hostMode, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestClassifyFileCanary(t *testing.T) {
 	h := psHost{name: "FakeHost"}
 	failed := errors.New("exit status 1")
@@ -1647,6 +1687,12 @@ func TestInstallScriptPolicyHelper(t *testing.T) {
 	simulateHostCommandMode(t, constrainedLanguage)
 	fake := psHost{name: "FakeHost", exe: "fake"}
 	blocked := fileCanaryResult{problem: "canary blocked", blocked: true}
+	// A canary that completes in a ConstrainedLanguage runner, as it does
+	// where scripts in the test's temporary directory run in FullLanguage.
+	// The cases that use it fake runCanary with it, so that their outcome
+	// doesn't depend on whether this machine's policy also constrains the
+	// temporary directory.
+	completed := canaryResult{problem: "canary completed", completed: true}
 	switch name {
 	case "FullLanguageCommand":
 		requireFullLanguage(t, scriptRunner{host: fake, runnerKind: fullCommand})
@@ -1662,10 +1708,10 @@ func TestInstallScriptPolicyHelper(t *testing.T) {
 	case "ConstrainedCommand":
 		requireFullLanguage(t, scriptRunner{host: fake, runnerKind: constrainedCommand})
 	case "ConstrainedCanary":
-		h := powerShell7(t)
-		requireHost(t, h)
-		requireConstrainedLanguage(t, scriptRunner{host: h, runnerKind: constrainedCommand})
+		simulateCanary(t, completed)
+		requireConstrainedLanguage(t, scriptRunner{host: fake, runnerKind: constrainedCommand})
 	case "CanaryTest":
+		simulateCanary(t, completed)
 		TestInstallScriptConstrainedLanguageCanary(t)
 	case "ForEachRunner":
 		forEachRunner(t, []runnerKind{fullCommand}, func(t *testing.T, r scriptRunner) {
@@ -1705,8 +1751,8 @@ func TestInstallScriptEnforcedPolicySkips(t *testing.T) {
 		{name: "FullLanguageFileBlocked", githubActions: true, status: "--- FAIL", want: []string{failed("FakeHost"), fullLanguageFileReason, "canary blocked"}},
 		{name: "FullLanguageFileBroken", status: "--- FAIL", want: []string{"precondition: canary broken"}},
 		{name: "ConstrainedCommand", status: "--- PASS", want: []string{helperReturn}},
-		{name: "ConstrainedCanary", needsHost: true, status: "--- SKIP", want: []string{skipped(pwsh.name), tempDirFullLanguageReason}},
-		{name: "ConstrainedCanary", needsHost: true, githubActions: true, status: "--- FAIL", want: []string{failed(pwsh.name), tempDirFullLanguageReason}},
+		{name: "ConstrainedCanary", status: "--- SKIP", want: []string{skipped("FakeHost"), tempDirFullLanguageReason}},
+		{name: "ConstrainedCanary", githubActions: true, status: "--- FAIL", want: []string{failed("FakeHost"), tempDirFullLanguageReason}},
 		{name: "CanaryTest", needsHost: true, status: "--- PASS", want: []string{"--- SKIP: TestInstallScriptPolicyHelper/" + pwsh.name + "/ConstrainedLanguage", tempDirFullLanguageReason, "--- SKIP: TestInstallScriptPolicyHelper/" + pwsh.name + "/FullLanguage", helperReturn}},
 		{name: "ForEachRunner", needsHost: true, status: "--- PASS", want: []string{"--- SKIP: TestInstallScriptPolicyHelper/" + pwsh.name + "/FullLanguage", skipped(pwsh.name), fullLanguageCommandReason, helperReturn}},
 		{name: "ForEachRunnerFileBlocked", needsHost: true, status: "--- PASS", want: []string{fileSkip, skipped(pwsh.name), fullLanguageFileReason, helperReturn}},
