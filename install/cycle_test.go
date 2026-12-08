@@ -89,13 +89,15 @@ func TestListDepsListsEachPackageOnce(t *testing.T) {
 }
 
 // TestCharacterizeReplaceCycleWithoutArch pins that replacing a package that
-// is in a dependency cycle fails, removing nothing, when the Replaces entry
-// doesn't name an arch. The replace path enumerates dependents under the
-// arch-less key "P.", while the cycle comes back to P under "P.noarch", so
-// the cycle isn't recognized as passing through the package being replaced.
+// is in a dependency cycle, when the Replaces entry doesn't name an arch,
+// removes the package and its dependent and then fails, leaving the
+// replacing package uninstalled. The replace path enumerates dependents under
+// the arch-less key "P.", while the cycle comes back to P under "P.noarch",
+// so P is removed as part of a cycle among its own dependents, and the final
+// removal of "P." finds it gone.
 //
 // Known wrong: a fix should resolve P to its installed arch first, so that D
-// is removed and then P, as googet remove P does.
+// is removed and then P, as googet remove P does, and R is installed.
 func TestCharacterizeReplaceCycleWithoutArch(t *testing.T) {
 	f := newRelFixture(t,
 		[]goolib.PkgSpec{
@@ -104,11 +106,11 @@ func TestCharacterizeReplaceCycleWithoutArch(t *testing.T) {
 		},
 		[]goolib.PkgSpec{{Name: "R", Arch: "noarch", Version: "1", Replaces: []string{"P"}}})
 	err := f.install(t, "R")
-	if want := "D.noarch, P.noarch"; err == nil || !strings.Contains(err.Error(), want) {
-		t.Fatalf("install R = %v, want a cycle error naming %q", err, want)
+	if want := "package P. is not installed"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("install R = %v, want an error containing %q", err, want)
 	}
-	if diff := cmp.Diff([]string{"D.noarch.1", "P.noarch.1"}, f.installed(t)); diff != "" {
-		t.Errorf("installed packages (-want +got):\n%s", diff)
+	if got := f.installed(t); len(got) != 0 {
+		t.Errorf("installed packages = %v, want none", got)
 	}
 }
 
