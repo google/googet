@@ -397,39 +397,6 @@ func TestRemovalOrderLeavesBackingArrays(t *testing.T) {
 	}
 }
 
-// onCycle returns, sorted, the packages other than root that can reach
-// themselves through deps without passing through root.
-func onCycle(deps DepMap, root string) []string {
-	var nodes []string
-	for k, v := range deps {
-		nodes = append(nodes, k)
-		nodes = append(nodes, v...)
-	}
-	slices.Sort(nodes)
-	nodes = slices.Compact(nodes)
-	var on []string
-	for _, n := range nodes {
-		if n == root {
-			continue
-		}
-		seen := map[string]bool{}
-		stack := slices.Clone(deps[n])
-		for len(stack) > 0 {
-			d := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if d == root || seen[d] {
-				continue
-			}
-			seen[d] = true
-			stack = append(stack, deps[d]...)
-		}
-		if seen[n] {
-			on = append(on, n)
-		}
-	}
-	return on
-}
-
 // reaches reports whether to can be reached from from through deps without
 // passing through root.
 func reaches(deps DepMap, from, to, root string) bool {
@@ -499,7 +466,15 @@ func TestRemovalOrderProperties(t *testing.T) {
 		if diff := cmp.Diff(before, map[string][]string(deps)); diff != "" {
 			t.Fatalf("graph %d %v: removalOrder modified deps (-before +after):\n%s", i, before, diff)
 		}
-		if len(onCycle(deps, root)) > 0 {
+		otherCycle := false
+		for pkg, dependents := range deps {
+			for _, d := range dependents {
+				if pkg != root && d != root && reaches(deps, d, pkg, root) {
+					otherCycle = true
+				}
+			}
+		}
+		if otherCycle {
 			otherCycles++
 		}
 		pos := map[string]int{}

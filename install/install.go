@@ -126,11 +126,11 @@ func resolveReplacements(ctx context.Context, ps *goolib.PkgSpec, dbOnly bool, d
 		// An entry without an arch names the installed package by its own
 		// arch, so that a dependency cycle back to it is recognized.
 		if pi.Arch == "" {
-			ps, err := db.FetchPkg(pi)
+			installed, err := db.FetchPkg(pi)
 			if err != nil {
 				return err
 			}
-			pi.Arch = ps.PackageSpec.Arch
+			pi.Arch = installed.PackageSpec.Arch
 		}
 		deps, _, err := remove.EnumerateDeps(pi, db)
 		if err != nil {
@@ -213,7 +213,7 @@ func meetsDependency(pi goolib.PackageInfo, name, arch, ver string) bool {
 }
 
 // cycleError returns the error for a dependency cycle that runs from chain[i]
-// down the chain and back to back, the package that closes it.
+// down the chain and ends at back, the package that closes the cycle.
 func cycleError(chain []goolib.PackageInfo, i int, back goolib.PackageInfo) error {
 	var path []string
 	for _, c := range append(slices.Clone(chain[i:]), back) {
@@ -875,9 +875,10 @@ func installPkgInner(pkg string, ps *goolib.PkgSpec, dbOnly, force bool, db *goo
 }
 
 // listDeps adds pi and, transitively, its dependencies to dl for the install
-// prompt and dry run, depth first and in name order. It lists each package once and doesn't report a
-// dependency cycle, which fromRepo then refuses to install, so the preview of
-// a cyclic install succeeds while the install fails.
+// prompt and dry run, depth first and in name order. It lists each package
+// once and doesn't report a dependency cycle, which fromRepo then refuses to
+// install, so the preview of a cyclic install succeeds while the install
+// fails.
 func listDeps(pi goolib.PackageInfo, rm client.RepoMap, repo string, dl []goolib.PackageInfo, archs []string, db *googetdb.GooDB) ([]goolib.PackageInfo, error) {
 	if slices.ContainsFunc(dl, func(d goolib.PackageInfo) bool { return d.Name == pi.Name && d.Arch == pi.Arch }) {
 		return dl, nil
