@@ -164,50 +164,103 @@ func TestGooSpecVersionLine(t *testing.T) {
 	}
 }
 
-// TestGooSpecReleaseNotes checks that release.yml's
-// sed -n '/^  "releaseNotes": \[$/,/^  \],$/p' googet.goospec
-// finds the same release notes as the rendered spec, and that the first entry
-// is for the version in the version line.
+// These are the patterns release.yml uses to read the release notes. They are
+// both sed/awk regular expressions and valid Go regular expressions.
+const (
+	// releaseNotesStart and releaseNotesEnd match the first and last lines of
+	// the releaseNotes array.
+	releaseNotesStart = `^  "releaseNotes": \[$`
+	releaseNotesEnd   = `^  \],$`
+	// releaseNotesContinuation matches an entry that continues the one before.
+	releaseNotesContinuation = `^[[:space:]]`
+)
+
+// releaseNotesCommands are the commands in release.yml that read the release
+// notes and check that they are for the release version. The test below
+// mirrors them, so it fails if release.yml no longer contains them literally.
+var releaseNotesCommands = []string{
+	`sed -n '/` + releaseNotesStart + `/,/` + releaseNotesEnd + `/p' googet.goospec | sed '$ s/,$//'`,
+	`jq -r '.releaseNotes[]'`,
+	`awk 'NR == 1 || (!done && /` + releaseNotesContinuation + `/) { print; next } { done = 1 }'`,
+	`first=${notes%%$'\n'*}`,
+	`if [[ $first != "$version"[[:space:]]* ]]; then`,
+}
+
+// TestGooSpecReleaseNotes checks that release.yml still contains
+// releaseNotesCommands, then reads the release notes from googet.goospec the
+// way those commands do and checks that the entries match the rendered spec,
+// that the first entry is for the version in the version line, and that the
+// entries after it are either indented or for an older version.
 func TestGooSpecReleaseNotes(t *testing.T) {
+	wf, err := os.ReadFile(".github/workflows/release.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range releaseNotesCommands {
+		if !strings.Contains(string(wf), c) {
+			t.Errorf("release.yml does not contain %s; update releaseNotesCommands and this test to match it", c)
+		}
+	}
+
 	b, err := os.ReadFile("googet.goospec")
 	if err != nil {
 		t.Fatal(err)
 	}
+	start := regexp.MustCompile(releaseNotesStart)
+	end := regexp.MustCompile(releaseNotesEnd)
 	var block []string
 	for _, line := range strings.Split(string(b), "\n") {
 		line = strings.TrimSuffix(line, "\r")
-		if block == nil && line != `  "releaseNotes": [` {
+		if block == nil && !start.MatchString(line) {
 			continue
 		}
 		block = append(block, line)
-		if line == "  ]," {
+		if len(block) > 1 && end.MatchString(line) {
 			break
 		}
 	}
-	if len(block) == 0 || block[len(block)-1] != "  ]," {
-		t.Fatal(`googet.goospec has no "releaseNotes" block in the format release.yml reads`)
+	if len(block) < 2 || !end.MatchString(block[len(block)-1]) {
+		t.Fatal("googet.goospec has no releaseNotes block that release.yml can read")
 	}
-	block[len(block)-1] = "  ]"
+	block[len(block)-1] = strings.TrimSuffix(block[len(block)-1], ",")
 	var raw struct{ ReleaseNotes []string }
 	if err := json.Unmarshal([]byte("{"+strings.Join(block, "\n")+"}"), &raw); err != nil {
-		t.Fatalf("parsing the releaseNotes block as release.yml does: %v", err)
+		t.Fatalf("parsing the releaseNotes block: %v", err)
 	}
 	gs, err := goolib.ReadGooSpec("googet.goospec", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(raw.ReleaseNotes, gs.PackageSpec.ReleaseNotes) {
-		t.Errorf("releaseNotes read as release.yml does = %q, want the rendered %q", raw.ReleaseNotes, gs.PackageSpec.ReleaseNotes)
+		t.Errorf("releaseNotes block = %q, want the rendered %q", raw.ReleaseNotes, gs.PackageSpec.ReleaseNotes)
 	}
 	if len(raw.ReleaseNotes) == 0 {
 		t.Fatal("googet.goospec has no release notes")
 	}
+
 	vs := goospecVersions(t)
 	if len(vs) == 0 {
 		t.Fatal("googet.goospec has no version line in the format release.yml reads")
 	}
 	version, _, _ := strings.Cut(vs[0], "@")
-	if !regexp.MustCompile(`^` + regexp.QuoteMeta(version) + `\s`).MatchString(raw.ReleaseNotes[0]) {
-		t.Errorf("first releaseNotes entry %q does not start with version %s and a space, which release.yml requires", raw.ReleaseNotes[0], version)
+	if !regexp.MustCompile(`^` + regexp.QuoteMeta(version) + `[[:space:]]`).MatchString(raw.ReleaseNotes[0]) {
+		t.Errorf("first releaseNotes entry %q does not start with version %s and whitespace, which release.yml requires", raw.ReleaseNotes[0], version)
+	}
+	continuation := regexp.MustCompile(releaseNotesContinuation)
+	notes := raw.ReleaseNotes[:1]
+	for _, n := range raw.ReleaseNotes[1:] {
+		if !continuation.MatchString(n) {
+			break
+		}
+		notes = append(notes, n)
+	}
+	// An entry for this release that is not indented would end the notes
+	// early and be left out of them, so the next entry must be for an older
+	// version.
+	if len(notes) < len(raw.ReleaseNotes) {
+		next := raw.ReleaseNotes[len(notes)]
+		if !regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+`).MatchString(next) || strings.HasPrefix(next, version) {
+			t.Errorf("releaseNotes entry %q after the %d entries for %s is neither indented nor for an older version", next, len(notes), version)
+		}
 	}
 }

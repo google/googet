@@ -103,7 +103,8 @@ jobs:
         fi
         # The release notes are the first releaseNotes entry, which must be
         # for this version, and the indented entries that continue it.
-        # goospec_test.go reads releaseNotes the same way; keep them in sync.
+        # TestGooSpecReleaseNotes in goospec_test.go mirrors these commands
+        # and fails if this file no longer contains them; change both together.
         notes=$(
           {
             echo '{'
