@@ -95,8 +95,8 @@ var openPackage = getReader
 // indexSource returns the Source to record in the index for the package at
 // pkgPath. Clients download a package from the repo URL's parent joined with
 // Source, and gooserve serves packageLoc from there, so a local package is
-// recorded as packageLoc/<file name> with forward slashes, whatever the root
-// and OS. A GCS package keeps its object name.
+// recorded as packageLoc/<file name> with forward slashes, whatever the local
+// root and OS. A GCS package keeps its object name.
 func indexSource(isGCSURL bool, packageLoc, pkgPath string) string {
 	if isGCSURL {
 		return pkgPath
@@ -199,6 +199,21 @@ func normalizePackagePath(p string) string {
 	return strings.Trim(path.Clean("/"+filepath.ToSlash(p)), "/")
 }
 
+// packagePathMoved reports whether normalizePackagePath changes which
+// directory p names rather than only how it is written, as it does for an
+// absolute p or one whose ".." elements climb above the root. A p with a
+// volume name also counts, since it can't name a directory under the root.
+func packagePathMoved(p string) bool {
+	if filepath.VolumeName(p) != "" {
+		return true
+	}
+	c := path.Clean(filepath.ToSlash(p))
+	if c == "." {
+		c = ""
+	}
+	return c != normalizePackagePath(p)
+}
+
 // gcsListPrefix returns the object prefix runSync lists in a GCS bucket for
 // the packages under folder/packageLoc. When packageLoc is set, the prefix
 // ends with a slash, which keeps sibling prefixes such as <packageLoc>_old out
@@ -240,6 +255,9 @@ func main() {
 	logger.Init("GooServe", *verbose, *systemLog, ioutil.Discard)
 
 	pkgPath := normalizePackagePath(*packagePath)
+	if packagePathMoved(*packagePath) {
+		logger.Warningf("-package_path %q is not a path under -root; using %q, relative to -root %q", *packagePath, pkgPath, *root)
+	}
 	if err := runSync(ctx, *root, pkgPath); err != nil {
 		logger.Error(err)
 	}

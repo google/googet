@@ -157,6 +157,43 @@ func TestNormalizePackagePath(t *testing.T) {
 	}
 }
 
+// TestPackagePathMoved checks which package paths main warns about.
+func TestPackagePathMoved(t *testing.T) {
+	type testCase struct {
+		in   string
+		want bool
+	}
+	tests := []testCase{
+		{"packages", false},
+		{"packages/", false},
+		{"./packages", false},
+		{"a//b/", false},
+		{"a/../b", false},
+		{filepath.Join("a", "b"), false},
+		{"", false},
+		{".", false},
+		{"/packages", true},
+		{"/", true},
+		{"..", true},
+		{"../pkgs", true},
+		{"a/../../b", true},
+	}
+	if runtime.GOOS == "windows" {
+		tests = append(tests,
+			testCase{`a\b`, false},
+			testCase{`\packages`, true},
+			testCase{`C:\packages`, true},
+			testCase{`C:packages`, true},
+			testCase{`\\server\share\packages`, true},
+		)
+	}
+	for _, tc := range tests {
+		if got := packagePathMoved(tc.in); got != tc.want {
+			t.Errorf("packagePathMoved(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
 // TestRunSyncIndexDownloads serves the index that runSync builds with
 // newMux, the handler main serves, and checks that a client downloads every
 // package from it.
