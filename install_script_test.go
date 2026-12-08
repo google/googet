@@ -1606,6 +1606,7 @@ func TestRanInFullLanguageUnderPolicy(t *testing.T) {
 		{name: "CompletedUnderPolicy", c: completed, kind: constrainedCommand, hostMode: constrainedLanguage, want: true},
 		{name: "Blocked", c: canaryResult{}, kind: constrainedCommand, hostMode: constrainedLanguage},
 		{name: "Broken", c: canaryResult{problem: "canary broken"}, kind: constrainedCommand, hostMode: constrainedLanguage},
+		{name: "CompletedNoProblem", c: canaryResult{completed: true}, kind: constrainedCommand, hostMode: constrainedLanguage},
 		{name: "NotEnforced", c: completed, kind: constrainedCommand, hostMode: fullLanguage},
 		{name: "HostModeUnknown", c: completed, kind: constrainedCommand, hostMode: ""},
 		{name: "FullLanguageRunner", c: completed, kind: fullCommand, hostMode: constrainedLanguage},
