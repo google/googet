@@ -17,15 +17,16 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"strings"
 )
 
 // JoinWithin joins name to dir like filepath.Join, and returns an error if the
 // cleaned result is outside dir. It compares path components rather than
 // string prefixes, so a sibling such as dir+"-evil" counts as outside. As with
 // filepath.Join, an absolute name is resolved under dir rather than rejected,
-// and the result is relative if dir is relative. The check is lexical and does
-// not follow symlinks.
+// and the result is relative if dir is relative. On Windows, a name with a
+// colon or a reserved device name such as NUL in any element is also
+// rejected, because it doesn't name a file under dir. The check is lexical and
+// does not follow symlinks.
 func JoinWithin(dir, name string) (string, error) {
 	if dir == "" {
 		return "", errors.New("empty directory")
@@ -35,8 +36,10 @@ func JoinWithin(dir, name string) (string, error) {
 		return "", err
 	}
 	rel, err := filepath.Rel(absDir, filepath.Join(absDir, name))
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("path traversal: %q is outside %q", name, dir)
+	// filepath.IsLocal rejects a rel that starts with "..", plus the colons and
+	// reserved names that Windows doesn't treat as file names.
+	if err != nil || !filepath.IsLocal(rel) {
+		return "", fmt.Errorf("path traversal: %q is not a path inside %q", name, dir)
 	}
 	// Join the checked relative path rather than name, so the result is the
 	// path that was checked even for a drive-relative dir such as "C:".

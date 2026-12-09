@@ -72,6 +72,17 @@ func TestJoinWithin(t *testing.T) {
 	})
 }
 
+func TestJoinWithinNonWindowsNames(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("colons and device names are ordinary file names only outside Windows")
+	}
+	dir := filepath.Join(t.TempDir(), "pkg")
+	checkJoinWithin(t, dir, []joinWithinCase{
+		{name: "file:stream", want: filepath.Join(dir, "file:stream")},
+		{name: "NUL", want: filepath.Join(dir, "NUL")},
+	})
+}
+
 func TestJoinWithinWindows(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("backslash is a path separator only on Windows")
@@ -82,11 +93,20 @@ func TestJoinWithinWindows(t *testing.T) {
 		{name: `..\file`, wantErr: true},
 		{name: `a\..\..\file`, wantErr: true},
 		{name: `..\pkg-evil\file`, wantErr: true},
-		// Volume and UNC prefixes in a later element are not special to
-		// filepath.Join, so they stay under dir as ordinary path elements.
-		{name: `C:\file`, want: dir + `\C:\file`},
-		{name: `C:foo`, want: dir + `\C:foo`},
+		// A UNC prefix in a later element is not special to filepath.Join, so
+		// it stays under dir as ordinary path elements.
 		{name: `\\server\share\file`, want: dir + `\server\share\file`},
+		// A colon in an element would name a drive or an alternate data
+		// stream rather than a file under dir.
+		{name: `C:\file`, wantErr: true},
+		{name: `C:foo`, wantErr: true},
+		{name: `file:stream`, wantErr: true},
+		{name: `a\file::$DATA`, wantErr: true},
+		// Reserved device names open a device rather than a file under dir.
+		{name: `NUL`, wantErr: true},
+		{name: `a\con`, wantErr: true},
+		{name: `COM1`, wantErr: true},
+		{name: `CONIN$`, wantErr: true},
 	})
 }
 
