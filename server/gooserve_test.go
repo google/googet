@@ -97,35 +97,38 @@ func TestIndexSource(t *testing.T) {
 	absRoot := filepath.Join(string(filepath.Separator)+"srv", "repo")
 	type testCase struct {
 		name       string
-		rootLoc    string
+		isGCSURL   bool
+		rootPrefix string
 		packageLoc string
 		pkgPath    string
 		want       string
 	}
 	tests := []testCase{
-		{name: "AbsoluteRoot", rootLoc: absRoot, packageLoc: "packages", pkgPath: filepath.Join(absRoot, "packages", "a.goo"), want: "packages/a.goo"},
-		{name: "RelativeRoot", rootLoc: "repo", packageLoc: "packages", pkgPath: filepath.Join("repo", "packages", "a.goo"), want: "packages/a.goo"},
-		{name: "NestedJoined", rootLoc: absRoot, packageLoc: filepath.Join("a", "b"), pkgPath: filepath.Join(absRoot, "a", "b", "a.goo"), want: "a/b/a.goo"},
-		{name: "NestedSlash", rootLoc: absRoot, packageLoc: "a/b", pkgPath: filepath.Join(absRoot, "a", "b", "a.goo"), want: "a/b/a.goo"},
-		{name: "EmptyPackageLoc", rootLoc: absRoot, packageLoc: "", pkgPath: filepath.Join(absRoot, "a.goo"), want: "a.goo"},
+		{name: "AbsoluteRoot", packageLoc: "packages", pkgPath: filepath.Join(absRoot, "packages", "a.goo"), want: "packages/a.goo"},
+		{name: "RelativeRoot", packageLoc: "packages", pkgPath: filepath.Join("repo", "packages", "a.goo"), want: "packages/a.goo"},
+		{name: "NestedJoined", packageLoc: filepath.Join("a", "b"), pkgPath: filepath.Join(absRoot, "a", "b", "a.goo"), want: "a/b/a.goo"},
+		{name: "NestedSlash", packageLoc: "a/b", pkgPath: filepath.Join(absRoot, "a", "b", "a.goo"), want: "a/b/a.goo"},
+		{name: "EmptyPackageLoc", packageLoc: "", pkgPath: filepath.Join(absRoot, "a.goo"), want: "a.goo"},
+		{name: "GCSBucketOnly", isGCSURL: true, packageLoc: "packages", pkgPath: "packages/a.goo", want: "packages/a.goo"},
+		{name: "GCSFolder", isGCSURL: true, rootPrefix: "folder/", packageLoc: "packages", pkgPath: "folder/packages/a.goo", want: "packages/a.goo"},
 	}
 	if runtime.GOOS == "windows" {
-		tests = append(tests, testCase{name: "WindowsBackslashes", rootLoc: `C:\srv\repo`, packageLoc: `a\b`, pkgPath: `C:\srv\repo\a\b\a.goo`, want: "a/b/a.goo"})
+		tests = append(tests, testCase{name: "WindowsBackslashes", packageLoc: `a\b`, pkgPath: `C:\srv\repo\a\b\a.goo`, want: "a/b/a.goo"})
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := indexSource(tc.rootLoc, tc.packageLoc, tc.pkgPath)
-			if err != nil || got != tc.want {
-				t.Errorf("indexSource(%q, %q, %q) = %q, %v, want %q", tc.rootLoc, tc.packageLoc, tc.pkgPath, got, err, tc.want)
+			if got := indexSource(tc.isGCSURL, tc.rootPrefix, tc.packageLoc, tc.pkgPath); got != tc.want {
+				t.Errorf("indexSource(%v, %q, %q, %q) = %q, want %q", tc.isGCSURL, tc.rootPrefix, tc.packageLoc, tc.pkgPath, got, tc.want)
 			}
 		})
 	}
 }
 
-// TestIndexSourceGCS checks the Source recorded for packages under a GCS root,
-// and that the URL a client builds from it, the way download.FromRepo does,
-// names the package's object. main writes the index for -repo_name myrepo to
-// <root>/myrepo/index, so clients use <root>/myrepo as the repo URL.
+// TestIndexSourceGCS checks the Source that runSync records for an object it
+// lists under a GCS root, and that the URL a client builds from that Source
+// names the object. The client joins Source to the parent of the repo URL, as
+// download.FromRepo does, and the repo URL is where main writes the index for
+// -repo_name myrepo.
 func TestIndexSourceGCS(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -144,11 +147,19 @@ func TestIndexSourceGCS(t *testing.T) {
 		{name: "BucketOnlyTrailingSlash", rootLoc: "gs://my-bucket/", packageLoc: "packages", object: "packages/a.goo", want: "packages/a.goo"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := indexSource(tc.rootLoc, tc.packageLoc, tc.object)
-			if err != nil || got != tc.want {
-				t.Fatalf("indexSource(%q, %q, %q) = %q, %v, want %q", tc.rootLoc, tc.packageLoc, tc.object, got, err, tc.want)
+			isGCSURL, _, folder := goolib.SplitGCSUrl(tc.rootLoc)
+			if !isGCSURL {
+				t.Fatalf("SplitGCSUrl(%q) is not a GCS URL", tc.rootLoc)
 			}
-			repo := strings.TrimRight(tc.rootLoc, "/") + "/myrepo"
+			rootPrefix, listPrefix := gcsPrefixes(folder, tc.packageLoc)
+			if !strings.HasPrefix(tc.object, listPrefix) {
+				t.Fatalf("object %q is not under the listing prefix %q", tc.object, listPrefix)
+			}
+			got := indexSource(true, rootPrefix, tc.packageLoc, tc.object)
+			if got != tc.want {
+				t.Fatalf("indexSource(true, %q, %q, %q) = %q, want %q", rootPrefix, tc.packageLoc, tc.object, got, tc.want)
+			}
+			repo := fmt.Sprintf("%s/%s", tc.rootLoc, "myrepo")
 			pkgURL, err := url.JoinPath(repo, "..", got)
 			if err != nil {
 				t.Fatal(err)
@@ -160,29 +171,20 @@ func TestIndexSourceGCS(t *testing.T) {
 	}
 }
 
-// TestIndexSourceGCSOutsideFolder checks that a GCS object outside the root
-// folder gets no Source, such as one under a sibling folder that the listing
-// for an empty packageLoc includes.
-func TestIndexSourceGCSOutsideFolder(t *testing.T) {
-	for _, object := range []string{"goorepos_old/a.goo", "other/a.goo", "goorepos/"} {
-		if got, err := indexSource("gs://my-bucket/goorepos", "", object); err == nil {
-			t.Errorf("indexSource(%q, %q, %q) = %q, want an error", "gs://my-bucket/goorepos", "", object, got)
-		}
-	}
-}
-
-// TestGCSListPrefix checks the GCS prefixes runSync lists.
-func TestGCSListPrefix(t *testing.T) {
-	for _, tc := range []struct{ folder, packageLoc, want string }{
-		{"repo", "packages", "repo/packages/"},
-		{"repo", "a/b", "repo/a/b/"},
-		{"repo", "", "repo"},
-		{"", "packages", "packages/"},
-		{"", "a/b", "a/b/"},
-		{"", "", ""},
+// TestGCSPrefixes checks the GCS prefixes that runSync lists and trims.
+func TestGCSPrefixes(t *testing.T) {
+	for _, tc := range []struct{ folder, packageLoc, wantRoot, wantList string }{
+		{"repo", "packages", "repo/", "repo/packages/"},
+		{"repo", "a/b", "repo/", "repo/a/b/"},
+		{"repo", "", "repo/", "repo/"},
+		{"repo/", "packages", "repo/", "repo/packages/"},
+		{"a/b", "packages", "a/b/", "a/b/packages/"},
+		{"", "packages", "", "packages/"},
+		{"", "a/b", "", "a/b/"},
+		{"", "", "", ""},
 	} {
-		if got := gcsListPrefix(tc.folder, tc.packageLoc); got != tc.want {
-			t.Errorf("gcsListPrefix(%q, %q) = %q, want %q", tc.folder, tc.packageLoc, got, tc.want)
+		if root, list := gcsPrefixes(tc.folder, tc.packageLoc); root != tc.wantRoot || list != tc.wantList {
+			t.Errorf("gcsPrefixes(%q, %q) = %q, %q, want %q, %q", tc.folder, tc.packageLoc, root, list, tc.wantRoot, tc.wantList)
 		}
 	}
 }

@@ -93,26 +93,15 @@ var syncConcurrency = runtime.GOMAXPROCS(0)
 var openPackage = getReader
 
 // indexSource returns the Source to record in the index for the package at
-// pkgPath under rootLoc. Clients download a package from the repo URL's parent
-// joined with Source. gooserve serves packageLoc from there, so a local package
-// is recorded as packageLoc/<file name> with forward slashes, whatever the local
-// root and OS. main writes the index for a GCS root to rootLoc/<repo name>, so
-// the parent is rootLoc and a GCS package is recorded as its object name
-// without the root folder. indexSource returns an error for a GCS object that
-// is not under the root folder, since no Source relative to rootLoc names it.
-func indexSource(rootLoc, packageLoc, pkgPath string) (string, error) {
-	isGCSURL, _, folder := goolib.SplitGCSUrl(rootLoc)
-	if !isGCSURL {
-		return path.Join(filepath.ToSlash(packageLoc), filepath.Base(pkgPath)), nil
+// pkgPath, relative to the root that holds the repo's index directory. A local
+// package is recorded as packageLoc/<file name> with forward slashes, whatever
+// the local root and OS. A GCS object is recorded as its name without
+// rootPrefix, the root prefix from gcsPrefixes.
+func indexSource(isGCSURL bool, rootPrefix, packageLoc, pkgPath string) string {
+	if isGCSURL {
+		return strings.TrimPrefix(pkgPath, rootPrefix)
 	}
-	folder = strings.TrimRight(folder, "/")
-	if folder == "" {
-		return pkgPath, nil
-	}
-	if src, ok := strings.CutPrefix(pkgPath, folder+"/"); ok && src != "" {
-		return src, nil
-	}
-	return "", fmt.Errorf("skipping GCS object %q: it is not under the root folder %q", pkgPath, folder)
+	return path.Join(filepath.ToSlash(packageLoc), filepath.Base(pkgPath))
 }
 
 func runSync(ctx context.Context, rootLoc, packageLoc string) error {
@@ -122,16 +111,19 @@ func runSync(ctx context.Context, rootLoc, packageLoc string) error {
 	var err error
 	var client *storage.Client
 
-	if isGCSURL, bucket, folder := goolib.SplitGCSUrl(rootLoc); isGCSURL {
-		folder = gcsListPrefix(folder, packageLoc)
-		logger.Infof("Scanning GCS bucket %q, prefix %q for packages...", bucket, folder)
+	isGCSURL, bucket, folder := goolib.SplitGCSUrl(rootLoc)
+	var rootPrefix string
+	if isGCSURL {
+		var listPrefix string
+		rootPrefix, listPrefix = gcsPrefixes(folder, packageLoc)
+		logger.Infof("Scanning GCS bucket %q, prefix %q for packages...", bucket, listPrefix)
 		client, err = storage.NewClient(ctx)
 		if err != nil {
 			return err
 		}
 		defer client.Close()
 
-		it := client.Bucket(bucket).Objects(ctx, &storage.Query{Prefix: folder})
+		it := client.Bucket(bucket).Objects(ctx, &storage.Query{Prefix: listPrefix})
 		for objAttr, err := it.Next(); err != iterator.Done; objAttr, err = it.Next() {
 			if err != nil {
 				return err
@@ -168,11 +160,7 @@ func runSync(ctx context.Context, rootLoc, packageLoc string) error {
 				wg.Done()
 			}()
 
-			src, err := indexSource(rootLoc, packageLoc, pkgPath)
-			if err != nil {
-				logger.Error(err)
-				return
-			}
+			var r io.ReadCloser
 
 			r, err := openPackage(ctx, client, rootLoc, packageLoc, pkgPath)
 			if err != nil {
@@ -196,7 +184,7 @@ func runSync(ctx context.Context, rootLoc, packageLoc string) error {
 			chksum := goolib.Checksum(r)
 			r.Close()
 
-			repoContents.add(src, chksum, spec)
+			repoContents.add(indexSource(isGCSURL, rootPrefix, packageLoc, pkgPath), chksum, spec)
 		}(pkgPath)
 	}
 	wg.Wait()
@@ -228,16 +216,22 @@ func packagePathMoved(p string) bool {
 	return c != normalizePackagePath(p)
 }
 
-// gcsListPrefix returns the object prefix runSync lists in a GCS bucket for
-// the packages under folder/packageLoc. When packageLoc is set, the prefix
-// ends with a slash, which keeps sibling prefixes such as <packageLoc>_old out
-// of the listing, and has no leading slash for a bucket-only root, where
-// folder is empty. Otherwise it is folder unchanged.
-func gcsListPrefix(folder, packageLoc string) string {
-	if packageLoc == "" {
-		return folder
+// gcsPrefixes returns the object prefixes of a GCS root whose folder is
+// folder: root, the prefix of the root folder, which indexSource trims from
+// object names, and list, the prefix of the packages under packageLoc, which
+// runSync lists. list starts with root, so every listed object does too. Each
+// ends with a slash, which keeps sibling folders such as <name>_old out of the
+// listing, unless it is empty, as for a bucket-only root. packageLoc must be
+// normalized.
+func gcsPrefixes(folder, packageLoc string) (root, list string) {
+	if folder = path.Join(folder); folder != "" {
+		root = folder + "/"
 	}
-	return path.Join(folder, packageLoc) + "/"
+	list = root
+	if packageLoc != "" {
+		list += packageLoc + "/"
+	}
+	return root, list
 }
 
 // newMux returns the handler gooserve serves: the index at /<repoName>/index,
