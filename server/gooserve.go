@@ -236,6 +236,17 @@ func gcsPrefixes(folder, packageLoc string) (root, list string) {
 	return root, list
 }
 
+// indexPath returns where -save_index writes the index:
+// <root>/<repoName>/index. A trailing slash on a GCS root is dropped, so the
+// object name matches the repo URL clients use, as gcsPrefixes does
+// for the package listing.
+func indexPath(root, repoName string) string {
+	if isGCSURL, _, _ := goolib.SplitGCSUrl(root); isGCSURL {
+		root = strings.TrimRight(root, "/")
+	}
+	return fmt.Sprintf("%s/%s/index", root, repoName)
+}
+
 // newMux returns the handler gooserve serves: the index at /<repoName>/index,
 // and the packages under rootLoc/packageLoc at /<packageLoc>/, which is where
 // clients look for them (see indexSource). packageLoc must be normalized.
@@ -281,7 +292,7 @@ func main() {
 			fmt.Println(string(out))
 		}
 		if *saveIndex {
-			index := fmt.Sprintf("%s/%s/index", *root, *repoName)
+			index := indexPath(*root, *repoName)
 			logger.Infof("Writing index to %q", index)
 			if isGCSURL, bucket, object := goolib.SplitGCSUrl(index); isGCSURL {
 				client, err := storage.NewClient(ctx)

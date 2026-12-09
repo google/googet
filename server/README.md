@@ -20,9 +20,7 @@ written to gs://my-bucket/goorepos/myrepo/index, packages are stored under
 gs://my-bucket/goorepos/packages, and clients use gs://my-bucket/goorepos/myrepo
 as the repo URL. Package paths in the index are relative to the `-root` folder,
 so the index must be at `<root>/<repo_name>/index`. If you use `-dump_index`
-instead, save its output there, creating the `<repo_name>` folder first. Pass
-`-root` without a trailing slash, since gooserve appends `/<repo_name>/index`
-to it as given.
+instead, save its output there, creating the `<repo_name>` folder first.
 
 ```cmd
 go run gooserve.go -repo_name myrepo -root gs://my-bucket/goorepos -package_path packages -save_index

@@ -127,8 +127,8 @@ func TestIndexSource(t *testing.T) {
 // TestIndexSourceGCS checks the Source that runSync records for an object it
 // lists under a GCS root, and that the URL a client builds from that Source
 // names the object. The client joins Source to the parent of the repo URL, as
-// download.FromRepo does, and the repo URL is where main writes the index for
-// -repo_name myrepo.
+// download.FromRepo does, and the repo URL is the folder indexPath writes the
+// index to for -repo_name myrepo.
 func TestIndexSourceGCS(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -159,13 +159,37 @@ func TestIndexSourceGCS(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("indexSource(true, %q, %q, %q) = %q, want %q", rootPrefix, tc.packageLoc, tc.object, got, tc.want)
 			}
-			repo := fmt.Sprintf("%s/%s", tc.rootLoc, "myrepo")
+			repo := strings.TrimSuffix(indexPath(tc.rootLoc, "myrepo"), "/index")
 			pkgURL, err := url.JoinPath(repo, "..", got)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if isGCSURL, bucket, object := goolib.SplitGCSUrl(pkgURL); !isGCSURL || bucket != "my-bucket" || object != tc.object {
 				t.Errorf("client download URL %q names bucket %q, object %q, want bucket %q, object %q", pkgURL, bucket, object, "my-bucket", tc.object)
+			}
+		})
+	}
+}
+
+// TestIndexPath checks where -save_index writes the index.
+func TestIndexPath(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		root string
+		want string
+	}{
+		{name: "GCSFolder", root: "gs://my-bucket/goorepos", want: "gs://my-bucket/goorepos/myrepo/index"},
+		{name: "GCSFolderTrailingSlash", root: "gs://my-bucket/goorepos/", want: "gs://my-bucket/goorepos/myrepo/index"},
+		{name: "GCSBucketOnly", root: "gs://my-bucket", want: "gs://my-bucket/myrepo/index"},
+		{name: "GCSBucketOnlyTrailingSlash", root: "gs://my-bucket/", want: "gs://my-bucket/myrepo/index"},
+		{name: "GCSHTTPSTrailingSlash", root: "https://storage.googleapis.com/my-bucket/goorepos/", want: "https://storage.googleapis.com/my-bucket/goorepos/myrepo/index"},
+		// Local roots are used as given; the file system ignores a doubled slash.
+		{name: "Local", root: "/tmp/goorepo", want: "/tmp/goorepo/myrepo/index"},
+		{name: "LocalTrailingSlash", root: "/tmp/goorepo/", want: "/tmp/goorepo//myrepo/index"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := indexPath(tc.root, "myrepo"); got != tc.want {
+				t.Errorf("indexPath(%q, %q) = %q, want %q", tc.root, "myrepo", got, tc.want)
 			}
 		})
 	}
