@@ -107,6 +107,10 @@ func TestJoinWithinWindows(t *testing.T) {
 		{name: `a\con`, wantErr: true},
 		{name: `COM1`, wantErr: true},
 		{name: `CONIN$`, wantErr: true},
+		// Only the cleaned path is checked, so an element that ".." cancels
+		// doesn't matter.
+		{name: `NUL\..\file`, want: filepath.Join(dir, "file")},
+		{name: `a:b\..\file`, want: filepath.Join(dir, "file")},
 	})
 }
 
