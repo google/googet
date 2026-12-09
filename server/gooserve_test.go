@@ -14,11 +14,15 @@ limitations under the License.
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
 	"testing"
@@ -26,7 +30,10 @@ import (
 
 	"cloud.google.com/go/storage"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/googet/v2/client"
+	"github.com/google/googet/v2/download"
 	"github.com/google/googet/v2/goolib"
+	"github.com/google/googet/v2/priority"
 	"github.com/google/googet/v2/testutil"
 	"github.com/google/logger"
 )
@@ -66,7 +73,8 @@ func TestRunSyncMixedCompression(t *testing.T) {
 		format := formats[i%len(formats)]
 		ps := goolib.PkgSpec{Name: fmt.Sprintf("pkg%d", i), Version: "1.0.0@1", Arch: "noarch"}
 		rs := testutil.GenGooCompressed(t, pkgDir, t.TempDir(), ps, format)
-		rs.Source = filepath.Join(pkgDir, rs.Source)
+		// Clients download packageLoc/<file> from the repo URL's parent.
+		rs.Source = "packages/" + rs.Source
 		want = append(want, rs)
 	}
 
@@ -80,6 +88,192 @@ func TestRunSyncMixedCompression(t *testing.T) {
 	}
 	if peak := open.peakValue(); peak > syncConcurrency {
 		t.Errorf("runSync had %d packages open at once, want at most %d", peak, syncConcurrency)
+	}
+}
+
+func TestIndexSource(t *testing.T) {
+	absRoot := filepath.Join(string(filepath.Separator)+"srv", "repo")
+	type testCase struct {
+		name       string
+		isGCSURL   bool
+		packageLoc string
+		pkgPath    string
+		want       string
+	}
+	tests := []testCase{
+		{name: "AbsoluteRoot", packageLoc: "packages", pkgPath: filepath.Join(absRoot, "packages", "a.goo"), want: "packages/a.goo"},
+		{name: "RelativeRoot", packageLoc: "packages", pkgPath: filepath.Join("repo", "packages", "a.goo"), want: "packages/a.goo"},
+		{name: "NestedJoined", packageLoc: filepath.Join("a", "b"), pkgPath: filepath.Join(absRoot, "a", "b", "a.goo"), want: "a/b/a.goo"},
+		{name: "NestedSlash", packageLoc: "a/b", pkgPath: filepath.Join(absRoot, "a", "b", "a.goo"), want: "a/b/a.goo"},
+		{name: "EmptyPackageLoc", packageLoc: "", pkgPath: filepath.Join(absRoot, "a.goo"), want: "a.goo"},
+		{name: "GCS", isGCSURL: true, packageLoc: "packages", pkgPath: "folder/packages/a.goo", want: "folder/packages/a.goo"},
+	}
+	if runtime.GOOS == "windows" {
+		tests = append(tests, testCase{name: "WindowsBackslashes", packageLoc: `a\b`, pkgPath: `C:\srv\repo\a\b\a.goo`, want: "a/b/a.goo"})
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := indexSource(tc.isGCSURL, tc.packageLoc, tc.pkgPath); got != tc.want {
+				t.Errorf("indexSource(%v, %q, %q) = %q, want %q", tc.isGCSURL, tc.packageLoc, tc.pkgPath, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestGCSListPrefix checks the GCS prefixes runSync lists.
+func TestGCSListPrefix(t *testing.T) {
+	for _, tc := range []struct{ folder, packageLoc, want string }{
+		{"repo", "packages", "repo/packages/"},
+		{"repo", "a/b", "repo/a/b/"},
+		{"repo", "", "repo"},
+		{"", "packages", "packages/"},
+		{"", "a/b", "a/b/"},
+		{"", "", ""},
+	} {
+		if got := gcsListPrefix(tc.folder, tc.packageLoc); got != tc.want {
+			t.Errorf("gcsListPrefix(%q, %q) = %q, want %q", tc.folder, tc.packageLoc, got, tc.want)
+		}
+	}
+}
+
+// TestNormalizePackagePath checks the package paths main accepts.
+func TestNormalizePackagePath(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"packages", "packages"},
+		{"packages/", "packages"},
+		{"/packages", "packages"},
+		{"./packages", "packages"},
+		{"a//b/", "a/b"},
+		{filepath.Join("a", "b"), "a/b"},
+		{"", ""},
+		{".", ""},
+		{"/", ""},
+		{"..", ""},
+		{"../pkgs", "pkgs"},
+	} {
+		if got := normalizePackagePath(tc.in); got != tc.want {
+			t.Errorf("normalizePackagePath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestPackagePathMoved checks which package paths main warns about.
+func TestPackagePathMoved(t *testing.T) {
+	type testCase struct {
+		in   string
+		want bool
+	}
+	tests := []testCase{
+		{"packages", false},
+		{"packages/", false},
+		{"./packages", false},
+		{"a//b/", false},
+		{"a/../b", false},
+		{filepath.Join("a", "b"), false},
+		{"", false},
+		{".", false},
+		{"/packages", true},
+		{"/", true},
+		{"..", true},
+		{"../pkgs", true},
+		{"a/../../b", true},
+	}
+	if runtime.GOOS == "windows" {
+		tests = append(tests,
+			testCase{`a\b`, false},
+			testCase{`\packages`, true},
+			testCase{`C:\packages`, true},
+			testCase{`C:packages`, true},
+			testCase{`\\server\share\packages`, true},
+		)
+	}
+	for _, tc := range tests {
+		if got := packagePathMoved(tc.in); got != tc.want {
+			t.Errorf("packagePathMoved(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestRunSyncIndexDownloads serves the index that runSync builds with
+// newMux, the handler main serves, and checks that a client downloads every
+// package from it.
+func TestRunSyncIndexDownloads(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		packageLoc string
+		relative   bool
+	}{
+		{name: "AbsoluteRoot", packageLoc: "packages"},
+		{name: "RelativeRoot", packageLoc: "packages", relative: true},
+		{name: "NestedPackageLoc", packageLoc: "a/b"},
+		{name: "TrailingSlash", packageLoc: "packages/"},
+		{name: "DotPrefix", packageLoc: "./packages"},
+		{name: "PackagesAtRoot", packageLoc: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			root := filepath.Join(base, "srv")
+			if tc.relative {
+				t.Chdir(base)
+				root = "srv"
+			}
+			pkgDir := filepath.Join(base, "srv", filepath.FromSlash(tc.packageLoc))
+			if err := os.MkdirAll(pkgDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]goolib.RepoSpec{}
+			for i, format := range goolib.CompressionFormats() {
+				ps := goolib.PkgSpec{Name: fmt.Sprintf("pkg%d", i), Version: "1.0.0@1", Arch: "noarch"}
+				want[ps.Name] = testutil.GenGooCompressed(t, pkgDir, t.TempDir(), ps, format)
+			}
+			packageLoc := normalizePackagePath(tc.packageLoc)
+			if err := runSync(context.Background(), root, packageLoc); err != nil {
+				t.Fatalf("runSync: %v", err)
+			}
+			srv := httptest.NewServer(newMux("repo", root, packageLoc))
+			defer srv.Close()
+
+			d, err := client.NewDownloader("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			repo := srv.URL + "/repo"
+			rm := d.AvailableVersions(context.Background(), map[string]priority.Value{repo: priority.Default}, t.TempDir(), 0)
+			got := rm[repo].Packages
+			if len(got) != len(want) {
+				t.Fatalf("served index has %d packages, want %d: %+v", len(got), len(want), got)
+			}
+			dst := t.TempDir()
+			for _, rs := range got {
+				w, ok := want[rs.PackageSpec.Name]
+				if !ok {
+					t.Errorf("served index has unexpected package %q", rs.PackageSpec.Name)
+					continue
+				}
+				file, pkgURL, err := download.FromRepo(context.Background(), rs, repo, dst, d)
+				if err != nil {
+					t.Errorf("download.FromRepo(Source %q): %v", rs.Source, err)
+					continue
+				}
+				if wantURL := srv.URL + "/" + path.Join(packageLoc, w.Source); pkgURL != wantURL {
+					t.Errorf("download URL for Source %q = %q, want %q", rs.Source, pkgURL, wantURL)
+				}
+				gotBytes, err := os.ReadFile(file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantBytes, err := os.ReadFile(filepath.Join(pkgDir, w.Source))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(gotBytes, wantBytes) {
+					t.Errorf("downloaded %s differs from %s", file, w.Source)
+				}
+				if rs.Checksum != w.Checksum {
+					t.Errorf("index checksum for %s = %s, want %s", w.Source, rs.Checksum, w.Checksum)
+				}
+			}
+		})
 	}
 }
 

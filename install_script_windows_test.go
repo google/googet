@@ -43,7 +43,7 @@ import (
 
 // smokeKinds add a FullLanguage subset, with both ways of starting a script,
 // to constrainedKinds.
-var smokeKinds = []runnerKind{constrainedCommand, fullCommand, {mode: fullLanguage, file: true}}
+var smokeKinds = []runnerKind{constrainedCommand, fullCommand, fullFile}
 
 // icacls.exe trustee arguments for the trustees of canonicalRootACEs.
 const (
@@ -2059,6 +2059,7 @@ func TestInstallScriptWindowsPowerShellFromPwsh(t *testing.T) {
 	for _, k := range []runnerKind{constrainedCommand, fullCommand} {
 		t.Run(k.String(), func(t *testing.T) {
 			r := scriptRunner{host: windowsPowerShell, runnerKind: k}
+			requireFullLanguage(t, r)
 			if r.mode == constrainedLanguage {
 				requireConstrainedLanguage(t, r)
 			}
@@ -3262,49 +3263,55 @@ func TestInstallScriptRemovesDenyAfterFailure(t *testing.T) {
 			// wantErr is a regular expression for the reported error.
 			wantErr string
 		}
-		failures := []failure{
+		check := func(t *testing.T, f failure) {
+			root := newRoot(t, "BU", "D:P(A;OICI;FA;;;BU)(A;OICI;FA;;;BA)")
+			before := ownerAndDACL(t, root)
+			directoriesBefore := programFilesACLDirectories(t)
+			env := guardMachineEnvironment(t)
+
+			o := f.o
+			o.snapshot = []string{root}
+			o.setEnvironment = env.mayUpdate
+			out, steps, err := replayRootPermissions(t, r, root, o)
+
+			if err == nil {
+				t.Errorf("Set-GooGetRootPermissions succeeded, want failure\n%s", out)
+			} else if !regexp.MustCompile(f.wantErr).MatchString(strings.Join(strings.Fields(out), " ")) {
+				t.Errorf("output does not match %q:\n%s", f.wantErr, out)
+			} else {
+				checkNoLanguageError(t, out)
+			}
+			if strings.Contains(out, "Could not remove the deny entry") || strings.Contains(out, "Kept the deny entry") {
+				t.Errorf("the deny entry was not removed:\n%s", out)
+			}
+			if denies := everyoneDenyACEs(t, ownerAndDACL(t, root)); len(denies) != 0 {
+				t.Errorf("deny entries for Everyone left on %s: %q", root, denies)
+			}
+			if n := len(steps); n == 0 || !isDenyRemoval(root, steps[n-1]) || steps[n-1].Exit != 0 {
+				t.Errorf("the last step does not remove the deny entry from %s", root)
+			}
+			checkIcaclsArguments(t, root, steps)
+			checkNarrowingOnly(t, root, before, canonicalRootACEs, steps)
+			checkNoNewACLDirectories(t, directoriesBefore)
+			env.unchanged(t)
+		}
+		for _, f := range []failure{
 			{name: "Deny", o: replayOptions{fail: "/deny"}, wantErr: `were not applied: icacls /deny`},
 			{name: "ACLDirectoryLock", o: replayOptions{fail: aclDirectoryPrefix + "[0-9]+ /inheritance:r"}, wantErr: `were not applied: icacls /inheritance:r`},
 			{name: "Restore", o: replayOptions{fail: "/restore"}, wantErr: `were not applied: icacls /restore`},
+		} {
+			t.Run(f.name, func(t *testing.T) { check(t, f) })
 		}
-		mutants := failureInjectionMutants(t, scriptRunner{host: r.host, runnerKind: fullCommand})
-		for i, m := range mutants {
-			failures = append(failures, failure{name: fmt.Sprintf("Statement%d", i+1), o: replayOptions{script: m}, wantErr: fmt.Sprintf("INJECTED FAILURE %d", i+1)})
-		}
-		for _, f := range failures {
-			t.Run(f.name, func(t *testing.T) {
-				root := newRoot(t, "BU", "D:P(A;OICI;FA;;;BU)(A;OICI;FA;;;BA)")
-				before := ownerAndDACL(t, root)
-				directoriesBefore := programFilesACLDirectories(t)
-				env := guardMachineEnvironment(t)
-
-				o := f.o
-				o.snapshot = []string{root}
-				o.setEnvironment = env.mayUpdate
-				out, steps, err := replayRootPermissions(t, r, root, o)
-
-				if err == nil {
-					t.Errorf("Set-GooGetRootPermissions succeeded, want failure\n%s", out)
-				} else if !regexp.MustCompile(f.wantErr).MatchString(strings.Join(strings.Fields(out), " ")) {
-					t.Errorf("output does not match %q:\n%s", f.wantErr, out)
-				} else {
-					checkNoLanguageError(t, out)
-				}
-				if strings.Contains(out, "Could not remove the deny entry") || strings.Contains(out, "Kept the deny entry") {
-					t.Errorf("the deny entry was not removed:\n%s", out)
-				}
-				if denies := everyoneDenyACEs(t, ownerAndDACL(t, root)); len(denies) != 0 {
-					t.Errorf("deny entries for Everyone left on %s: %q", root, denies)
-				}
-				if n := len(steps); n == 0 || !isDenyRemoval(root, steps[n-1]) || steps[n-1].Exit != 0 {
-					t.Errorf("the last step does not remove the deny entry from %s", root)
-				}
-				checkIcaclsArguments(t, root, steps)
-				checkNarrowingOnly(t, root, before, canonicalRootACEs, steps)
-				checkNoNewACLDirectories(t, directoriesBefore)
-				env.unchanged(t)
-			})
-		}
+		// Only the injected failures need a FullLanguage runner, to parse
+		// install.ps1, so only they skip where it can't run.
+		t.Run("Statements", func(t *testing.T) {
+			parser := scriptRunner{host: r.host, runnerKind: fullCommand}
+			requireFullLanguage(t, parser)
+			for i, m := range failureInjectionMutants(t, parser) {
+				f := failure{name: fmt.Sprintf("Statement%d", i+1), o: replayOptions{script: m}, wantErr: fmt.Sprintf("INJECTED FAILURE %d", i+1)}
+				t.Run(f.name, func(t *testing.T) { check(t, f) })
+			}
+		})
 	})
 }
 
