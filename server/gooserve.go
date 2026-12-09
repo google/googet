@@ -22,6 +22,7 @@ import (
 	"io"
 	"io/ioutil"
 	"net/http"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -91,6 +92,18 @@ var syncConcurrency = runtime.GOMAXPROCS(0)
 // many packages are open at once.
 var openPackage = getReader
 
+// indexSource returns the Source to record in the index for the package at
+// pkgPath. Clients download a package from the repo URL's parent joined with
+// Source, and gooserve serves packageLoc from there, so a local package is
+// recorded as packageLoc/<file name> with forward slashes, whatever the local
+// root and OS. A GCS package keeps its object name.
+func indexSource(isGCSURL bool, packageLoc, pkgPath string) string {
+	if isGCSURL {
+		return pkgPath
+	}
+	return path.Join(filepath.ToSlash(packageLoc), filepath.Base(pkgPath))
+}
+
 func runSync(ctx context.Context, rootLoc, packageLoc string) error {
 	logger.Info("Beginning sync run")
 
@@ -100,9 +113,7 @@ func runSync(ctx context.Context, rootLoc, packageLoc string) error {
 
 	isGCSURL, bucket, folder := goolib.SplitGCSUrl(rootLoc)
 	if isGCSURL {
-		if packageLoc != "" {
-			folder = fmt.Sprintf("%s/%s", folder, packageLoc)
-		}
+		folder = gcsListPrefix(folder, packageLoc)
 		logger.Infof("Scanning GCS bucket %q, prefix %q for packages...", bucket, folder)
 		client, err = storage.NewClient(ctx)
 		if err != nil {
@@ -171,12 +182,62 @@ func runSync(ctx context.Context, rootLoc, packageLoc string) error {
 			chksum := goolib.Checksum(r)
 			r.Close()
 
-			repoContents.add(pkgPath, chksum, spec)
+			repoContents.add(indexSource(isGCSURL, packageLoc, pkgPath), chksum, spec)
 		}(pkgPath)
 	}
 	wg.Wait()
 	logger.Info("Sync run completed successfully")
 	return nil
+}
+
+// normalizePackagePath returns p with forward slashes and without leading,
+// trailing or repeated separators or dot elements, so that the index Source,
+// the URL prefix packages are served at and the directory they're read from
+// all agree. The result is always under the root: ".." elements can't climb
+// above it, and an empty, "." or ".." p means the root itself.
+func normalizePackagePath(p string) string {
+	return strings.Trim(path.Clean("/"+filepath.ToSlash(p)), "/")
+}
+
+// packagePathMoved reports whether normalizePackagePath changes which
+// directory p names rather than only how it is written, as it does for an
+// absolute p or one whose ".." elements climb above the root. A p with a
+// volume name also counts, since it can't name a directory under the root.
+func packagePathMoved(p string) bool {
+	if filepath.VolumeName(p) != "" {
+		return true
+	}
+	c := path.Clean(filepath.ToSlash(p))
+	if c == "." {
+		c = ""
+	}
+	return c != normalizePackagePath(p)
+}
+
+// gcsListPrefix returns the object prefix runSync lists in a GCS bucket for
+// the packages under folder/packageLoc. When packageLoc is set, the prefix
+// ends with a slash, which keeps sibling prefixes such as <packageLoc>_old out
+// of the listing, and has no leading slash for a bucket-only root, where
+// folder is empty. Otherwise it is folder unchanged.
+func gcsListPrefix(folder, packageLoc string) string {
+	if packageLoc == "" {
+		return folder
+	}
+	return path.Join(folder, packageLoc) + "/"
+}
+
+// newMux returns the handler gooserve serves: the index at /<repoName>/index,
+// and the packages under rootLoc/packageLoc at /<packageLoc>/, which is where
+// clients look for them (see indexSource). packageLoc must be normalized.
+func newMux(repoName, rootLoc, packageLoc string) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc(fmt.Sprintf("/%s/index", repoName), serve)
+	prefix := "/"
+	if packageLoc != "" {
+		prefix = "/" + packageLoc + "/"
+	}
+	mux.Handle(prefix, http.StripPrefix(prefix, http.FileServer(http.Dir(filepath.Join(rootLoc, packageLoc)))))
+	return mux
 }
 
 func serve(w http.ResponseWriter, r *http.Request) {
@@ -193,7 +254,11 @@ func main() {
 	ctx := context.Background()
 	logger.Init("GooServe", *verbose, *systemLog, ioutil.Discard)
 
-	if err := runSync(ctx, *root, *packagePath); err != nil {
+	pkgPath := normalizePackagePath(*packagePath)
+	if packagePathMoved(*packagePath) {
+		logger.Warningf("-package_path %q is not a path under -root; using %q, relative to -root %q", *packagePath, pkgPath, *root)
+	}
+	if err := runSync(ctx, *root, pkgPath); err != nil {
 		logger.Error(err)
 	}
 
@@ -235,18 +300,16 @@ func main() {
 		return
 	}
 
-	http.HandleFunc(fmt.Sprintf("/%s/index", *repoName), serve)
-	prefix := "/" + *packagePath + "/"
-	http.Handle(prefix, http.StripPrefix(prefix, http.FileServer(http.Dir(filepath.Join(*root, *packagePath)))))
+	mux := newMux(*repoName, *root, pkgPath)
 	go func() {
-		err := http.ListenAndServe(fmt.Sprintf("%s:%d", *address, *port), nil)
+		err := http.ListenAndServe(fmt.Sprintf("%s:%d", *address, *port), mux)
 		if err != nil {
 			logger.Fatal(err)
 		}
 	}()
 
 	for range time.Tick(*interval) {
-		if err := runSync(ctx, *root, *packagePath); err != nil {
+		if err := runSync(ctx, *root, pkgPath); err != nil {
 			logger.Error(err)
 		}
 	}
