@@ -16,6 +16,7 @@ package client
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -24,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -539,8 +541,12 @@ func latest(psm map[string][]*goolib.PkgSpec, rm RepoMap) (*goolib.PkgSpec, stri
 // It checks both direct name matches and "Provides" entries.
 // The search order is:
 // 1. Repo Priority (High > Low)
-// 2. Version (New > Old)
+// 2. Version (New > Old). On a priority tie, a version that parses beats one
+// that doesn't, and two that don't parse are compared as strings, greater
+// first.
 // 3. Architecture Preference (as defined by archs slice order)
+// 4. Repo URL (ascending), so that exact ties across repos always resolve to
+// the same repo.
 func FindRepoLatest(pi goolib.PackageInfo, rm RepoMap, archs []string, installedArch string, isLocked bool) (*goolib.PkgSpec, string, string, error) {
 	name := pi.Name
 	if pi.Arch != "" {
@@ -557,11 +563,25 @@ func FindRepoLatest(pi goolib.PackageInfo, rm RepoMap, archs []string, installed
 		spec     *goolib.PkgSpec
 		repo     string
 		priority priority.Value
+		// version is spec.Version parsed; valid reports whether it parsed.
+		version goolib.Version
+		valid   bool
+	}
+	newCandidate := func(ps *goolib.PkgSpec, repo string, p priority.Value) candidate {
+		c := candidate{spec: ps, repo: repo, priority: p}
+		v, err := goolib.ParseVersion(ps.Version)
+		if err != nil {
+			logger.Warningf("Package %s.%s in repo %s has an invalid version %q: %v", ps.Name, ps.Arch, repo, ps.Version, err)
+			return c
+		}
+		c.version, c.valid = v, true
+		return c
 	}
 	var directCandidates []candidate
 	var providesCandidates []candidate
 
-	for u, r := range rm {
+	for _, u := range slices.Sorted(maps.Keys(rm)) {
+		r := rm[u]
 		for _, p := range r.Packages {
 			ps := p.PackageSpec
 
@@ -571,28 +591,39 @@ func FindRepoLatest(pi goolib.PackageInfo, rm RepoMap, archs []string, installed
 
 			if ps.Name == pi.Name {
 				if satisfiesVersion(ps.Version, pi.Ver) {
-					directCandidates = append(directCandidates, candidate{ps, u, r.Priority})
+					directCandidates = append(directCandidates, newCandidate(ps, u, r.Priority))
 				}
 				continue
 			}
 
 			for _, prov := range ps.Provides {
 				if SatisfiesProvider(prov, pi.Name, pi.Ver) {
-					providesCandidates = append(providesCandidates, candidate{ps, u, r.Priority})
+					providesCandidates = append(providesCandidates, newCandidate(ps, u, r.Priority))
 					break
 				}
 			}
 		}
 	}
 
+	// cmpFunc orders the best candidate first, by the rules in the doc comment.
+	// It is a strict weak ordering, which slices.SortStableFunc needs.
 	cmpFunc := func(a, b candidate) int {
-		c, err := goolib.ComparePriorityVersion(a.priority, a.spec.Version, b.priority, b.spec.Version)
-		if err != nil {
-			logger.Errorf("Error comparing priority/version: %v", err)
-			return 0
+		if c := cmp.Compare(b.priority, a.priority); c != 0 {
+			return c
 		}
-		if c != 0 {
-			return -c // reverse for descending order
+		switch {
+		case a.valid && !b.valid:
+			return -1
+		case !a.valid && b.valid:
+			return 1
+		case a.valid:
+			if c := b.version.Compare(a.version); c != 0 {
+				return c
+			}
+		default:
+			if c := strings.Compare(b.spec.Version, a.spec.Version); c != 0 {
+				return c
+			}
 		}
 		if archPref[a.spec.Arch] < archPref[b.spec.Arch] {
 			return -1
@@ -600,14 +631,14 @@ func FindRepoLatest(pi goolib.PackageInfo, rm RepoMap, archs []string, installed
 		if archPref[a.spec.Arch] > archPref[b.spec.Arch] {
 			return 1
 		}
-		return 0
+		return strings.Compare(a.repo, b.repo)
 	}
 
 	bestCandidate := func(list []candidate) (*goolib.PkgSpec, string, string, error) {
 		if len(list) == 0 {
 			return nil, "", "", fmt.Errorf("no package found")
 		}
-		slices.SortFunc(list, cmpFunc)
+		slices.SortStableFunc(list, cmpFunc)
 		for _, cand := range list {
 			if isLocked && cand.spec.Arch != installedArch && cand.spec.LockArch {
 				continue // Ignore this candidate
@@ -651,15 +682,29 @@ func SatisfiesProvider(prov, reqName, reqVer string) bool {
 
 // WhatRepo returns what repo a package is in.
 // Name, Arch, and Ver fields of PackageInfo must be provided.
+// If several repos carry the package, WhatRepo returns the one with the
+// highest priority, and among those the one with the smallest URL, which is
+// the repo FindRepoLatest picks for the same package unless the repos
+// disagree about the package's LockArch.
 func WhatRepo(pi goolib.PackageInfo, rm RepoMap) (string, error) {
-	for u, r := range rm {
+	var best string
+	found := false
+	for _, u := range slices.Sorted(maps.Keys(rm)) {
+		r := rm[u]
+		if found && r.Priority <= rm[best].Priority {
+			continue
+		}
 		for _, p := range r.Packages {
 			if p.PackageSpec.Name == pi.Name && p.PackageSpec.Arch == pi.Arch && p.PackageSpec.Version == pi.Ver {
-				return u, nil
+				best, found = u, true
+				break
 			}
 		}
 	}
-	return "", fmt.Errorf("package %s %s version %s not found in any repo", pi.Arch, pi.Name, pi.Ver)
+	if !found {
+		return "", fmt.Errorf("package %s %s version %s not found in any repo", pi.Arch, pi.Name, pi.Ver)
+	}
+	return best, nil
 }
 
 // RemoveOrRename calls oswrap.RemoveOrPark with os.TempDir() as the park

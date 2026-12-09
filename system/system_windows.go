@@ -125,6 +125,23 @@ func RemoveUninstallEntry(name string) error {
 	return nil
 }
 
+// normalizedNames returns the publisher and program names that AppAssociation
+// matches against the registry. Each pattern is applied to the original
+// ps.Authors or ps.Name and replaces the previous result, so only the last
+// pattern in each list (URIProtocol) affects the returned names.
+func normalizedNames(ps *goolib.PkgSpec) (publisher, program string) {
+	// TODO: Look into precompiling regex
+	for _, v := range publisherNameReg {
+		re := regexp.MustCompile("(?i)" + regex[v])
+		publisher = re.ReplaceAllString(ps.Authors, "")
+	}
+	for _, v := range programNameReg {
+		re := regexp.MustCompile("(?i)" + regex[v])
+		program = re.ReplaceAllString(ps.Name, "")
+	}
+	return publisher, program
+}
+
 // AppAssociation locates and returns registry entry and name of installed application.
 func AppAssociation(ps *goolib.PkgSpec, installSource string) (string, string) {
 	// Packages with files are portable and don't have actual installers.
@@ -135,6 +152,9 @@ func AppAssociation(ps *goolib.PkgSpec, installSource string) (string, string) {
 		`SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\`,
 		`SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\`,
 	}
+	// The normalized names depend only on ps, so compute them once rather
+	// than for every registry key.
+	publisher, programName := normalizedNames(ps)
 	for _, productroot := range productroots {
 		k, err := registry.OpenKey(registry.LOCAL_MACHINE, productroot, registry.ENUMERATE_SUB_KEYS)
 		if err != nil {
@@ -175,16 +195,6 @@ func AppAssociation(ps *goolib.PkgSpec, installSource string) (string, string) {
 			}
 			if displayName == ps.ExternalProgramName && ps.ExternalProgramName != "" {
 				return displayName, productReg
-			}
-			// TODO: Look into precompiling regex
-			var publisher, programName string
-			for _, v := range publisherNameReg {
-				re := regexp.MustCompile("(?i)" + regex[v])
-				publisher = re.ReplaceAllString(ps.Authors, "")
-			}
-			for _, v := range programNameReg {
-				re := regexp.MustCompile("(?i)" + regex[v])
-				programName = re.ReplaceAllString(ps.Name, "")
 			}
 			// Ignore empty and googet labeled pacakges
 			if displayName == "" || strings.Contains(displayName, "GooGet -") {
