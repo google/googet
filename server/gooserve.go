@@ -71,7 +71,7 @@ func (r *repoPackages) add(src, chksum string, spec *goolib.PkgSpec) {
 func getReader(ctx context.Context, client *storage.Client, rootLoc, packageLoc, pkgPath string) (io.ReadCloser, error) {
 	isGCSURL, bucket, _ := goolib.SplitGCSUrl(rootLoc)
 	if isGCSURL {
-		pkgURI := fmt.Sprintf("%s/%s", rootLoc, pkgPath)
+		pkgURI := fmt.Sprintf("gs://%s/%s", bucket, pkgPath)
 		logger.Infof("Reading package %q", pkgURI)
 		return client.Bucket(bucket).Object(pkgPath).NewReader(ctx)
 	} else {
@@ -93,15 +93,26 @@ var syncConcurrency = runtime.GOMAXPROCS(0)
 var openPackage = getReader
 
 // indexSource returns the Source to record in the index for the package at
-// pkgPath. Clients download a package from the repo URL's parent joined with
-// Source, and gooserve serves packageLoc from there, so a local package is
-// recorded as packageLoc/<file name> with forward slashes, whatever the local
-// root and OS. A GCS package keeps its object name.
-func indexSource(isGCSURL bool, packageLoc, pkgPath string) string {
-	if isGCSURL {
-		return pkgPath
+// pkgPath under rootLoc. Clients download a package from the repo URL's parent
+// joined with Source. gooserve serves packageLoc from there, so a local package
+// is recorded as packageLoc/<file name> with forward slashes, whatever the local
+// root and OS. main writes the index for a GCS root to rootLoc/<repo name>, so
+// the parent is rootLoc and a GCS package is recorded as its object name
+// without the root folder. indexSource returns an error for a GCS object that
+// is not under the root folder, since no Source relative to rootLoc names it.
+func indexSource(rootLoc, packageLoc, pkgPath string) (string, error) {
+	isGCSURL, _, folder := goolib.SplitGCSUrl(rootLoc)
+	if !isGCSURL {
+		return path.Join(filepath.ToSlash(packageLoc), filepath.Base(pkgPath)), nil
 	}
-	return path.Join(filepath.ToSlash(packageLoc), filepath.Base(pkgPath))
+	folder = strings.TrimRight(folder, "/")
+	if folder == "" {
+		return pkgPath, nil
+	}
+	if src, ok := strings.CutPrefix(pkgPath, folder+"/"); ok && src != "" {
+		return src, nil
+	}
+	return "", fmt.Errorf("skipping GCS object %q: it is not under the root folder %q", pkgPath, folder)
 }
 
 func runSync(ctx context.Context, rootLoc, packageLoc string) error {
@@ -111,8 +122,7 @@ func runSync(ctx context.Context, rootLoc, packageLoc string) error {
 	var err error
 	var client *storage.Client
 
-	isGCSURL, bucket, folder := goolib.SplitGCSUrl(rootLoc)
-	if isGCSURL {
+	if isGCSURL, bucket, folder := goolib.SplitGCSUrl(rootLoc); isGCSURL {
 		folder = gcsListPrefix(folder, packageLoc)
 		logger.Infof("Scanning GCS bucket %q, prefix %q for packages...", bucket, folder)
 		client, err = storage.NewClient(ctx)
@@ -158,7 +168,11 @@ func runSync(ctx context.Context, rootLoc, packageLoc string) error {
 				wg.Done()
 			}()
 
-			var r io.ReadCloser
+			src, err := indexSource(rootLoc, packageLoc, pkgPath)
+			if err != nil {
+				logger.Error(err)
+				return
+			}
 
 			r, err := openPackage(ctx, client, rootLoc, packageLoc, pkgPath)
 			if err != nil {
@@ -182,7 +196,7 @@ func runSync(ctx context.Context, rootLoc, packageLoc string) error {
 			chksum := goolib.Checksum(r)
 			r.Close()
 
-			repoContents.add(indexSource(isGCSURL, packageLoc, pkgPath), chksum, spec)
+			repoContents.add(src, chksum, spec)
 		}(pkgPath)
 	}
 	wg.Wait()

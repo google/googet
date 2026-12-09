@@ -19,11 +19,13 @@ import (
 	"fmt"
 	"io"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -95,28 +97,77 @@ func TestIndexSource(t *testing.T) {
 	absRoot := filepath.Join(string(filepath.Separator)+"srv", "repo")
 	type testCase struct {
 		name       string
-		isGCSURL   bool
+		rootLoc    string
 		packageLoc string
 		pkgPath    string
 		want       string
 	}
 	tests := []testCase{
-		{name: "AbsoluteRoot", packageLoc: "packages", pkgPath: filepath.Join(absRoot, "packages", "a.goo"), want: "packages/a.goo"},
-		{name: "RelativeRoot", packageLoc: "packages", pkgPath: filepath.Join("repo", "packages", "a.goo"), want: "packages/a.goo"},
-		{name: "NestedJoined", packageLoc: filepath.Join("a", "b"), pkgPath: filepath.Join(absRoot, "a", "b", "a.goo"), want: "a/b/a.goo"},
-		{name: "NestedSlash", packageLoc: "a/b", pkgPath: filepath.Join(absRoot, "a", "b", "a.goo"), want: "a/b/a.goo"},
-		{name: "EmptyPackageLoc", packageLoc: "", pkgPath: filepath.Join(absRoot, "a.goo"), want: "a.goo"},
-		{name: "GCS", isGCSURL: true, packageLoc: "packages", pkgPath: "folder/packages/a.goo", want: "folder/packages/a.goo"},
+		{name: "AbsoluteRoot", rootLoc: absRoot, packageLoc: "packages", pkgPath: filepath.Join(absRoot, "packages", "a.goo"), want: "packages/a.goo"},
+		{name: "RelativeRoot", rootLoc: "repo", packageLoc: "packages", pkgPath: filepath.Join("repo", "packages", "a.goo"), want: "packages/a.goo"},
+		{name: "NestedJoined", rootLoc: absRoot, packageLoc: filepath.Join("a", "b"), pkgPath: filepath.Join(absRoot, "a", "b", "a.goo"), want: "a/b/a.goo"},
+		{name: "NestedSlash", rootLoc: absRoot, packageLoc: "a/b", pkgPath: filepath.Join(absRoot, "a", "b", "a.goo"), want: "a/b/a.goo"},
+		{name: "EmptyPackageLoc", rootLoc: absRoot, packageLoc: "", pkgPath: filepath.Join(absRoot, "a.goo"), want: "a.goo"},
 	}
 	if runtime.GOOS == "windows" {
-		tests = append(tests, testCase{name: "WindowsBackslashes", packageLoc: `a\b`, pkgPath: `C:\srv\repo\a\b\a.goo`, want: "a/b/a.goo"})
+		tests = append(tests, testCase{name: "WindowsBackslashes", rootLoc: `C:\srv\repo`, packageLoc: `a\b`, pkgPath: `C:\srv\repo\a\b\a.goo`, want: "a/b/a.goo"})
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := indexSource(tc.isGCSURL, tc.packageLoc, tc.pkgPath); got != tc.want {
-				t.Errorf("indexSource(%v, %q, %q) = %q, want %q", tc.isGCSURL, tc.packageLoc, tc.pkgPath, got, tc.want)
+			got, err := indexSource(tc.rootLoc, tc.packageLoc, tc.pkgPath)
+			if err != nil || got != tc.want {
+				t.Errorf("indexSource(%q, %q, %q) = %q, %v, want %q", tc.rootLoc, tc.packageLoc, tc.pkgPath, got, err, tc.want)
 			}
 		})
+	}
+}
+
+// TestIndexSourceGCS checks the Source recorded for packages under a GCS root,
+// and that the URL a client builds from it, the way download.FromRepo does,
+// names the package's object. main writes the index for -repo_name myrepo to
+// <root>/myrepo/index, so clients use <root>/myrepo as the repo URL.
+func TestIndexSourceGCS(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		rootLoc    string
+		packageLoc string
+		object     string
+		want       string
+	}{
+		{name: "Folder", rootLoc: "gs://my-bucket/goorepos", packageLoc: "packages", object: "goorepos/packages/a.goo", want: "packages/a.goo"},
+		{name: "NestedFolder", rootLoc: "gs://my-bucket/a/b", packageLoc: "packages", object: "a/b/packages/a.goo", want: "packages/a.goo"},
+		{name: "FolderTrailingSlash", rootLoc: "gs://my-bucket/goorepos/", packageLoc: "packages", object: "goorepos/packages/a.goo", want: "packages/a.goo"},
+		{name: "FolderNestedPackageLoc", rootLoc: "gs://my-bucket/goorepos", packageLoc: "a/b", object: "goorepos/a/b/a.goo", want: "a/b/a.goo"},
+		{name: "FolderEmptyPackageLoc", rootLoc: "gs://my-bucket/goorepos", packageLoc: "", object: "goorepos/a.goo", want: "a.goo"},
+		{name: "FolderHTTPS", rootLoc: "https://storage.googleapis.com/my-bucket/goorepos", packageLoc: "packages", object: "goorepos/packages/a.goo", want: "packages/a.goo"},
+		{name: "BucketOnly", rootLoc: "gs://my-bucket", packageLoc: "packages", object: "packages/a.goo", want: "packages/a.goo"},
+		{name: "BucketOnlyTrailingSlash", rootLoc: "gs://my-bucket/", packageLoc: "packages", object: "packages/a.goo", want: "packages/a.goo"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := indexSource(tc.rootLoc, tc.packageLoc, tc.object)
+			if err != nil || got != tc.want {
+				t.Fatalf("indexSource(%q, %q, %q) = %q, %v, want %q", tc.rootLoc, tc.packageLoc, tc.object, got, err, tc.want)
+			}
+			repo := strings.TrimRight(tc.rootLoc, "/") + "/myrepo"
+			pkgURL, err := url.JoinPath(repo, "..", got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if isGCSURL, bucket, object := goolib.SplitGCSUrl(pkgURL); !isGCSURL || bucket != "my-bucket" || object != tc.object {
+				t.Errorf("client download URL %q names bucket %q, object %q, want bucket %q, object %q", pkgURL, bucket, object, "my-bucket", tc.object)
+			}
+		})
+	}
+}
+
+// TestIndexSourceGCSOutsideFolder checks that a GCS object outside the root
+// folder gets no Source, such as one under a sibling folder that the listing
+// for an empty packageLoc includes.
+func TestIndexSourceGCSOutsideFolder(t *testing.T) {
+	for _, object := range []string{"goorepos_old/a.goo", "other/a.goo", "goorepos/"} {
+		if got, err := indexSource("gs://my-bucket/goorepos", "", object); err == nil {
+			t.Errorf("indexSource(%q, %q, %q) = %q, want an error", "gs://my-bucket/goorepos", "", object, got)
+		}
 	}
 }
 

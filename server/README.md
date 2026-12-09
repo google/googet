@@ -17,7 +17,8 @@ flag should be the root of the package repository, `-repo_name` is the name
 you want for your repo, and `-package_path` is the folder, relative to root,
 where the packages are stored. In the below example the index file will be
 written to gs://my-bucket/goorepos/myrepo/index, packages are store under
-gs://my-bucket/goorepos/packages.
+gs://my-bucket/goorepos/packages, and clients use gs://my-bucket/goorepos/myrepo
+as the repo URL. Package paths in the index are relative to the `-root` folder.
 
 ```cmd
 go run gooserve.go -repo_name myrepo -root gs://my-bucket/goorepos -package_path packages -save_index
