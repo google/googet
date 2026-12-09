@@ -22,12 +22,12 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/google/googet/v2/cli"
-	"github.com/google/googet/v2/client"
-	"github.com/google/googet/v2/download"
-	"github.com/google/googet/v2/goolib"
-	"github.com/google/googet/v2/repo"
-	"github.com/google/googet/v2/settings"
+	"github.com/google/googet/v3/cli"
+	"github.com/google/googet/v3/client"
+	"github.com/google/googet/v3/download"
+	"github.com/google/googet/v3/goolib"
+	"github.com/google/googet/v3/repo"
+	"github.com/google/googet/v3/settings"
 	"github.com/google/logger"
 	"github.com/google/subcommands"
 )

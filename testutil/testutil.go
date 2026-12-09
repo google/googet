@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/googet/v2/goolib"
+	"github.com/google/googet/v3/goolib"
 )
 
 // GenGoo creates a name.noarch.version.goo package file in directory dir for

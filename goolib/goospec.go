@@ -34,7 +34,7 @@ import (
 	"time"
 
 	"github.com/blang/semver"
-	"github.com/google/googet/v2/priority"
+	"github.com/google/googet/v3/priority"
 	"github.com/olekukonko/tablewriter/pkg/twwarp"
 )
 

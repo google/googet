@@ -22,10 +22,10 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/googet/v2/client"
-	"github.com/google/googet/v2/googetdb"
-	"github.com/google/googet/v2/goolib"
-	"github.com/google/googet/v2/settings"
+	"github.com/google/googet/v3/client"
+	"github.com/google/googet/v3/googetdb"
+	"github.com/google/googet/v3/goolib"
+	"github.com/google/googet/v3/settings"
 )
 
 // noarch returns an installed noarch package with the given dependencies,

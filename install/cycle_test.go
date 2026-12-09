@@ -20,7 +20,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/googet/v2/goolib"
+	"github.com/google/googet/v3/goolib"
 )
 
 // repo returns the URL of the fixture's only repo.

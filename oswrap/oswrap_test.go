@@ -285,14 +285,14 @@ var sharedReadAllowlist = map[string]string{}
 var bannedReads = map[string]map[string]bool{
 	"os":                                 {"Open": true, "ReadFile": true},
 	"io/ioutil":                          {"ReadFile": true},
-	"github.com/google/googet/v2/oswrap": {"Open": true},
+	"github.com/google/googet/v3/oswrap": {"Open": true},
 }
 
 // openFileFuncs lists, by import path, the OpenFile functions that are banned
 // when called with read-only flags.
 var openFileFuncs = map[string]bool{
 	"os":                                 true,
-	"github.com/google/googet/v2/oswrap": true,
+	"github.com/google/googet/v3/oswrap": true,
 }
 
 // rawRead is a raw read open found in a source file.
@@ -463,7 +463,7 @@ func TestFindRawReads(t *testing.T) {
 import (
 	"io/ioutil"
 	"os"
-	gg "github.com/google/googet/v2/oswrap"
+	gg "github.com/google/googet/v3/oswrap"
 )
 
 var opener = os.Open

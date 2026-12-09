@@ -25,9 +25,9 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/google/googet/v2/client"
-	"github.com/google/googet/v2/goolib"
-	"github.com/google/googet/v2/settings"
+	"github.com/google/googet/v3/client"
+	"github.com/google/googet/v3/goolib"
+	"github.com/google/googet/v3/settings"
 )
 
 func TestOpenDBUnprivilegedMissing(t *testing.T) {
@@ -123,9 +123,9 @@ func TestNewDownloaderFactory(t *testing.T) {
 }
 
 const (
-	cliImport      = "github.com/google/googet/v2/cli"
-	clientImport   = "github.com/google/googet/v2/client"
-	googetdbImport = "github.com/google/googet/v2/googetdb"
+	cliImport      = "github.com/google/googet/v3/cli"
+	clientImport   = "github.com/google/googet/v3/client"
+	googetdbImport = "github.com/google/googet/v3/googetdb"
 
 	// factoryFile is the only file in this package and its subpackages that
 	// may construct the database and Downloader directly.
@@ -262,9 +262,9 @@ func TestFactoryViolations(t *testing.T) {
 import (
 	"context"
 
-	"github.com/google/googet/v2/cli"
-	"github.com/google/googet/v2/client"
-	"github.com/google/googet/v2/googetdb"
+	"github.com/google/googet/v3/cli"
+	"github.com/google/googet/v3/client"
+	"github.com/google/googet/v3/googetdb"
 )
 
 var (
@@ -315,7 +315,7 @@ type cmd struct{}
 	}
 	t.Run("dot import", func(t *testing.T) {
 		fset := token.NewFileSet()
-		gf, err := newGuardFile(fset, "x/x.go", "package x\n\nimport . \"github.com/google/googet/v2/googetdb\"\n\nvar _ = Exists\n")
+		gf, err := newGuardFile(fset, "x/x.go", "package x\n\nimport . \"github.com/google/googet/v3/googetdb\"\n\nvar _ = Exists\n")
 		if err != nil {
 			t.Fatal(err)
 		}

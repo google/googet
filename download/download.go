@@ -31,10 +31,10 @@ import (
 
 	"cloud.google.com/go/storage"
 	"github.com/dustin/go-humanize"
-	"github.com/google/googet/v2/client"
-	"github.com/google/googet/v2/goolib"
-	"github.com/google/googet/v2/oswrap"
-	"github.com/google/googet/v2/progress"
+	"github.com/google/googet/v3/client"
+	"github.com/google/googet/v3/goolib"
+	"github.com/google/googet/v3/oswrap"
+	"github.com/google/googet/v3/progress"
 	"github.com/google/logger"
 	"google.golang.org/api/googleapi"
 )

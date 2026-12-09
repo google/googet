@@ -21,10 +21,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/google/googet/v2/cli"
-	"github.com/google/googet/v2/client"
-	"github.com/google/googet/v2/oswrap"
-	"github.com/google/googet/v2/settings"
+	"github.com/google/googet/v3/cli"
+	"github.com/google/googet/v3/client"
+	"github.com/google/googet/v3/oswrap"
+	"github.com/google/googet/v3/settings"
 	"github.com/google/logger"
 	"github.com/google/subcommands"
 )

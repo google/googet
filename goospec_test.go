@@ -21,7 +21,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/google/googet/v2/goolib"
+	"github.com/google/googet/v3/goolib"
 )
 
 // versionLine matches the line that .github/workflows/release.yml reads the

@@ -36,7 +36,7 @@ import (
 	"unsafe"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/googet/v2/goolib"
+	"github.com/google/googet/v3/goolib"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )

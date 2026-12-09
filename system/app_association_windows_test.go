@@ -19,7 +19,7 @@ package system
 import (
 	"testing"
 
-	"github.com/google/googet/v2/goolib"
+	"github.com/google/googet/v3/goolib"
 )
 
 func TestNormalizedNames(t *testing.T) {

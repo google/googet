@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/googet/v2/goolib"
-	"github.com/google/googet/v2/oswrap"
-	"github.com/google/googet/v2/priority"
-	"github.com/google/googet/v2/settings"
+	"github.com/google/googet/v3/goolib"
+	"github.com/google/googet/v3/oswrap"
+	"github.com/google/googet/v3/priority"
+	"github.com/google/googet/v3/settings"
 	"github.com/google/logger"
 	"gopkg.in/yaml.v3"
 )

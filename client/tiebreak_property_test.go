@@ -17,8 +17,8 @@ import (
 	"math/rand/v2"
 	"testing"
 
-	"github.com/google/googet/v2/goolib"
-	"github.com/google/googet/v2/priority"
+	"github.com/google/googet/v3/goolib"
+	"github.com/google/googet/v3/priority"
 )
 
 // propVersions mixes valid versions, whose string order differs from their

@@ -24,7 +24,7 @@ import (
 
 	"github.com/blang/semver"
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/googet/v2/priority"
+	"github.com/google/googet/v3/priority"
 )
 
 func mkVer(sem string, rel int64) Version {

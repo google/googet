@@ -17,8 +17,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/google/googet/v2/goolib"
-	"github.com/google/googet/v2/priority"
+	"github.com/google/googet/v3/goolib"
+	"github.com/google/googet/v3/priority"
 )
 
 // tiedRepos returns repos at the same priority that each carry an identical

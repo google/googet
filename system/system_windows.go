@@ -30,9 +30,9 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/google/googet/v2/client"
-	"github.com/google/googet/v2/goolib"
-	"github.com/google/googet/v2/oswrap"
+	"github.com/google/googet/v3/client"
+	"github.com/google/googet/v3/goolib"
+	"github.com/google/googet/v3/oswrap"
 	"github.com/google/logger"
 	"github.com/yusufpapurcu/wmi"
 	"golang.org/x/sys/windows"

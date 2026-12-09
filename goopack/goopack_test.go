@@ -33,8 +33,8 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/googet/v2/goolib"
-	"github.com/google/googet/v2/oswrap"
+	"github.com/google/googet/v3/goolib"
+	"github.com/google/googet/v3/oswrap"
 )
 
 func TestPathMatch(t *testing.T) {

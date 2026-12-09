@@ -16,9 +16,9 @@ package cli
 import (
 	"context"
 
-	"github.com/google/googet/v2/client"
-	"github.com/google/googet/v2/googetdb"
-	"github.com/google/googet/v2/settings"
+	"github.com/google/googet/v3/client"
+	"github.com/google/googet/v3/googetdb"
+	"github.com/google/googet/v3/settings"
 )
 
 // The factories in this file are the only way that commands get the googet
