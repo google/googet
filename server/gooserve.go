@@ -217,13 +217,15 @@ func packagePathMoved(p string) bool {
 }
 
 // gcsPrefixes returns the object prefixes of a GCS root whose folder is
-// folder: root, the prefix of the root folder, which indexSource trims from
-// object names, and list, the prefix of the packages under packageLoc, which
-// runSync lists. list starts with root, so every listed object does too. Each
-// ends with a slash, which keeps sibling folders such as <name>_old out of the
-// listing, unless it is empty, as for a bucket-only root. packageLoc must be
-// normalized.
+// folder. root is the prefix of the root folder, which indexSource trims from
+// object names. list is the prefix of the packages under packageLoc, which
+// runSync lists, and starts with root, so every listed object does too. root
+// is empty for a bucket-only root, and so is list if packageLoc is empty too.
+// A non-empty prefix ends with a slash, which keeps sibling folders such as
+// <name>_old out of the listing. packageLoc must be normalized.
 func gcsPrefixes(folder, packageLoc string) (root, list string) {
+	// path.Join drops trailing slashes and keeps an empty folder empty, where
+	// path.Clean would return ".".
 	if folder = path.Join(folder); folder != "" {
 		root = folder + "/"
 	}

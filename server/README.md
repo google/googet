@@ -20,7 +20,9 @@ written to gs://my-bucket/goorepos/myrepo/index, packages are stored under
 gs://my-bucket/goorepos/packages, and clients use gs://my-bucket/goorepos/myrepo
 as the repo URL. Package paths in the index are relative to the `-root` folder,
 so the index must be at `<root>/<repo_name>/index`. If you use `-dump_index`
-instead, save its output there.
+instead, save its output there, creating the `<repo_name>` folder first. Pass
+`-root` without a trailing slash, since gooserve appends `/<repo_name>/index`
+to it as given.
 
 ```cmd
 go run gooserve.go -repo_name myrepo -root gs://my-bucket/goorepos -package_path packages -save_index
@@ -33,8 +35,10 @@ invalid character 'ÿ' looking for beginning of value*, that's likely the
 problem.
 
 ```powershell
+# -dump_index doesn't create the <repo_name> folder, so create it first
+New-Item -ItemType Directory -Force -Path /tmp/goorepo/repo | Out-Null
 # Don't do this, your index file will be UTF-16, which googet won't handle
-go run gooserve.go -root /tmp/goorepo/ -dump_index > /tmp/goorepo/repo/index
+go run gooserve.go -root /tmp/goorepo -dump_index > /tmp/goorepo/repo/index
 # Preserving the encoding fixes the problem
-go run gooserve.go -root /tmp/goorepo/ -dump_index | Out-File /tmp/goorepo/repo/index -Encoding OEM
+go run gooserve.go -root /tmp/goorepo -dump_index | Out-File /tmp/goorepo/repo/index -Encoding OEM
 ```
