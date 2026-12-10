@@ -1142,20 +1142,15 @@ func TestInstallScriptExpandedPathHasOtherEntry(t *testing.T) {
 }
 
 func TestInstallScriptStoredPathConsistent(t *testing.T) {
+	// Encode CR/LF as [char] casts so -Command arguments stay single-line;
+	// keeping the leading '' ensures PowerShell performs string concatenation.
 	psArg := func(s string) string {
-		if !strings.Contains(s, "\n") {
+		if !strings.ContainsAny(s, "\r\n") {
 			return psQuote(s)
 		}
-		var parts []any
-		for i, part := range strings.Split(s, "\n") {
-			if i > 0 {
-				parts = append(parts, '\n')
-			}
-			if part != "" {
-				parts = append(parts, part)
-			}
-		}
-		return psChar(parts...)
+		expr := strings.ReplaceAll(psQuote(s), "\r", "' + [char]13 + '")
+		expr = strings.ReplaceAll(expr, "\n", "' + [char]10 + '")
+		return "(" + expr + ")"
 	}
 	var cases []evalCase
 	for _, tc := range []struct {
@@ -1174,6 +1169,7 @@ func TestInstallScriptStoredPathConsistent(t *testing.T) {
 		{name: "TruncatedSuffixFailsClosed", raw: `%SystemRoot%\system32`, expanded: `C:\Windows\system32\Wbem`, want: "False"},
 		{name: "MismatchedPrefixFailsClosed", raw: `C:\Wrong\%SystemRoot%\x`, expanded: `C:\Right\C:\Windows\x`, want: "False"},
 		{name: "MismatchedSuffixFailsClosed", raw: `%SystemRoot%\Wrong`, expanded: `C:\Windows\Right`, want: "False"},
+		{name: "LeadingNewlineInExpandedFailsClosed", raw: `C:\Pre\%SystemRoot%\system32`, expanded: "\nC:\\Pre\\C:\\Windows\\system32", want: "False"},
 		{name: "TrailingNewlineInExpandedFailsClosed", raw: `%SystemRoot%\system32`, expanded: "C:\\Windows\\system32\n", want: "False"},
 		{name: "TrailingNewlineInRawFailsClosed", raw: "%SystemRoot%\\system32\n", expanded: `C:\Windows\system32`, want: "False"},
 		{name: "CaseMismatchInPrefixFailsClosed", raw: `c:\pre\%SystemRoot%\x`, expanded: `C:\pre\C:\Windows\x`, want: "False"},

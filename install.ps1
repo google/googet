@@ -1074,8 +1074,9 @@ function Test-GooGetStoredPathConsistent([string]$raw, [string]$expanded) {
   if ($rawParts.Count -ne $expParts.Count) {
     return $false
   }
-  # Escape metacharacters with -replace rather than [regex]::Escape() or
-  # string methods, which ConstrainedLanguage and the AST guard block.
+  # Escape metacharacters with -replace rather than [regex]::Escape()
+  # (blocked by ConstrainedLanguage) or string methods (blocked by the
+  # AST guard).
   $reMeta = '([\\^$.|?*+()\[\]{}])'
   for ($i = 0; $i -lt $rawParts.Count; $i++) {
     $rawEntry = $rawParts[$i]
@@ -1150,7 +1151,7 @@ function Get-GooGetMachineEnvironmentEntry([string]$name) {
 # System32 reg.exe query only for single-line ASCII-only values so the console
 # code page and line splitting cannot alter entries.
 function Get-GooGetStoredMachinePath([string]$expanded) {
-  $cimError = $null
+  $cimReason = $null
   $entries = @()
   try {
     if (-not $cimImported) {
@@ -1159,9 +1160,9 @@ function Get-GooGetStoredMachinePath([string]$expanded) {
     }
     $entries = @(Get-CimInstance -ClassName 'Win32_Environment' -Filter "Name='Path' AND SystemVariable=TRUE" -OperationTimeoutSec 30 -ErrorAction Stop)
   } catch {
-    $cimError = "$($_.Exception.Message)"
+    $cimReason = "Win32_Environment failed ($($_.Exception.Message))"
   }
-  if ($null -eq $cimError) {
+  if ($null -eq $cimReason) {
     if ($entries.Count -eq 1) {
       $value = $entries[0].VariableValue
       if ($value -isnot [string]) {
@@ -1172,11 +1173,7 @@ function Get-GooGetStoredMachinePath([string]$expanded) {
     if ($entries.Count -gt 1) {
       throw "Cannot read stored machine Path: expected 1 Win32_Environment entry, found $($entries.Count)."
     }
-  }
-  $cimReason = if ($null -ne $cimError) {
-    "Win32_Environment failed ($cimError)"
-  } else {
-    'Win32_Environment returned 0 entries'
+    $cimReason = 'Win32_Environment returned 0 entries'
   }
   if ($expanded -match '[^\x00-\x7F]|[\r\n]') {
     throw "Cannot read stored machine Path: $cimReason and reg.exe fallback cannot safely read non-ASCII or multi-line Path values."
