@@ -1061,8 +1061,10 @@ function Get-GooGetPathWithRoot([string]$path, [string]$root) {
 # consistent with $expanded read from Get-ItemProperty. Identical values
 # always match (covering REG_SZ values with '%' tokens). Otherwise both must
 # have the same number of ';'-delimited entries, and at every index the entry
-# must match ordinally or contain a paired '%VAR%' token in $raw. An
-# environment variable whose expansion contains ';' fails closed on purpose.
+# must either match ordinally or contain a paired '%VAR%' token whose literal
+# text before the first '%' and after the last '%' matches the expanded entry
+# ordinally. An environment variable whose expansion contains ';' fails closed
+# on purpose.
 function Test-GooGetStoredPathConsistent([string]$raw, [string]$expanded) {
   if ($raw -ceq $expanded) {
     return $true
@@ -1073,7 +1075,17 @@ function Test-GooGetStoredPathConsistent([string]$raw, [string]$expanded) {
     return $false
   }
   for ($i = 0; $i -lt $rawParts.Count; $i++) {
-    if (($rawParts[$i] -cne $expParts[$i]) -and ($rawParts[$i] -notmatch '%[^%]+%')) {
+    $rawEntry = $rawParts[$i]
+    $expEntry = $expParts[$i]
+    if ($rawEntry -ceq $expEntry) {
+      continue
+    }
+    if (($rawEntry -notmatch '%[^%]+%') -or ($rawEntry -notmatch '(?s)^([^%]*)%.*%([^%]*)$')) {
+      return $false
+    }
+    $rePrefix = $Matches[1] -replace '([\\^$.|?*+()\[\]{}])', '\$1'
+    $reSuffix = $Matches[2] -replace '([\\^$.|?*+()\[\]{}])', '\$1'
+    if ($expEntry -cnotmatch "(?s)^${rePrefix}.*${reSuffix}$") {
       return $false
     }
   }
@@ -1130,29 +1142,50 @@ function Get-GooGetMachineEnvironmentEntry([string]$name) {
 # Reads the stored (unexpanded) machine Path from CIM Win32_Environment,
 # importing CimCmdlets lazily from $PSHOME so dot-sourcing works on hosts
 # without CimCmdlets and an inherited PSModulePath cannot load an incompatible
-# copy of the module. When Win32_Environment omits a very long Path, falls
-# back to System32 reg.exe query only for single-line ASCII-only values so the
-# console code page and line splitting cannot alter entries.
+# copy of the module. When Win32_Environment omits a very long Path or CIM
+# fails (for example when WMI is unavailable or times out), falls back to
+# System32 reg.exe query only for single-line ASCII-only values so the console
+# code page and line splitting cannot alter entries.
 function Get-GooGetStoredMachinePath([string]$expanded) {
-  if (-not $cimImported) {
-    Import-Module -Name (Join-Path (Join-Path $PSHOME 'Modules') 'CimCmdlets') -ErrorAction Stop
-    $script:cimImported = $true
-  }
-  $entries = @(Get-CimInstance -ClassName 'Win32_Environment' -Filter "Name='Path' AND SystemVariable=TRUE" -OperationTimeoutSec 30 -ErrorAction Stop)
-  if ($entries.Count -eq 1) {
-    $value = $entries[0].VariableValue
-    if ($value -isnot [string]) {
-      throw 'Cannot read stored machine Path: Win32_Environment VariableValue is not a string.'
+  $cimFailed = $false
+  $cimError = ''
+  $entries = @()
+  try {
+    if (-not $cimImported) {
+      Import-Module -Name (Join-Path (Join-Path $PSHOME 'Modules') 'CimCmdlets') -ErrorAction Stop
+      $script:cimImported = $true
     }
-    return $value
+    $entries = @(Get-CimInstance -ClassName 'Win32_Environment' -Filter "Name='Path' AND SystemVariable=TRUE" -OperationTimeoutSec 30 -ErrorAction Stop)
+  } catch {
+    $cimFailed = $true
+    $cimError = "$($_.Exception.Message)"
   }
-  if ($entries.Count -gt 1) {
-    throw "Cannot read stored machine Path: expected 1 Win32_Environment entry, found $($entries.Count)."
+  if (-not $cimFailed) {
+    if ($entries.Count -eq 1) {
+      $value = $entries[0].VariableValue
+      if ($value -isnot [string]) {
+        throw 'Cannot read stored machine Path: Win32_Environment VariableValue is not a string.'
+      }
+      return $value
+    }
+    if ($entries.Count -gt 1) {
+      throw "Cannot read stored machine Path: expected 1 Win32_Environment entry, found $($entries.Count)."
+    }
   }
   if ($expanded -match '[^\x00-\x7F]|[\r\n]') {
+    if ($cimFailed) {
+      throw "Cannot read stored machine Path: Win32_Environment failed ($cimError) and reg.exe fallback cannot safely read non-ASCII or multi-line Path values."
+    }
     throw 'Cannot read stored machine Path: Win32_Environment returned 0 entries and reg.exe fallback cannot safely read non-ASCII or multi-line Path values.'
   }
-  $entry = Get-GooGetMachineEnvironmentEntry 'Path'
+  try {
+    $entry = Get-GooGetMachineEnvironmentEntry 'Path'
+  } catch {
+    if ($cimFailed) {
+      throw "Cannot read stored machine Path: Win32_Environment failed ($cimError); reg.exe fallback failed: $($_.Exception.Message)"
+    }
+    throw
+  }
   if (($entry.Type -cne 'REG_EXPAND_SZ') -and ($entry.Type -cne 'REG_SZ')) {
     throw "Cannot read stored machine Path: unexpected registry type $($entry.Type)."
   }
@@ -1220,7 +1253,7 @@ function Set-GooGetEnvironment([string]$root) {
   $machineEnv = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
   $current = Get-ItemProperty -LiteralPath $machineEnv -ErrorAction Stop
   if (($null -eq $current) -or ($current.Path -isnot [string])) {
-    throw 'Cannot update machine Path: the machine Path environment variable is missing.'
+    throw 'Cannot update machine Path: the machine Path environment variable is missing or not a string.'
   }
   $updateRoot = ($current.GooGetRoot -isnot [string]) -or ($current.GooGetRoot -ne $root)
   $newPath = Get-GooGetNextMachinePath $current.Path $root $updateRoot

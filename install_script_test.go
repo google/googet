@@ -1151,6 +1151,15 @@ func TestInstallScriptStoredPathConsistent(t *testing.T) {
 		{name: "IdenticalEmpty", raw: "", expanded: "", want: "True"},
 		{name: "RegSZWithVar", raw: `C:\Windows;%SystemRoot%\x`, expanded: `C:\Windows;%SystemRoot%\x`, want: "True"},
 		{name: "ExpandedAtVar", raw: `C:\Windows;%SystemRoot%\x;C:\Prüfung\工具`, expanded: `C:\Windows;C:\Windows\x;C:\Prüfung\工具`, want: "True"},
+		{name: "ExpandedPrefixAndSuffixWithRegexChars", raw: `C:\Program Files (x86)\[App]+$1.0\%VAR%\(bin)$2`, expanded: `C:\Program Files (x86)\[App]+$1.0\Expanded\(bin)$2`, want: "True"},
+		{name: "ExpandedLonePercentBeforeVarPreservesOuterText", raw: `C:\100%foo%SystemRoot%\bar`, expanded: `C:\100%fooC:\Windows\bar`, want: "True"},
+		{name: "ExpandedMultipleVarsPreservesOuterText", raw: `C:\Pre\%A%\Mid\%B%\Post`, expanded: `C:\Pre\One\Mid\Two\Post`, want: "True"},
+		{name: "TruncatedSuffixFailsClosed", raw: `%SystemRoot%\system32`, expanded: `C:\Windows\system32\Wbem`, want: "False"},
+		{name: "MismatchedPrefixFailsClosed", raw: `C:\Wrong\%SystemRoot%\x`, expanded: `C:\Right\C:\Windows\x`, want: "False"},
+		{name: "MismatchedSuffixFailsClosed", raw: `%SystemRoot%\Wrong`, expanded: `C:\Windows\Right`, want: "False"},
+		{name: "CaseMismatchInPrefixFailsClosed", raw: `c:\pre\%SystemRoot%\x`, expanded: `C:\pre\C:\Windows\x`, want: "False"},
+		{name: "RegexMetacharacterMismatchFailsClosed", raw: `C:\App.1\%VAR%\bin`, expanded: `C:\AppX1\Expanded\bin`, want: "False"},
+		{name: "OverlappingPrefixSuffixTruncatedFailsClosed", raw: `abc%VAR%bc`, expanded: `abc`, want: "False"},
 		{name: "CountMismatch", raw: `C:\Windows;C:\Tools`, expanded: `C:\Windows;C:\Tools;C:\Extra`, want: "False"},
 		{name: "VarExpandingToSemicolonFailsClosed", raw: `C:\Windows;%MULTI%`, expanded: `C:\Windows;C:\A;C:\B`, want: "False"},
 		{name: "NonVarEntryMismatch", raw: `C:\Stale;C:\Windows`, expanded: `C:\Fresh;C:\Windows`, want: "False"},
@@ -1370,7 +1379,7 @@ func TestInstallScriptSetEnvironmentMocked(t *testing.T) {
 	// Define the mocked-cmdlet harness once in setup so the combined command
 	// line stays well under Windows's CreateProcess 32,767-character limit.
 	const harness = `function Invoke-MockedSetEnvironment {
-  param([string]$envRoot, $itemFn, $cimFn, $regFn, $setFn)
+  param([string]$envRoot, $impFn, $itemFn, $cimFn, $regFn, $setFn)
   $savedEnvRoot = $env:GooGetRoot
   $script:writes = @()
   $script:importCalls = 0
@@ -1382,6 +1391,7 @@ func TestInstallScriptSetEnvironmentMocked(t *testing.T) {
     param($Name, $ErrorAction)
     if ($Name -notmatch '[/\\]Modules[/\\]CimCmdlets$') { throw "unexpected Import-Module: $Name" }
     $script:importCalls++
+    & $impFn
   }
   function Get-ItemProperty {
     param([string]$LiteralPath, $ErrorAction)
@@ -1419,6 +1429,7 @@ func TestInstallScriptSetEnvironmentMocked(t *testing.T) {
 	type mockedEnvCase struct {
 		name    string
 		envRoot string
+		imp     string
 		item    string
 		cim     string
 		reg     string
@@ -1438,26 +1449,59 @@ func TestInstallScriptSetEnvironmentMocked(t *testing.T) {
 		if setBody == "" {
 			setBody = `$script:writes += ($Name + '=' + $Value + ':' + $Type)`
 		}
-		return fmt.Sprintf("Invoke-MockedSetEnvironment %s { %s } { %s } { %s } { %s }",
-			psQuote(tc.envRoot), tc.item, cimBody, regBody, setBody)
+		return fmt.Sprintf("Invoke-MockedSetEnvironment %s { %s } { %s } { %s } { %s } { %s }",
+			psQuote(tc.envRoot), tc.imp, tc.item, cimBody, regBody, setBody)
 	}
 
 	rawCases := []mockedEnvCase{
 		{
 			name: "MissingPathObjectNull",
 			item: "return $null",
-			want: "ERR:Cannot update machine Path: the machine Path environment variable is missing.|import=0|cim=0|reg=|writes=",
+			want: "ERR:Cannot update machine Path: the machine Path environment variable is missing or not a string.|import=0|cim=0|reg=|writes=",
 		},
 		{
 			name: "MissingPathProperty",
 			item: `return @{ GooGetRoot = 'C:\Old' }`,
-			want: "ERR:Cannot update machine Path: the machine Path environment variable is missing.|import=0|cim=0|reg=|writes=",
+			want: "ERR:Cannot update machine Path: the machine Path environment variable is missing or not a string.|import=0|cim=0|reg=|writes=",
 		},
 		{
-			name: "CimThrowsFailsClosedZeroWrites",
+			name: "NonStringPathProperty",
+			item: `return @{ Path = @('C:\Windows'); GooGetRoot = 'C:\Old' }`,
+			want: "ERR:Cannot update machine Path: the machine Path environment variable is missing or not a string.|import=0|cim=0|reg=|writes=",
+		},
+		{
+			name: "CimThrowsFallbackAsciiSucceeds",
+			item: `return @{ Path = 'C:\Windows;C:\Tools'; GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = '%SystemRoot%;C:\Tools' }`,
+			want: `OK|import=1|cim=1|reg=Path|writes=GooGetRoot=C:\GooGet:String,Path=%SystemRoot%;C:\Tools;C:\GooGet:`,
+		},
+		{
+			name: "ImportModuleThrowsFallbackAsciiSucceeds",
+			imp:  "throw 'CimCmdlets missing'",
+			item: `return @{ Path = 'C:\Windows;C:\Tools'; GooGetRoot = 'C:\Old' }`,
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = '%SystemRoot%;C:\Tools' }`,
+			want: `OK|import=1|cim=0|reg=Path|writes=GooGetRoot=C:\GooGet:String,Path=%SystemRoot%;C:\Tools;C:\GooGet:`,
+		},
+		{
+			name: "CimThrowsFallbackRegAlsoFailsClosed",
 			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
 			cim:  "throw 'WMI disabled'",
-			want: "ERR:WMI disabled|import=1|cim=1|reg=|writes=",
+			reg:  "throw 'reg query failed'",
+			want: "ERR:Cannot read stored machine Path: Win32_Environment failed (WMI disabled); reg.exe fallback failed: reg query failed|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "CimThrowsFallbackNonAsciiFailsClosed",
+			item: `return @{ Path = ('C:\Windows;C:\Pr' + [char]252 + 'fung'); GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			want: "ERR:Cannot read stored machine Path: Win32_Environment failed (WMI disabled) and reg.exe fallback cannot safely read non-ASCII or multi-line Path values.|import=1|cim=1|reg=|writes=",
+		},
+		{
+			name: "CimThrowsFallbackTruncatedRegFailsClosed",
+			item: `return @{ Path = 'C:\Windows\system32\Wbem'; GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = '%SystemRoot%\system32' }`,
+			want: "ERR:Cannot update machine Path: stored Path does not match the registry view.|import=1|cim=1|reg=Path|writes=",
 		},
 		{
 			name: "CimZeroInstancesFallbackAsciiSucceeds",

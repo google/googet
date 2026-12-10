@@ -2397,7 +2397,7 @@ func TestInstallScriptMissingPathFailsClosed(t *testing.T) {
 		if err == nil {
 			t.Fatalf("install.ps1(-GooGetRoot %q) succeeded with missing machine Path; output:\n%s", root, out)
 		}
-		checkOutputContains(t, root, out, "machine Path environment variable is missing")
+		checkOutputContains(t, root, out, "machine Path environment variable is missing or not a string")
 		checkMachineEnvironmentUnchanged(t, rootBefore, pathBefore)
 	})
 }
