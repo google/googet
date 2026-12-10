@@ -1,6 +1,6 @@
 {{/* .github/workflows/release.yml takes the release notes from the first releaseNotes entry, which must start with the version, and the indented entries after it; keep their format. */ -}}
 {{/* .github/workflows/release.yml reads the version from the next line; keep its format. */ -}}
-{{$version := "3.5.0@0" -}}
+{{$version := "3.5.1@0" -}}
 {{/* Pass -var:arch=arm64 to goopack to build the arm64 package; any other arch fails to build. */ -}}
 {{$arch := "x86_64" -}}{{$goarch := "amd64" -}}
 {{if .arch}}{{$arch = .arch}}{{end -}}
@@ -21,6 +21,7 @@
     "path": "install.ps1"
   },
   "releaseNotes": [
+    "3.5.1  - Fix: install.ps1 now preserves unexpanded %VAR% entries and the registry value type when adding GooGetRoot to the machine Path, does not add the root again when %GooGetRoot% already expands to it, and fails closed if the machine Path is missing, unreadable or inconsistent.",
     "3.5.0  - Feat: Retry stalled and failed package downloads. The stalltimeout googet.conf option (default 2m) sets how long a download may receive no data before it is retried.",
     "       - Feat: Installers, uninstallers and verify commands run in a Windows Job Object (a process group on Linux and macOS), so a timeout or interrupt also stops the processes they started; on Windows they also stop if googet exits. The installtimeout option (default 4h, 0 disables) stops a command that runs longer.",
     "       - Feat: On Windows, an inactivity watchdog notices installers that make no progress for inactivitytimeout (default 5m). inactivitymode is monitor (default; logs a warning), enforce (stops the installer) or off. Output, CPU time, I/O, new processes and Windows Installer and servicing work count as progress; an installer waiting on a dialog nobody can answer does not.",

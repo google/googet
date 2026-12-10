@@ -589,17 +589,17 @@ foreach ($node in $ast.FindAll({ $true }, $true)) {
 Write-Output 'GUARD COMPLETED'
 `
 
-// languageGuardViolations runs languageGuardScript on script in r and returns
-// the violations it reports.
-func languageGuardViolations(t *testing.T, r scriptRunner, script string) []string {
+// guardViolations runs guardScript on targetScript in r and returns the
+// VIOLATION lines it reports.
+func guardViolations(t *testing.T, r scriptRunner, label, guardScript, targetScript string) []string {
 	t.Helper()
 	guard := filepath.Join(t.TempDir(), "guard.ps1")
-	if err := os.WriteFile(guard, []byte(languageGuardScript), 0644); err != nil {
-		t.Fatal(err)
+	if err := os.WriteFile(guard, []byte(guardScript), 0644); err != nil {
+		t.Fatalf("writing %s script: %v", label, err)
 	}
-	out, err := r.invoke(t, nil, guard, "-Path", script)
+	out, err := r.invoke(t, nil, guard, "-Path", targetScript)
 	if err != nil || !strings.Contains(out, "GUARD COMPLETED") {
-		t.Fatalf("language guard on %s failed: %v\n%s", script, err, out)
+		t.Fatalf("%s on %s failed: %v\n%s", label, targetScript, err, out)
 	}
 	var violations []string
 	for _, line := range strings.Split(out, "\n") {
@@ -608,6 +608,13 @@ func languageGuardViolations(t *testing.T, r scriptRunner, script string) []stri
 		}
 	}
 	return violations
+}
+
+// languageGuardViolations runs languageGuardScript on script in r and returns
+// the violations it reports.
+func languageGuardViolations(t *testing.T, r scriptRunner, script string) []string {
+	t.Helper()
+	return guardViolations(t, r, "language guard", languageGuardScript, script)
 }
 
 func TestInstallScriptLanguageGuard(t *testing.T) {
@@ -637,6 +644,66 @@ func TestInstallScriptLanguageGuard(t *testing.T) {
 				}
 				if violations := languageGuardViolations(t, r, mutant); len(violations) == 0 {
 					t.Errorf("language guard found nothing in a function with %q", m.construct)
+				}
+			})
+		}
+	})
+}
+
+// importModuleGuardScript checks that every Import-Module call in $Path loads
+// its module from a $PSHOME-rooted Join-Path expression rather than a bare
+// module name, so a PSModulePath inherited from another PowerShell version
+// cannot select an incompatible copy of the module.
+const importModuleGuardScript = `param([string]$Path)
+$ErrorActionPreference = 'Stop'
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
+foreach ($e in $errors) {
+  Write-Output ('VIOLATION line ' + $e.Extent.StartLineNumber + ': parse error: ' + $e.Message)
+}
+$commands = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
+foreach ($cmd in $commands) {
+  $name = $cmd.GetCommandName()
+  if ($name -and ($name -match '^(?:Microsoft\.PowerShell\.Core\\)?(?:Import-Module|ipmo)$')) {
+    $text = $cmd.Extent.Text
+    if (($text -notmatch '\$PSHOME') -or ($text -notmatch 'Join-Path') -or ($text -notmatch "'Modules'")) {
+      Write-Output ('VIOLATION line ' + $cmd.Extent.StartLineNumber + ': Import-Module must use a $PSHOME Modules Join-Path: ' + $text)
+    }
+  }
+}
+Write-Output 'GUARD COMPLETED'
+`
+
+func importModuleGuardViolations(t *testing.T, r scriptRunner, script string) []string {
+	t.Helper()
+	return guardViolations(t, r, "import-module guard", importModuleGuardScript, script)
+}
+
+func TestInstallScriptImportModuleGuard(t *testing.T) {
+	forEachRunner(t, []runnerKind{fullCommand}, func(t *testing.T, r scriptRunner) {
+		script := installScriptPath(t)
+		if violations := importModuleGuardViolations(t, r, script); len(violations) != 0 {
+			t.Errorf("install.ps1 has Import-Module calls without a $PSHOME-rooted path:\n%s", strings.Join(violations, "\n"))
+		}
+		original, err := os.ReadFile(script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range []struct{ name, stmt string }{
+			{name: "BarePositional", stmt: "Import-Module CimCmdlets"},
+			{name: "BareNamed", stmt: "Import-Module -Name 'CimCmdlets'"},
+			{name: "AliasIpmo", stmt: "ipmo CimCmdlets"},
+			{name: "ModuleQualified", stmt: `Microsoft.PowerShell.Core\Import-Module CimCmdlets`},
+		} {
+			t.Run(m.name, func(t *testing.T) {
+				mutant := filepath.Join(t.TempDir(), "install.ps1")
+				src := string(original) + "\r\nfunction Invoke-ImportMutant {\r\n  " + m.stmt + "\r\n}\r\n"
+				if err := os.WriteFile(mutant, []byte(src), 0644); err != nil {
+					t.Fatal(err)
+				}
+				if violations := importModuleGuardViolations(t, r, mutant); len(violations) == 0 {
+					t.Errorf("importModuleGuardViolations(%q) = [], want non-empty violations", m.stmt)
 				}
 			})
 		}
@@ -1025,11 +1092,659 @@ func TestInstallScriptPathWithRoot(t *testing.T) {
 		{name: "TrailingBackslash", path: `C:\Windows;C:\GooGet\`, root: `C:\GooGet`, want: "UNCHANGED"},
 		{name: "TrailingBackslashes", path: `C:\GooGet\\;C:\Windows`, root: `C:\GooGet`, want: "UNCHANGED"},
 		{name: "LongerEntryWithBackslash", path: `C:\Windows;C:\GooGet2\`, root: `C:\GooGet`, want: `C:\Windows;C:\GooGet2\;C:\GooGet`},
+		{name: "Empty", path: "", root: `C:\GooGet`, want: `C:\GooGet`},
+		{name: "TrailingSemicolon", path: `C:\Windows;`, root: `C:\GooGet`, want: `C:\Windows;C:\GooGet`},
+		{name: "TrailingDoubleSemicolon", path: `C:\Windows;;`, root: `C:\GooGet`, want: `C:\Windows;;C:\GooGet`},
+		{name: "PreservesVariableEntry", path: `%SystemRoot%\System32;%SystemRoot%`, root: `C:\GooGet`, want: `%SystemRoot%\System32;%SystemRoot%;C:\GooGet`},
 	} {
 		expr := fmt.Sprintf("& { $p = Get-GooGetPathWithRoot %s %s; if ($null -eq $p) { 'UNCHANGED' } else { $p } }", psQuote(tc.path), psQuote(tc.root))
 		cases = append(cases, evalCase{name: tc.name, expr: expr, want: tc.want})
 	}
+
+	// Non-ASCII and long (~16K) raw paths are compared inside PowerShell so
+	// console output encoding and line lengths cannot distort the result.
+	nonASCII := `C:\Prüfung\工具;%SystemRoot%`
+	cases = append(cases, evalCase{
+		name: "PreservesNonASCII",
+		expr: fmt.Sprintf(`& { $want = %s; $p = Get-GooGetPathWithRoot %s %s; if ($p -ceq $want) { 'OK' } elseif ($null -eq $p) { 'MISMATCH:null' } else { "MISMATCH:len=$($p.Length),wantLen=$($want.Length)" } }`,
+			psQuote(nonASCII+`;C:\GooGet`), psQuote(nonASCII), psQuote(`C:\GooGet`)),
+		want: "OK",
+	})
+	// Build the ~16K raw Path inside PowerShell so the test command line stays
+	// under Windows's CreateProcess 32,767-character limit.
+	cases = append(cases, evalCase{
+		name: "PreservesLongPath",
+		expr: `& { $raw = '%SystemRoot%' + (';C:\LongGooGetSegment' * 750); $want = $raw + ';C:\GooGet'; $p = Get-GooGetPathWithRoot $raw 'C:\GooGet'; if ($p -ceq $want) { 'OK' } elseif ($null -eq $p) { 'MISMATCH:null' } else { "MISMATCH:len=$($p.Length),wantLen=$($want.Length)" } }`,
+		want: "OK",
+	})
 	checkEvalCases(t, cases)
+}
+
+func TestInstallScriptExpandedPathHasOtherEntry(t *testing.T) {
+	var cases []evalCase
+	for _, tc := range []struct {
+		name, raw, expanded, target, want string
+	}{
+		{name: "EmptyExpanded", raw: "", expanded: "", target: `C:\GooGet`, want: "False"},
+		{name: "OnlyRootVarExpanded", raw: `C:\Windows;%GooGetRoot%`, expanded: `C:\Windows;C:\GooGet`, target: `C:\GooGet`, want: "False"},
+		{name: "OnlyRootVarLowercaseTrailingBackslash", raw: `C:\Windows;%googetroot%\`, expanded: `C:\Windows;C:\GooGet\`, target: `C:\GooGet`, want: "False"},
+		{name: "OtherVarExpandsToRoot", raw: `C:\Windows;%ProgramData%\GooGet`, expanded: `C:\Windows;C:\ProgramData\GooGet`, target: `C:\ProgramData\GooGet`, want: "True"},
+		{name: "OtherVarAtIndexZeroCaseAndTrailingBackslash", raw: `%ProgramData%\GooGet\;C:\Windows`, expanded: `c:\programdata\googet\\;C:\Windows`, target: `C:\ProgramData\GooGet`, want: "True"},
+		{name: "RootVarAndLiteralRoot", raw: `C:\Windows;%GooGetRoot%;C:\GooGet`, expanded: `C:\Windows;C:\GooGet;C:\GooGet`, target: `C:\GooGet`, want: "True"},
+		{name: "RootVarAndOtherVarToRoot", raw: `C:\Windows;%GooGetRoot%;%ProgramData%\GooGet`, expanded: `C:\Windows;C:\ProgramData\GooGet;C:\ProgramData\GooGet`, target: `C:\ProgramData\GooGet`, want: "True"},
+		{name: "RootVarLongerNameCountsAsOther", raw: `C:\Windows;%GooGetRoot%2`, expanded: `C:\Windows;C:\GooGet`, target: `C:\GooGet`, want: "True"},
+		{name: "EntryCountMismatchFallsBack", raw: `%MULTI%`, expanded: `C:\Windows;C:\GooGet`, target: `C:\GooGet`, want: "True"},
+	} {
+		expr := fmt.Sprintf("Test-GooGetExpandedPathHasOtherEntry %s %s %s", psQuote(tc.raw), psQuote(tc.expanded), psQuote(tc.target))
+		cases = append(cases, evalCase{name: tc.name, expr: expr, want: tc.want})
+	}
+	checkEvalCases(t, cases)
+}
+
+func TestInstallScriptStoredPathConsistent(t *testing.T) {
+	// Encode CR/LF as [char] casts so -Command arguments stay single-line;
+	// keeping the leading '' ensures PowerShell performs string concatenation.
+	psArg := func(s string) string {
+		if !strings.ContainsAny(s, "\r\n") {
+			return psQuote(s)
+		}
+		expr := strings.ReplaceAll(psQuote(s), "\r", "' + [char]13 + '")
+		expr = strings.ReplaceAll(expr, "\n", "' + [char]10 + '")
+		return "(" + expr + ")"
+	}
+	var cases []evalCase
+	for _, tc := range []struct {
+		name, raw, expanded string
+		want                string
+	}{
+		{name: "Identical", raw: `C:\Windows;C:\Tools`, expanded: `C:\Windows;C:\Tools`, want: "True"},
+		{name: "IdenticalEmpty", raw: "", expanded: "", want: "True"},
+		{name: "RegSZWithVar", raw: `C:\Windows;%SystemRoot%\x`, expanded: `C:\Windows;%SystemRoot%\x`, want: "True"},
+		{name: "ExpandedAtVar", raw: `C:\Windows;%SystemRoot%\x;C:\Prüfung\工具`, expanded: `C:\Windows;C:\Windows\x;C:\Prüfung\工具`, want: "True"},
+		{name: "ExpandedPrefixAndSuffixWithRegexChars", raw: `C:\Program Files (x86)\[App]+$1.0\%VAR%\(bin)$2`, expanded: `C:\Program Files (x86)\[App]+$1.0\Expanded\(bin)$2`, want: "True"},
+		{name: "ExpandedLonePercentBeforeVarPreservesOuterText", raw: `C:\100%foo%SystemRoot%\bar`, expanded: `C:\100%fooC:\Windows\bar`, want: "True"},
+		{name: "ExpandedMultipleVarsPreservesOuterText", raw: `C:\Pre\%A%\Mid\%B%\Post`, expanded: `C:\Pre\One\Mid\Two\Post`, want: "True"},
+		{name: "ExpandedValueContainingNewline", raw: `C:\Pre\%VAR%\Post`, expanded: "C:\\Pre\\One\nTwo\\Post", want: "True"},
+		{name: "RawMultiVarWithNewlineBetweenVars", raw: "C:\\Pre\\%A%\n%B%\\Post", expanded: "C:\\Pre\\One\nTwo\\Post", want: "True"},
+		{name: "TruncatedSuffixFailsClosed", raw: `%SystemRoot%\system32`, expanded: `C:\Windows\system32\Wbem`, want: "False"},
+		{name: "MismatchedPrefixFailsClosed", raw: `C:\Wrong\%SystemRoot%\x`, expanded: `C:\Right\C:\Windows\x`, want: "False"},
+		{name: "MismatchedSuffixFailsClosed", raw: `%SystemRoot%\Wrong`, expanded: `C:\Windows\Right`, want: "False"},
+		{name: "LeadingNewlineInExpandedFailsClosed", raw: `C:\Pre\%SystemRoot%\system32`, expanded: "\nC:\\Pre\\C:\\Windows\\system32", want: "False"},
+		{name: "TrailingNewlineInExpandedFailsClosed", raw: `%SystemRoot%\system32`, expanded: "C:\\Windows\\system32\n", want: "False"},
+		{name: "TrailingNewlineInRawFailsClosed", raw: "%SystemRoot%\\system32\n", expanded: `C:\Windows\system32`, want: "False"},
+		{name: "CaseMismatchInPrefixFailsClosed", raw: `c:\pre\%SystemRoot%\x`, expanded: `C:\pre\C:\Windows\x`, want: "False"},
+		{name: "RegexMetacharacterMismatchFailsClosed", raw: `C:\App.1\%VAR%\bin`, expanded: `C:\AppX1\Expanded\bin`, want: "False"},
+		{name: "OverlappingPrefixSuffixTruncatedFailsClosed", raw: `abc%VAR%bc`, expanded: `abc`, want: "False"},
+		{name: "CountMismatch", raw: `C:\Windows;C:\Tools`, expanded: `C:\Windows;C:\Tools;C:\Extra`, want: "False"},
+		{name: "VarExpandingToSemicolonFailsClosed", raw: `C:\Windows;%MULTI%`, expanded: `C:\Windows;C:\A;C:\B`, want: "False"},
+		{name: "NonVarEntryMismatch", raw: `C:\Stale;C:\Windows`, expanded: `C:\Fresh;C:\Windows`, want: "False"},
+		{name: "LonePercentMismatchFailsClosed", raw: `C:\100%Stale;C:\Windows`, expanded: `C:\100%Fresh;C:\Windows`, want: "False"},
+		{name: "EmptyPercentPairMismatchFailsClosed", raw: `C:\100%%Stale;C:\Windows`, expanded: `C:\100%%Fresh;C:\Windows`, want: "False"},
+		{name: "EmptyPercentPairSameOuterTextFailsClosed", raw: `C:\100%%Dir;C:\Windows`, expanded: `C:\100Dir;C:\Windows`, want: "False"},
+		{name: "TriplePercentSameOuterTextFailsClosed", raw: `C:\100%%%Dir;C:\Windows`, expanded: `C:\100Dir;C:\Windows`, want: "False"},
+		{name: "CaseMismatchWithoutVar", raw: `c:\windows`, expanded: `C:\Windows`, want: "False"},
+		{name: "EmptyRawNonEmptyExpanded", raw: "", expanded: `C:\Windows`, want: "False"},
+	} {
+		expr := fmt.Sprintf("Test-GooGetStoredPathConsistent %s %s", psArg(tc.raw), psArg(tc.expanded))
+		cases = append(cases, evalCase{name: tc.name, expr: expr, want: tc.want})
+	}
+	checkEvalCases(t, cases)
+}
+
+func TestInstallScriptRegQueryEntryParser(t *testing.T) {
+	var cases []evalCase
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		val   string
+		want  string
+	}{
+		{
+			name: "ExpandSZ",
+			lines: []string{
+				"",
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				`    Path    REG_EXPAND_SZ    %SystemRoot%\system32;C:\Tools`,
+				"",
+			},
+			val:  "Path",
+			want: `REG_EXPAND_SZ|%SystemRoot%\system32;C:\Tools`,
+		},
+		{
+			name: "UpperCaseNameMatches",
+			lines: []string{
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				`    PATH    REG_EXPAND_SZ    %SystemRoot%\system32`,
+			},
+			val:  "Path",
+			want: `REG_EXPAND_SZ|%SystemRoot%\system32`,
+		},
+		{
+			name: "TabSeparated",
+			lines: []string{
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				"    Path\tREG_EXPAND_SZ\t%SystemRoot%\\system32",
+			},
+			val:  "Path",
+			want: `REG_EXPAND_SZ|%SystemRoot%\system32`,
+		},
+		{
+			name: "PreservesLeadingSpacesInValue",
+			lines: []string{
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				`    Path    REG_EXPAND_SZ        C:\Leading`,
+			},
+			val:  "Path",
+			want: `REG_EXPAND_SZ|    C:\Leading`,
+		},
+		{
+			name: "SkipsPrefixNameMatch",
+			lines: []string{
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				`    PathExt    REG_SZ    .COM;.EXE`,
+				`    Path    REG_EXPAND_SZ    %SystemRoot%`,
+			},
+			val:  "Path",
+			want: `REG_EXPAND_SZ|%SystemRoot%`,
+		},
+		{
+			name: "RegSZEmptyValue",
+			lines: []string{
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				`    Path    REG_SZ    `,
+			},
+			val:  "Path",
+			want: "REG_SZ|",
+		},
+		{
+			name: "RegSZTrimmedEmptyValue",
+			lines: []string{
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				`    Path    REG_SZ`,
+			},
+			val:  "Path",
+			want: "REG_SZ|",
+		},
+		{
+			name: "GooGetRootSZ",
+			lines: []string{
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				`    GooGetRoot    REG_SZ    C:\ProgramData\GooGet`,
+			},
+			val:  "GooGetRoot",
+			want: `REG_SZ|C:\ProgramData\GooGet`,
+		},
+		{
+			name: "TrailingNonWhitespaceLineRejected",
+			lines: []string{
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				`    Path    REG_EXPAND_SZ    %SystemRoot%\system32`,
+				`C:\ContinuedOnNextLine`,
+			},
+			val:  "Path",
+			want: "ERROR: Cannot read registry entry for machine environment variable Path.",
+		},
+		{
+			name: "DuplicateMatchingLinesRejected",
+			lines: []string{
+				`    Path    REG_EXPAND_SZ    %SystemRoot%\system32`,
+				`    Path    REG_EXPAND_SZ    C:\Tools`,
+			},
+			val:  "Path",
+			want: "ERROR: Cannot read registry entry for machine environment variable Path.",
+		},
+		{
+			name: "LowercaseRegTypeRejected",
+			lines: []string{
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				`    Path    reg_expand_sz    C:\Windows`,
+			},
+			val:  "Path",
+			want: "ERROR: Cannot read registry entry for machine environment variable Path.",
+		},
+		{
+			name: "MalformedSpacingRejected",
+			lines: []string{
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				`    Path    REG_SZ   C:\Windows`,
+			},
+			val:  "Path",
+			want: "ERROR: Cannot read registry entry for machine environment variable Path.",
+		},
+		{
+			name:  "UnexpectedOutputThrows",
+			lines: []string{"something unrelated"},
+			val:   "Path",
+			want:  "ERROR: Cannot read registry entry for machine environment variable Path.",
+		},
+		{
+			name:  "InvalidNameRejected",
+			lines: []string{`    Path    REG_SZ    C:\Windows`},
+			val:   "Path.*",
+			want:  "ERROR: Invalid machine environment variable name: Path.*.",
+		},
+	} {
+		var quoted []string
+		for _, l := range tc.lines {
+			quoted = append(quoted, psQuote(l))
+		}
+		expr := fmt.Sprintf("& { $e = ConvertFrom-GooGetRegQueryEntry @(%s) %s; $e.Type + '|' + $e.Value }", strings.Join(quoted, ", "), psQuote(tc.val))
+		cases = append(cases, evalCase{name: tc.name, expr: expr, want: tc.want})
+	}
+	// Verify long (~16K) reg query output parses without truncation inside PowerShell.
+	cases = append(cases, evalCase{
+		name: "LongValue16K",
+		expr: `& { $val = '%SystemRoot%' + (';C:\LongGooGetSegment' * 750); $e = ConvertFrom-GooGetRegQueryEntry @('    Path    REG_EXPAND_SZ    ' + $val) 'Path'; if (($e.Type -ceq 'REG_EXPAND_SZ') -and ($e.Value -ceq $val)) { 'OK' } else { "MISMATCH:type=$($e.Type),len=$($e.Value.Length),wantLen=$($val.Length)" } }`,
+		want: "OK",
+	})
+	checkEvalCases(t, cases)
+}
+
+func TestInstallScriptMachineEnvironmentEntry(t *testing.T) {
+	checkEvalCases(t, []evalCase{
+		{
+			name: "LazyToolLookup",
+			expr: `& {
+  $script:reg = $null
+  $script:toolCalls = 0
+  function Get-GooGetSystemTool([string]$n) {
+    $script:toolCalls++
+    if ($n -cne 'reg.exe') { throw "unexpected tool: $n" }
+    return 'fake-reg'
+  }
+  function fake-reg {
+    if (($args -join '|') -cne 'query|HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment|/v|Path') {
+      throw "unexpected reg args: $($args -join ' ')"
+    }
+    $global:LASTEXITCODE = 0
+    '    Path    REG_EXPAND_SZ    %SystemRoot%'
+  }
+  try {
+    $e1 = Get-GooGetMachineEnvironmentEntry 'Path'
+    $e2 = Get-GooGetMachineEnvironmentEntry 'Path'
+    "$($script:toolCalls)|$($e1.Type)|$($e2.Value)"
+  } finally {
+    $script:reg = $null
+  }
+}`,
+			want: `1|REG_EXPAND_SZ|%SystemRoot%`,
+		},
+		{
+			name: "NonZeroExitThrows",
+			expr: `& {
+  $script:reg = 'fake-reg'
+  function fake-reg {
+    if (($args -join '|') -cne 'query|HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment|/v|Path') {
+      throw "unexpected reg args: $($args -join ' ')"
+    }
+    $global:LASTEXITCODE = 1
+    '    Path    REG_SZ    C:\Windows'
+  }
+  try {
+    Get-GooGetMachineEnvironmentEntry 'Path'
+  } finally {
+    $script:reg = $null
+    $global:LASTEXITCODE = 0
+  }
+}`,
+			want: "ERROR: Cannot read registry entry for machine environment variable Path: reg query exited with code 1.",
+		},
+	})
+}
+
+func TestInstallScriptSetEnvironmentMocked(t *testing.T) {
+	// Define the mocked-cmdlet harness once in setup so the combined command
+	// line stays well under Windows's CreateProcess 32,767-character limit.
+	const harness = `function Invoke-MockedSetEnvironment {
+  param([string]$envRoot, $impFn, $itemFn, $cimFn, $regFn, $setFn)
+  $savedEnvRoot = $env:GooGetRoot
+  $script:writes = @()
+  $script:importCalls = 0
+  $script:cimCalls = 0
+  $script:regQueries = @()
+  $script:cimImported = $false
+  $wantKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+  function Import-Module {
+    param($Name, $ErrorAction)
+    if ($Name -notmatch '[/\\]Modules[/\\]CimCmdlets$') { throw "unexpected Import-Module: $Name" }
+    $script:importCalls++
+    & $impFn
+  }
+  function Get-ItemProperty {
+    param([string]$LiteralPath, $ErrorAction)
+    if ($LiteralPath -cne $wantKey) { throw "unexpected Get-ItemProperty path: $LiteralPath" }
+    & $itemFn
+  }
+  function Get-CimInstance {
+    param([string]$ClassName, [string]$Filter, [int]$OperationTimeoutSec, $ErrorAction)
+    if (($ClassName -cne 'Win32_Environment') -or ($Filter -cne "Name='Path' AND SystemVariable=TRUE") -or ($OperationTimeoutSec -ne 30)) {
+      throw "unexpected Get-CimInstance: $ClassName / $Filter / $OperationTimeoutSec"
+    }
+    $script:cimCalls++
+    & $cimFn
+  }
+  function Get-GooGetMachineEnvironmentEntry {
+    param([string]$name)
+    $script:regQueries += $name
+    & $regFn
+  }
+  function Set-ItemProperty {
+    param([string]$LiteralPath, [string]$Name, [string]$Value, [string]$Type)
+    if ($LiteralPath -cne $wantKey) { throw "unexpected Set-ItemProperty path: $LiteralPath" }
+    & $setFn
+  }
+  try {
+    if ($envRoot -eq '') { Remove-Item Env:GooGetRoot -ErrorAction SilentlyContinue } else { $env:GooGetRoot = $envRoot }
+    Set-GooGetEnvironment 'C:\GooGet'
+    'OK|import=' + $script:importCalls + '|cim=' + $script:cimCalls + '|reg=' + ($script:regQueries -join ',') + '|writes=' + ($script:writes -join ',')
+  } catch {
+    'ERR:' + $_.Exception.Message + '|import=' + $script:importCalls + '|cim=' + $script:cimCalls + '|reg=' + ($script:regQueries -join ',') + '|writes=' + ($script:writes -join ',')
+  } finally {
+    if ($null -eq $savedEnvRoot) { Remove-Item Env:GooGetRoot -ErrorAction SilentlyContinue } else { $env:GooGetRoot = $savedEnvRoot }
+  }
+}`
+	type mockedEnvCase struct {
+		name    string
+		envRoot string
+		imp     string
+		item    string
+		cim     string
+		reg     string
+		set     string
+		want    string
+	}
+	runMocked := func(tc mockedEnvCase) string {
+		cimBody := tc.cim
+		if cimBody == "" {
+			cimBody = "throw 'unexpected CIM lookup'"
+		}
+		regBody := tc.reg
+		if regBody == "" {
+			regBody = "throw 'unexpected reg entry lookup'"
+		}
+		setBody := tc.set
+		if setBody == "" {
+			setBody = `$script:writes += ($Name + '=' + $Value + ':' + $Type)`
+		}
+		return fmt.Sprintf("Invoke-MockedSetEnvironment %s { %s } { %s } { %s } { %s } { %s }",
+			psQuote(tc.envRoot), tc.imp, tc.item, cimBody, regBody, setBody)
+	}
+
+	rawCases := []mockedEnvCase{
+		{
+			name: "MissingPathObjectNull",
+			item: "return $null",
+			want: "ERR:Cannot update machine Path: the machine Path environment variable is missing or not a string.|import=0|cim=0|reg=|writes=",
+		},
+		{
+			name: "MissingPathProperty",
+			item: `return @{ GooGetRoot = 'C:\Old' }`,
+			want: "ERR:Cannot update machine Path: the machine Path environment variable is missing or not a string.|import=0|cim=0|reg=|writes=",
+		},
+		{
+			name: "NonStringPathProperty",
+			item: `return @{ Path = @('C:\Windows'); GooGetRoot = 'C:\Old' }`,
+			want: "ERR:Cannot update machine Path: the machine Path environment variable is missing or not a string.|import=0|cim=0|reg=|writes=",
+		},
+		{
+			name: "CimThrowsFallbackAsciiSucceeds",
+			item: `return @{ Path = 'C:\Windows;C:\Tools'; GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = '%SystemRoot%;C:\Tools' }`,
+			want: `OK|import=1|cim=1|reg=Path|writes=GooGetRoot=C:\GooGet:String,Path=%SystemRoot%;C:\Tools;C:\GooGet:`,
+		},
+		{
+			name: "ImportModuleThrowsFallbackAsciiSucceeds",
+			imp:  "throw 'CimCmdlets missing'",
+			item: `return @{ Path = 'C:\Windows;C:\Tools'; GooGetRoot = 'C:\Old' }`,
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = '%SystemRoot%;C:\Tools' }`,
+			want: `OK|import=1|cim=0|reg=Path|writes=GooGetRoot=C:\GooGet:String,Path=%SystemRoot%;C:\Tools;C:\GooGet:`,
+		},
+		{
+			name: "CimThrowsFallbackRegAlsoFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			reg:  "throw 'reg query failed'",
+			want: "ERR:Cannot read stored machine Path: Win32_Environment failed (WMI disabled); reg.exe fallback failed: reg query failed|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "CimThrowsFallbackNonAsciiFailsClosed",
+			item: `return @{ Path = ('C:\Windows;C:\Pr' + [char]252 + 'fung'); GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			want: "ERR:Cannot read stored machine Path: Win32_Environment failed (WMI disabled) and reg.exe fallback cannot safely read non-ASCII or multi-line Path values.|import=1|cim=1|reg=|writes=",
+		},
+		{
+			name: "CimThrowsFallbackTruncatedRegFailsClosed",
+			item: `return @{ Path = 'C:\Windows\system32\Wbem'; GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = '%SystemRoot%\system32' }`,
+			want: "ERR:Cannot update machine Path: stored Path does not match the registry view.|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "CimThrowsFallbackUnexpectedTypeFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			reg:  `return @{ Type = 'REG_MULTI_SZ'; Value = 'C:\Windows' }`,
+			want: "ERR:Cannot read stored machine Path: Win32_Environment failed (WMI disabled); reg.exe fallback saw unexpected registry type REG_MULTI_SZ.|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "CimThrowsFallbackQuestionMarkReplacementFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = '%?%' }`,
+			want: "ERR:Cannot read stored machine Path: Win32_Environment failed (WMI disabled); reg.exe output may have lost non-ASCII characters.|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "CimZeroInstancesFallbackAsciiSucceeds",
+			item: `return @{ Path = 'C:\Windows;C:\Tools'; GooGetRoot = 'C:\Old' }`,
+			cim:  "return @()",
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = '%SystemRoot%;C:\Tools' }`,
+			want: `OK|import=1|cim=1|reg=Path|writes=GooGetRoot=C:\GooGet:String,Path=%SystemRoot%;C:\Tools;C:\GooGet:`,
+		},
+		{
+			name: "CimZeroInstancesFallbackRegSZSucceeds",
+			item: `return @{ Path = 'C:\Windows;C:\Tools'; GooGetRoot = 'C:\Old' }`,
+			cim:  "return @()",
+			reg:  `return @{ Type = 'REG_SZ'; Value = 'C:\Windows;C:\Tools' }`,
+			want: `OK|import=1|cim=1|reg=Path|writes=GooGetRoot=C:\GooGet:String,Path=C:\Windows;C:\Tools;C:\GooGet:`,
+		},
+		{
+			name: "CimZeroInstancesFallbackRegFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  "return @()",
+			reg:  "throw 'reg query failed'",
+			want: "ERR:Cannot read stored machine Path: Win32_Environment returned 0 entries; reg.exe fallback failed: reg query failed|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "CimZeroInstancesFallbackNonAsciiExpandedFailsClosed",
+			item: `return @{ Path = ('C:\Windows;C:\Pr' + [char]252 + 'fung'); GooGetRoot = 'C:\Old' }`,
+			cim:  "return @()",
+			want: "ERR:Cannot read stored machine Path: Win32_Environment returned 0 entries and reg.exe fallback cannot safely read non-ASCII or multi-line Path values.|import=1|cim=1|reg=|writes=",
+		},
+		{
+			name: "CimZeroInstancesFallbackEmbeddedNewlineFailsClosed",
+			item: "return @{ Path = ('C:\\Windows' + [char]13 + [char]10 + 'C:\\Tools'); GooGetRoot = 'C:\\Old' }",
+			cim:  "return @()",
+			want: "ERR:Cannot read stored machine Path: Win32_Environment returned 0 entries and reg.exe fallback cannot safely read non-ASCII or multi-line Path values.|import=1|cim=1|reg=|writes=",
+		},
+		{
+			name: "CimZeroInstancesFallbackNonAsciiRawFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  "return @()",
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = ('%' + [char]252 + '%') }`,
+			want: "ERR:Cannot read stored machine Path: Win32_Environment returned 0 entries; reg.exe output may have lost non-ASCII characters.|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "CimZeroInstancesFallbackQuestionMarkReplacementFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  "return @()",
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = '%?%' }`,
+			want: "ERR:Cannot read stored machine Path: Win32_Environment returned 0 entries; reg.exe output may have lost non-ASCII characters.|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "CimZeroInstancesFallbackUnexpectedTypeFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  "return @()",
+			reg:  `return @{ Type = 'REG_MULTI_SZ'; Value = 'C:\Windows' }`,
+			want: "ERR:Cannot read stored machine Path: Win32_Environment returned 0 entries; reg.exe fallback saw unexpected registry type REG_MULTI_SZ.|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "CimZeroInstancesFallbackStaleMismatchFailsClosed",
+			item: `return @{ Path = 'C:\Fresh;C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  "return @()",
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = 'C:\Stale;C:\Windows' }`,
+			want: "ERR:Cannot update machine Path: stored Path does not match the registry view.|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "CimTwoInstancesFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  `return @(@{ VariableValue = 'C:\Windows' }, @{ VariableValue = 'C:\Windows' })`,
+			want: "ERR:Cannot read stored machine Path: expected 1 Win32_Environment entry, found 2.|import=1|cim=1|reg=|writes=",
+		},
+		{
+			name: "CimNullVariableValueFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  "return @{ VariableValue = $null }",
+			want: "ERR:Cannot read stored machine Path: Win32_Environment VariableValue is not a string.|import=1|cim=1|reg=|writes=",
+		},
+		{
+			name: "CimNonStringVariableValueFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  `return @{ VariableValue = @('a', 'b') }`,
+			want: "ERR:Cannot read stored machine Path: Win32_Environment VariableValue is not a string.|import=1|cim=1|reg=|writes=",
+		},
+		{
+			name: "CimStaleMismatchFailsClosed",
+			item: `return @{ Path = 'C:\Fresh;C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  `return @{ VariableValue = 'C:\Stale;C:\Windows' }`,
+			want: "ERR:Cannot update machine Path: stored Path does not match the registry view.|import=1|cim=1|reg=|writes=",
+		},
+		{
+			name: "RegTypeLookupThrowsFailsClosed",
+			item: `return @{ Path = 'C:\Windows;%GooGetRoot%'; GooGetRoot = 'C:\Old' }`,
+			cim:  `return @{ VariableValue = 'C:\Windows;%GooGetRoot%' }`,
+			reg:  "throw 'reg query failed'",
+			want: "ERR:reg query failed|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "HotPathSkipsCimWhenRootPresent",
+			item: `return @{ Path = 'C:\Windows;C:\GooGet'; GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			want: `OK|import=0|cim=0|reg=|writes=GooGetRoot=C:\GooGet:String`,
+		},
+		{
+			name: "HotPathNoWritesWhenBothMatch",
+			item: `return @{ Path = 'C:\Windows;C:\GooGet'; GooGetRoot = 'C:\GooGet' }`,
+			cim:  "throw 'WMI disabled'",
+			want: "OK|import=0|cim=0|reg=|writes=",
+		},
+		{
+			name:    "HotPathWithProcessEnvRootAndStringRootSkipsCim",
+			envRoot: `C:\GooGet`,
+			item:    `return @{ Path = 'C:\Windows;C:\GooGet'; GooGetRoot = 'C:\GooGet' }`,
+			cim:     "throw 'WMI disabled'",
+			reg:     `if ($name -eq 'GooGetRoot') { return @{ Type = 'REG_SZ'; Value = 'C:\GooGet' } }; throw 'unexpected'`,
+			want:    "OK|import=0|cim=0|reg=GooGetRoot|writes=",
+		},
+		{
+			name:    "HotPathWithProcessEnvRootAndUnsetMachineRootSkipsRegAndCim",
+			envRoot: `C:\GooGet`,
+			item:    `return @{ Path = 'C:\Windows;C:\GooGet' }`,
+			cim:     "throw 'WMI disabled'",
+			want:    `OK|import=0|cim=0|reg=|writes=GooGetRoot=C:\GooGet:String`,
+		},
+		{
+			name:    "HotPathWithOtherProcessEnvRootSkipsRegAndCim",
+			envRoot: `C:\Other`,
+			item:    `return @{ Path = 'C:\Windows;C:\GooGet'; GooGetRoot = 'C:\GooGet' }`,
+			cim:     "throw 'WMI disabled'",
+			want:    "OK|import=0|cim=0|reg=|writes=",
+		},
+		{
+			name:    "HotPathWithProcessEnvRootTrailingBackslashAndExpandSZRootAppendsRoot",
+			envRoot: `C:\GooGet\`,
+			item:    `return @{ Path = 'C:\Windows;C:\GooGet'; GooGetRoot = 'C:\GooGet' }`,
+			cim:     `return @{ VariableValue = '%SystemRoot%;%GooGetRoot%' }`,
+			reg:     `return @{ Type = 'REG_EXPAND_SZ'; Value = '' }`,
+			want:    `OK|import=1|cim=1|reg=GooGetRoot,Path|writes=Path=%SystemRoot%;%GooGetRoot%;C:\GooGet:`,
+		},
+		{
+			name:    "HotPathWithProcessEnvRootAndExpandSZRootAppendsRoot",
+			envRoot: `C:\GooGet`,
+			item:    `return @{ Path = 'C:\Windows;C:\GooGet'; GooGetRoot = 'C:\GooGet' }`,
+			cim:     `return @{ VariableValue = '%SystemRoot%;%GooGetRoot%' }`,
+			reg:     `return @{ Type = 'REG_EXPAND_SZ'; Value = '' }`,
+			want:    `OK|import=1|cim=1|reg=GooGetRoot,Path|writes=Path=%SystemRoot%;%GooGetRoot%;C:\GooGet:`,
+		},
+		{
+			name:    "HotPathWithProcessEnvRootAndExpandSZRootAlreadyAppendedNoWrites",
+			envRoot: `C:\GooGet`,
+			item:    `return @{ Path = 'C:\Windows;C:\GooGet;C:\GooGet'; GooGetRoot = 'C:\GooGet' }`,
+			cim:     `return @{ VariableValue = '%SystemRoot%;%GooGetRoot%;C:\GooGet' }`,
+			reg:     `return @{ Type = 'REG_EXPAND_SZ'; Value = '' }`,
+			want:    "OK|import=1|cim=1|reg=GooGetRoot,Path|writes=",
+		},
+		{
+			name:    "HotPathWithProcessEnvRootAndExpandSZRootCoveredByOtherVarNoWrites",
+			envRoot: `C:\GooGet`,
+			item:    `return @{ Path = 'C:\Windows;C:\GooGet'; GooGetRoot = 'C:\GooGet' }`,
+			cim:     `return @{ VariableValue = '%SystemRoot%;%OtherRoot%' }`,
+			reg:     `if ($name -eq 'GooGetRoot') { return @{ Type = 'REG_EXPAND_SZ'; Value = '' } }; throw 'unexpected'`,
+			want:    "OK|import=1|cim=1|reg=GooGetRoot|writes=",
+		},
+		{
+			name: "MultiStringGooGetRootRewrittenAsString",
+			item: `return @{ Path = 'C:\Windows;C:\GooGet'; GooGetRoot = @('C:\GooGet') }`,
+			cim:  "throw 'WMI disabled'",
+			want: `OK|import=0|cim=0|reg=|writes=GooGetRoot=C:\GooGet:String`,
+		},
+		{
+			name: "EmptyPathSkipsCimAndWritesRootWithoutLeadingSemicolon",
+			item: `return @{ Path = ''; GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			want: `OK|import=0|cim=0|reg=|writes=GooGetRoot=C:\GooGet:String,Path=C:\GooGet:`,
+		},
+		{
+			name: "RootWriteFailureStopsBeforePathWrite",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  `return @{ VariableValue = '%SystemRoot%' }`,
+			set:  "if ($Name -eq 'GooGetRoot') { throw 'access denied' }; $script:writes += $Name",
+			want: "ERR:access denied|import=1|cim=1|reg=|writes=",
+		},
+		{
+			name: "ExpandSZRootVarWithMatchingStringRootNoWrites",
+			item: `return @{ Path = 'C:\Windows;%GooGetRoot%'; GooGetRoot = 'C:\GooGet' }`,
+			cim:  `return @{ VariableValue = '%SystemRoot%;%GooGetRoot%' }`,
+			reg:  `if ($name -eq 'Path') { return @{ Type = 'REG_EXPAND_SZ'; Value = '' } }; return @{ Type = 'REG_SZ'; Value = '' }`,
+			want: "OK|import=1|cim=1|reg=Path,GooGetRoot|writes=",
+		},
+		{
+			name: "ExpandSZRootVarWithOtherMachineRootUpdatesOnlyRoot",
+			item: `return @{ Path = 'C:\Windows;%GooGetRoot%'; GooGetRoot = 'C:\Old' }`,
+			cim:  `return @{ VariableValue = '%SystemRoot%;%GooGetRoot%' }`,
+			reg:  `if ($name -eq 'Path') { return @{ Type = 'REG_EXPAND_SZ'; Value = '' } }; throw 'should not query GooGetRoot type when rewriting'`,
+			want: `OK|import=1|cim=1|reg=Path|writes=GooGetRoot=C:\GooGet:String`,
+		},
+		{
+			name: "ExpandSZRootVarWithExpandSZRootAppendsRoot",
+			item: `return @{ Path = 'C:\Windows;%GooGetRoot%'; GooGetRoot = 'C:\GooGet' }`,
+			cim:  `return @{ VariableValue = '%SystemRoot%;%GooGetRoot%' }`,
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = '' }`,
+			want: `OK|import=1|cim=1|reg=Path,GooGetRoot|writes=Path=%SystemRoot%;%GooGetRoot%;C:\GooGet:`,
+		},
+		{
+			name: "RegSZRootVarAppendsRoot",
+			item: `return @{ Path = 'C:\Windows;%GooGetRoot%'; GooGetRoot = 'C:\GooGet' }`,
+			cim:  `return @{ VariableValue = 'C:\Windows;%GooGetRoot%' }`,
+			reg:  `if ($name -eq 'Path') { return @{ Type = 'REG_SZ'; Value = '' } }; throw 'unexpected'`,
+			want: `OK|import=1|cim=1|reg=Path|writes=Path=C:\Windows;%GooGetRoot%;C:\GooGet:`,
+		},
+	}
+	cases := make([]evalCase, 0, len(rawCases))
+	for _, tc := range rawCases {
+		cases = append(cases, evalCase{name: tc.name, expr: runMocked(tc), want: tc.want})
+	}
+	checkEvalCasesWithSetup(t, []string{harness}, cases)
 }
 
 func TestInstallScriptSplitPath(t *testing.T) {
