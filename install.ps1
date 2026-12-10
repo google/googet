@@ -1074,18 +1074,21 @@ function Test-GooGetStoredPathConsistent([string]$raw, [string]$expanded) {
   if ($rawParts.Count -ne $expParts.Count) {
     return $false
   }
+  # Escape metacharacters with -replace rather than [regex]::Escape() or
+  # string methods, which ConstrainedLanguage and the AST guard block.
+  $reMeta = '([\\^$.|?*+()\[\]{}])'
   for ($i = 0; $i -lt $rawParts.Count; $i++) {
     $rawEntry = $rawParts[$i]
     $expEntry = $expParts[$i]
     if ($rawEntry -ceq $expEntry) {
       continue
     }
-    if (($rawEntry -notmatch '%[^%]+%') -or ($rawEntry -notmatch '(?s)^([^%]*)%.*%([^%]*)$')) {
+    if (($rawEntry -notmatch '%[^%]+%') -or ($rawEntry -notmatch '(?s)\A([^%]*)%.*%([^%]*)\z')) {
       return $false
     }
-    $rePrefix = $Matches[1] -replace '([\\^$.|?*+()\[\]{}])', '\$1'
-    $reSuffix = $Matches[2] -replace '([\\^$.|?*+()\[\]{}])', '\$1'
-    if ($expEntry -cnotmatch "(?s)^${rePrefix}.*${reSuffix}$") {
+    $rePrefix = $Matches[1] -replace $reMeta, '\$1'
+    $reSuffix = $Matches[2] -replace $reMeta, '\$1'
+    if ($expEntry -cnotmatch "(?s)\A${rePrefix}.*${reSuffix}\z") {
       return $false
     }
   }
@@ -1147,8 +1150,7 @@ function Get-GooGetMachineEnvironmentEntry([string]$name) {
 # System32 reg.exe query only for single-line ASCII-only values so the console
 # code page and line splitting cannot alter entries.
 function Get-GooGetStoredMachinePath([string]$expanded) {
-  $cimFailed = $false
-  $cimError = ''
+  $cimError = $null
   $entries = @()
   try {
     if (-not $cimImported) {
@@ -1157,10 +1159,9 @@ function Get-GooGetStoredMachinePath([string]$expanded) {
     }
     $entries = @(Get-CimInstance -ClassName 'Win32_Environment' -Filter "Name='Path' AND SystemVariable=TRUE" -OperationTimeoutSec 30 -ErrorAction Stop)
   } catch {
-    $cimFailed = $true
     $cimError = "$($_.Exception.Message)"
   }
-  if (-not $cimFailed) {
+  if ($null -eq $cimError) {
     if ($entries.Count -eq 1) {
       $value = $entries[0].VariableValue
       if ($value -isnot [string]) {
@@ -1172,26 +1173,25 @@ function Get-GooGetStoredMachinePath([string]$expanded) {
       throw "Cannot read stored machine Path: expected 1 Win32_Environment entry, found $($entries.Count)."
     }
   }
+  $cimReason = if ($null -ne $cimError) {
+    "Win32_Environment failed ($cimError)"
+  } else {
+    'Win32_Environment returned 0 entries'
+  }
   if ($expanded -match '[^\x00-\x7F]|[\r\n]') {
-    if ($cimFailed) {
-      throw "Cannot read stored machine Path: Win32_Environment failed ($cimError) and reg.exe fallback cannot safely read non-ASCII or multi-line Path values."
-    }
-    throw 'Cannot read stored machine Path: Win32_Environment returned 0 entries and reg.exe fallback cannot safely read non-ASCII or multi-line Path values.'
+    throw "Cannot read stored machine Path: $cimReason and reg.exe fallback cannot safely read non-ASCII or multi-line Path values."
   }
   try {
     $entry = Get-GooGetMachineEnvironmentEntry 'Path'
   } catch {
-    if ($cimFailed) {
-      throw "Cannot read stored machine Path: Win32_Environment failed ($cimError); reg.exe fallback failed: $($_.Exception.Message)"
-    }
-    throw
+    throw "Cannot read stored machine Path: ${cimReason}; reg.exe fallback failed: $($_.Exception.Message)"
   }
   if (($entry.Type -cne 'REG_EXPAND_SZ') -and ($entry.Type -cne 'REG_SZ')) {
-    throw "Cannot read stored machine Path: unexpected registry type $($entry.Type)."
+    throw "Cannot read stored machine Path: ${cimReason}; reg.exe fallback saw unexpected registry type $($entry.Type)."
   }
   $raw = $entry.Value
   if (($raw -match '[^\x00-\x7F]') -or (($raw -match '\?') -and ($expanded -notmatch '\?'))) {
-    throw 'Cannot read stored machine Path: reg.exe output may have lost non-ASCII characters.'
+    throw "Cannot read stored machine Path: ${cimReason}; reg.exe output may have lost non-ASCII characters."
   }
   return $raw
 }

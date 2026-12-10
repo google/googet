@@ -1142,6 +1142,21 @@ func TestInstallScriptExpandedPathHasOtherEntry(t *testing.T) {
 }
 
 func TestInstallScriptStoredPathConsistent(t *testing.T) {
+	psArg := func(s string) string {
+		if !strings.Contains(s, "\n") {
+			return psQuote(s)
+		}
+		var parts []any
+		for i, part := range strings.Split(s, "\n") {
+			if i > 0 {
+				parts = append(parts, '\n')
+			}
+			if part != "" {
+				parts = append(parts, part)
+			}
+		}
+		return psChar(parts...)
+	}
 	var cases []evalCase
 	for _, tc := range []struct {
 		name, raw, expanded string
@@ -1154,9 +1169,13 @@ func TestInstallScriptStoredPathConsistent(t *testing.T) {
 		{name: "ExpandedPrefixAndSuffixWithRegexChars", raw: `C:\Program Files (x86)\[App]+$1.0\%VAR%\(bin)$2`, expanded: `C:\Program Files (x86)\[App]+$1.0\Expanded\(bin)$2`, want: "True"},
 		{name: "ExpandedLonePercentBeforeVarPreservesOuterText", raw: `C:\100%foo%SystemRoot%\bar`, expanded: `C:\100%fooC:\Windows\bar`, want: "True"},
 		{name: "ExpandedMultipleVarsPreservesOuterText", raw: `C:\Pre\%A%\Mid\%B%\Post`, expanded: `C:\Pre\One\Mid\Two\Post`, want: "True"},
+		{name: "ExpandedValueContainingNewline", raw: `C:\Pre\%VAR%\Post`, expanded: "C:\\Pre\\One\nTwo\\Post", want: "True"},
+		{name: "RawMultiVarWithNewlineBetweenVars", raw: "C:\\Pre\\%A%\n%B%\\Post", expanded: "C:\\Pre\\One\nTwo\\Post", want: "True"},
 		{name: "TruncatedSuffixFailsClosed", raw: `%SystemRoot%\system32`, expanded: `C:\Windows\system32\Wbem`, want: "False"},
 		{name: "MismatchedPrefixFailsClosed", raw: `C:\Wrong\%SystemRoot%\x`, expanded: `C:\Right\C:\Windows\x`, want: "False"},
 		{name: "MismatchedSuffixFailsClosed", raw: `%SystemRoot%\Wrong`, expanded: `C:\Windows\Right`, want: "False"},
+		{name: "TrailingNewlineInExpandedFailsClosed", raw: `%SystemRoot%\system32`, expanded: "C:\\Windows\\system32\n", want: "False"},
+		{name: "TrailingNewlineInRawFailsClosed", raw: "%SystemRoot%\\system32\n", expanded: `C:\Windows\system32`, want: "False"},
 		{name: "CaseMismatchInPrefixFailsClosed", raw: `c:\pre\%SystemRoot%\x`, expanded: `C:\pre\C:\Windows\x`, want: "False"},
 		{name: "RegexMetacharacterMismatchFailsClosed", raw: `C:\App.1\%VAR%\bin`, expanded: `C:\AppX1\Expanded\bin`, want: "False"},
 		{name: "OverlappingPrefixSuffixTruncatedFailsClosed", raw: `abc%VAR%bc`, expanded: `abc`, want: "False"},
@@ -1165,10 +1184,12 @@ func TestInstallScriptStoredPathConsistent(t *testing.T) {
 		{name: "NonVarEntryMismatch", raw: `C:\Stale;C:\Windows`, expanded: `C:\Fresh;C:\Windows`, want: "False"},
 		{name: "LonePercentMismatchFailsClosed", raw: `C:\100%Stale;C:\Windows`, expanded: `C:\100%Fresh;C:\Windows`, want: "False"},
 		{name: "EmptyPercentPairMismatchFailsClosed", raw: `C:\100%%Stale;C:\Windows`, expanded: `C:\100%%Fresh;C:\Windows`, want: "False"},
+		{name: "EmptyPercentPairSameOuterTextFailsClosed", raw: `C:\100%%Dir;C:\Windows`, expanded: `C:\100Dir;C:\Windows`, want: "False"},
+		{name: "TriplePercentSameOuterTextFailsClosed", raw: `C:\100%%%Dir;C:\Windows`, expanded: `C:\100Dir;C:\Windows`, want: "False"},
 		{name: "CaseMismatchWithoutVar", raw: `c:\windows`, expanded: `C:\Windows`, want: "False"},
 		{name: "EmptyRawNonEmptyExpanded", raw: "", expanded: `C:\Windows`, want: "False"},
 	} {
-		expr := fmt.Sprintf("Test-GooGetStoredPathConsistent %s %s", psQuote(tc.raw), psQuote(tc.expanded))
+		expr := fmt.Sprintf("Test-GooGetStoredPathConsistent %s %s", psArg(tc.raw), psArg(tc.expanded))
 		cases = append(cases, evalCase{name: tc.name, expr: expr, want: tc.want})
 	}
 	checkEvalCases(t, cases)
@@ -1504,6 +1525,20 @@ func TestInstallScriptSetEnvironmentMocked(t *testing.T) {
 			want: "ERR:Cannot update machine Path: stored Path does not match the registry view.|import=1|cim=1|reg=Path|writes=",
 		},
 		{
+			name: "CimThrowsFallbackUnexpectedTypeFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			reg:  `return @{ Type = 'REG_MULTI_SZ'; Value = 'C:\Windows' }`,
+			want: "ERR:Cannot read stored machine Path: Win32_Environment failed (WMI disabled); reg.exe fallback saw unexpected registry type REG_MULTI_SZ.|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "CimThrowsFallbackQuestionMarkReplacementFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = '%?%' }`,
+			want: "ERR:Cannot read stored machine Path: Win32_Environment failed (WMI disabled); reg.exe output may have lost non-ASCII characters.|import=1|cim=1|reg=Path|writes=",
+		},
+		{
 			name: "CimZeroInstancesFallbackAsciiSucceeds",
 			item: `return @{ Path = 'C:\Windows;C:\Tools'; GooGetRoot = 'C:\Old' }`,
 			cim:  "return @()",
@@ -1522,7 +1557,7 @@ func TestInstallScriptSetEnvironmentMocked(t *testing.T) {
 			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
 			cim:  "return @()",
 			reg:  "throw 'reg query failed'",
-			want: "ERR:reg query failed|import=1|cim=1|reg=Path|writes=",
+			want: "ERR:Cannot read stored machine Path: Win32_Environment returned 0 entries; reg.exe fallback failed: reg query failed|import=1|cim=1|reg=Path|writes=",
 		},
 		{
 			name: "CimZeroInstancesFallbackNonAsciiExpandedFailsClosed",
@@ -1541,21 +1576,21 @@ func TestInstallScriptSetEnvironmentMocked(t *testing.T) {
 			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
 			cim:  "return @()",
 			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = ('%' + [char]252 + '%') }`,
-			want: "ERR:Cannot read stored machine Path: reg.exe output may have lost non-ASCII characters.|import=1|cim=1|reg=Path|writes=",
+			want: "ERR:Cannot read stored machine Path: Win32_Environment returned 0 entries; reg.exe output may have lost non-ASCII characters.|import=1|cim=1|reg=Path|writes=",
 		},
 		{
 			name: "CimZeroInstancesFallbackQuestionMarkReplacementFailsClosed",
 			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
 			cim:  "return @()",
 			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = '%?%' }`,
-			want: "ERR:Cannot read stored machine Path: reg.exe output may have lost non-ASCII characters.|import=1|cim=1|reg=Path|writes=",
+			want: "ERR:Cannot read stored machine Path: Win32_Environment returned 0 entries; reg.exe output may have lost non-ASCII characters.|import=1|cim=1|reg=Path|writes=",
 		},
 		{
 			name: "CimZeroInstancesFallbackUnexpectedTypeFailsClosed",
 			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
 			cim:  "return @()",
 			reg:  `return @{ Type = 'REG_MULTI_SZ'; Value = 'C:\Windows' }`,
-			want: "ERR:Cannot read stored machine Path: unexpected registry type REG_MULTI_SZ.|import=1|cim=1|reg=Path|writes=",
+			want: "ERR:Cannot read stored machine Path: Win32_Environment returned 0 entries; reg.exe fallback saw unexpected registry type REG_MULTI_SZ.|import=1|cim=1|reg=Path|writes=",
 		},
 		{
 			name: "CimZeroInstancesFallbackStaleMismatchFailsClosed",
