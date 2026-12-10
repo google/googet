@@ -12,8 +12,9 @@
 # well-known SIDs are used because account names are localized.
 #
 # The script must run under PowerShell Constrained Language Mode, so it uses
-# only cmdlets, operators, core types and icacls.exe. install_script_test.go
-# checks this statically, and the Windows tests run the script in that mode.
+# only cmdlets, operators, core types, CimCmdlets, icacls.exe, fsutil.exe and
+# reg.exe. install_script_test.go checks this statically, and the Windows
+# tests run the script in that mode.
 param(
   [string]$GooGetRoot = "${env:ProgramData}\GooGet",
   # Leaves the machine GooGetRoot and Path variables unchanged.
@@ -26,11 +27,14 @@ $ErrorActionPreference = 'Stop'
 # version cannot select an incompatible copy of the module.
 Import-Module -Name (Join-Path (Join-Path $PSHOME 'Modules') 'Microsoft.PowerShell.Security')
 
-# Resolved lazily on first use from HKLM rather than $env:, so tests can
-# dot-source the script on any host or override these variables.
+# Resolved lazily on first use from HKLM (and $PSHOME for CimCmdlets) rather
+# than $env:, so tests can dot-source the script on any host or override these
+# variables.
 $icacls = $null
 $fsutil = $null
+$reg = $null
 $programFiles = $null
+$cimImported = $false
 
 # Validates that $dir is a non-empty string naming an existing directory.
 function Assert-GooGetDirectoryValue($dir, [string]$label) {
@@ -1005,25 +1009,229 @@ function Set-GooGetRootPermissions([string]$root) {
   Assert-RegularFileIfPresent $googetExe
 }
 
-# Returns $path with $root appended, or $null if an entry of $path is $root.
-# Entries are compared without trailing backslashes, ignoring case.
-function Get-GooGetPathWithRoot([string]$path, [string]$root) {
-  if (@(@($path -split ';') | ForEach-Object { $_ -replace '\\+$', '' }) -contains $root) {
-    return $null
+# Reports whether semicolon-delimited $path contains $target, comparing
+# entries without trailing backslashes and ignoring case.
+function Test-GooGetPathHasEntry([string]$path, [string]$target) {
+  if ($path -eq '') {
+    return $false
   }
-  return $path + ";${root}"
+  return @(@($path -split ';') | ForEach-Object { $_ -replace '\\+$', '' }) -contains $target
 }
 
-# Both values are computed before either is written.
+# Reports whether semicolon-delimited $expanded contains $target at an entry
+# whose corresponding stored entry in $raw is not %GooGetRoot%.
+function Test-GooGetExpandedPathHasOtherEntry([string]$raw, [string]$expanded, [string]$target) {
+  if ($expanded -eq '') {
+    return $false
+  }
+  $rawParts = @($raw -split ';')
+  $expParts = @($expanded -split ';')
+  if ($rawParts.Count -ne $expParts.Count) {
+    return Test-GooGetPathHasEntry $expanded $target
+  }
+  for ($i = 0; $i -lt $expParts.Count; $i++) {
+    $rawEntry = $rawParts[$i] -replace '\\+$', ''
+    $expEntry = $expParts[$i] -replace '\\+$', ''
+    if (($expEntry -eq $target) -and ($rawEntry -ne '%GooGetRoot%')) {
+      return $true
+    }
+  }
+  return $false
+}
+
+# Returns the stored machine Path with $root appended, or $null if $path
+# already contains $root (ignoring case and trailing backslashes). The
+# returned string is built solely from $path without modifying existing
+# entries: an empty $path becomes $root, a $path ending in ';' gets $root
+# appended directly, and any other $path gets ';' + $root.
+function Get-GooGetPathWithRoot([string]$path, [string]$root) {
+  if (Test-GooGetPathHasEntry $path $root) {
+    return $null
+  }
+  if ($path -eq '') {
+    return $root
+  }
+  if ($path -like '*;') {
+    return "${path}${root}"
+  }
+  return "${path};${root}"
+}
+
+# Reports whether stored (unexpanded) machine Path $raw is structurally
+# consistent with $expanded read from Get-ItemProperty. Identical values
+# always match (covering REG_SZ values with '%' tokens). Otherwise both must
+# have the same number of ';'-delimited entries, and at every index the entry
+# must match ordinally or contain a paired '%VAR%' token in $raw. An
+# environment variable whose expansion contains ';' fails closed on purpose.
+function Test-GooGetStoredPathConsistent([string]$raw, [string]$expanded) {
+  if ($raw -ceq $expanded) {
+    return $true
+  }
+  $rawParts = @($raw -split ';')
+  $expParts = @($expanded -split ';')
+  if ($rawParts.Count -ne $expParts.Count) {
+    return $false
+  }
+  for ($i = 0; $i -lt $rawParts.Count; $i++) {
+    if (($rawParts[$i] -cne $expParts[$i]) -and ($rawParts[$i] -notmatch '%[^%]+%')) {
+      return $false
+    }
+  }
+  return $true
+}
+
+# Extracts the registry type token (for example REG_EXPAND_SZ or REG_SZ) and
+# raw value text for $name from reg.exe query output lines. Fails closed if
+# multiple matching lines or trailing non-whitespace lines appear.
+function ConvertFrom-GooGetRegQueryEntry([string[]]$lines, [string]$name) {
+  if ($name -notmatch '^[A-Za-z0-9_]+$') {
+    throw "Invalid machine environment variable name: $name."
+  }
+  # reg.exe separates columns with 4 spaces (or a tab on older Windows);
+  # matching that delimiter preserves any leading spaces in the value.
+  # (?-i:...) keeps the type token uppercase while $name matches
+  # case-insensitively.
+  $pattern = '^\s+' + $name + '\s+((?-i:REG_[A-Z_]+))(?:(?:    |\t)(.*)|\s*)$'
+  $found = $null
+  foreach ($line in $lines) {
+    if (($line -is [string]) -and ($line -match $pattern)) {
+      if ($null -ne $found) {
+        throw "Cannot read registry entry for machine environment variable $name."
+      }
+      $value = if ($null -ne $Matches[2]) { $Matches[2] } else { '' }
+      $found = @{ Type = $Matches[1]; Value = $value }
+    } elseif (($null -ne $found) -and ($line -is [string]) -and ($line -match '\S')) {
+      throw "Cannot read registry entry for machine environment variable $name."
+    }
+  }
+  if ($null -ne $found) {
+    return $found
+  }
+  throw "Cannot read registry entry for machine environment variable $name."
+}
+
+# Reads the registry type token and raw value text of $name under the machine
+# Environment key via System32 reg.exe. Callers that use Value must guard
+# against console code-page loss on non-ASCII values; callers that use only
+# Type read only the ASCII type token.
+function Get-GooGetMachineEnvironmentEntry([string]$name) {
+  if (-not $reg) {
+    $reg = Get-GooGetSystemTool 'reg.exe'
+    $script:reg = $reg
+  }
+  $global:LASTEXITCODE = 0
+  $lines = @(& $reg query 'HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' /v $name)
+  if ($LASTEXITCODE -ne 0) {
+    throw "Cannot read registry entry for machine environment variable ${name}: reg query exited with code $LASTEXITCODE."
+  }
+  return ConvertFrom-GooGetRegQueryEntry $lines $name
+}
+
+# Reads the stored (unexpanded) machine Path from CIM Win32_Environment,
+# importing CimCmdlets lazily from $PSHOME so dot-sourcing works on hosts
+# without CimCmdlets and an inherited PSModulePath cannot load an incompatible
+# copy of the module. When Win32_Environment omits a very long Path, falls
+# back to System32 reg.exe query only for single-line ASCII-only values so the
+# console code page and line splitting cannot alter entries.
+function Get-GooGetStoredMachinePath([string]$expanded) {
+  if (-not $cimImported) {
+    Import-Module -Name (Join-Path (Join-Path $PSHOME 'Modules') 'CimCmdlets') -ErrorAction Stop
+    $script:cimImported = $true
+  }
+  $entries = @(Get-CimInstance -ClassName 'Win32_Environment' -Filter "Name='Path' AND SystemVariable=TRUE" -OperationTimeoutSec 30 -ErrorAction Stop)
+  if ($entries.Count -eq 1) {
+    $value = $entries[0].VariableValue
+    if ($value -isnot [string]) {
+      throw 'Cannot read stored machine Path: Win32_Environment VariableValue is not a string.'
+    }
+    return $value
+  }
+  if ($entries.Count -gt 1) {
+    throw "Cannot read stored machine Path: expected 1 Win32_Environment entry, found $($entries.Count)."
+  }
+  if ($expanded -match '[^\x00-\x7F]|[\r\n]') {
+    throw 'Cannot read stored machine Path: Win32_Environment returned 0 entries and reg.exe fallback cannot safely read non-ASCII or multi-line Path values.'
+  }
+  $entry = Get-GooGetMachineEnvironmentEntry 'Path'
+  if (($entry.Type -cne 'REG_EXPAND_SZ') -and ($entry.Type -cne 'REG_SZ')) {
+    throw "Cannot read stored machine Path: unexpected registry type $($entry.Type)."
+  }
+  $raw = $entry.Value
+  if (($raw -match '[^\x00-\x7F]') -or (($raw -match '\?') -and ($expanded -notmatch '\?'))) {
+    throw 'Cannot read stored machine Path: reg.exe output may have lost non-ASCII characters.'
+  }
+  return $raw
+}
+
+# Computes the updated stored machine Path value for $root, or $null if no
+# Path write is needed. When $updateRoot is true, the caller will write
+# machine GooGetRoot as REG_SZ to $root. Fails closed if the stored Path
+# cannot be read or does not match $expanded.
+function Get-GooGetNextMachinePath([string]$expanded, [string]$root, $updateRoot) {
+  if ($expanded -eq '') {
+    return Get-GooGetPathWithRoot '' $root
+  }
+  $rootType = $null
+  if (Test-GooGetPathHasEntry $expanded $root) {
+    # If $env:GooGetRoot equals $root, Get-ItemProperty may have expanded
+    # %GooGetRoot% using the process environment even when HKLM GooGetRoot is
+    # REG_EXPAND_SZ (which Windows CreateEnvironmentBlock does not expand inside
+    # Path). Verify GooGetRoot is REG_SZ before skipping the raw Path check.
+    if ($updateRoot -or ($env:GooGetRoot -isnot [string]) -or (($env:GooGetRoot -replace '\\+$', '') -ne $root)) {
+      return $null
+    }
+    $rootType = (Get-GooGetMachineEnvironmentEntry 'GooGetRoot').Type
+    if ($rootType -ceq 'REG_SZ') {
+      return $null
+    }
+  }
+
+  $raw = Get-GooGetStoredMachinePath $expanded
+  if (-not (Test-GooGetStoredPathConsistent $raw $expanded)) {
+    throw 'Cannot update machine Path: stored Path does not match the registry view.'
+  }
+  # CreateEnvironmentBlock expands %GooGetRoot% in Path only when Path is
+  # REG_EXPAND_SZ and GooGetRoot is REG_SZ (which the caller writes when
+  # $updateRoot is true).
+  if ((Test-GooGetPathHasEntry $raw '%GooGetRoot%') -and
+      ((Get-GooGetMachineEnvironmentEntry 'Path').Type -ceq 'REG_EXPAND_SZ')) {
+    if ($updateRoot) {
+      return $null
+    }
+    if ($null -eq $rootType) {
+      $rootType = (Get-GooGetMachineEnvironmentEntry 'GooGetRoot').Type
+    }
+    if ($rootType -ceq 'REG_SZ') {
+      return $null
+    }
+  }
+  if (Test-GooGetExpandedPathHasOtherEntry $raw $expanded $root) {
+    return $null
+  }
+  return Get-GooGetPathWithRoot $raw $root
+}
+
+# Updates machine GooGetRoot and Path so $root is recorded and reachable on
+# Path without expanding stored Path entries. Both values are computed before
+# either is written, and any unreadable or inconsistent stored Path fails
+# closed before writing. Does not broadcast WM_SETTINGCHANGE because
+# SendMessageTimeout requires P/Invoke, which is blocked in ConstrainedLanguage.
 function Set-GooGetEnvironment([string]$root) {
   $machineEnv = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
-  $current = Get-ItemProperty -LiteralPath $machineEnv
-  $path = Get-GooGetPathWithRoot $current.Path $root
-  if ($current.GooGetRoot -ne $root) {
-    Set-ItemProperty -LiteralPath $machineEnv -Name 'GooGetRoot' -Value $root
+  $current = Get-ItemProperty -LiteralPath $machineEnv -ErrorAction Stop
+  if (($null -eq $current) -or ($current.Path -isnot [string])) {
+    throw 'Cannot update machine Path: the machine Path environment variable is missing.'
   }
-  if ($null -ne $path) {
-    Set-ItemProperty -LiteralPath $machineEnv -Name 'Path' -Value $path
+  $updateRoot = ($current.GooGetRoot -isnot [string]) -or ($current.GooGetRoot -ne $root)
+  $newPath = Get-GooGetNextMachinePath $current.Path $root $updateRoot
+
+  if ($updateRoot) {
+    # Force REG_SZ so %GooGetRoot% expands in a REG_EXPAND_SZ Path.
+    Set-ItemProperty -LiteralPath $machineEnv -Name 'GooGetRoot' -Value $root -Type String
+  }
+  if ($null -ne $newPath) {
+    # Omit -Type to preserve the existing Path kind (REG_EXPAND_SZ or REG_SZ).
+    Set-ItemProperty -LiteralPath $machineEnv -Name 'Path' -Value $newPath
   }
 }
 
