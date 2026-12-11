@@ -460,6 +460,295 @@ func TestInstallDryRun(t *testing.T) {
 	}
 }
 
+// newTestInstaller sets up an isolated database, HTTP package server, cache,
+// and install output directory for CLI install tests.
+func newTestInstaller(t *testing.T, state client.GooGetState, packages []goolib.PkgSpec, dryRun, confirm bool) (*installer, string) {
+	t.Helper()
+	if err := settings.Initialize(t.TempDir(), false); err != nil {
+		t.Fatalf("settings.Initialize: %v", err)
+	}
+	db, err := googetdb.NewDB(settings.DBFile())
+	if err != nil {
+		t.Fatalf("googetdb.NewDB: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if len(state) > 0 {
+		if err := db.WriteStateToDB(state); err != nil {
+			t.Fatalf("WriteStateToDB: %v", err)
+		}
+	}
+	downloader, err := client.NewDownloader("")
+	if err != nil {
+		t.Fatalf("client.NewDownloader: %v", err)
+	}
+	gooDir, logDir, cacheDir := t.TempDir(), t.TempDir(), t.TempDir()
+	srv := testutil.ServeGoo(t, gooDir)
+	t.Cleanup(srv.Close)
+
+	specs := make([]goolib.RepoSpec, 0, len(packages))
+	for _, pkg := range packages {
+		specs = append(specs, testutil.GenGoo(t, gooDir, logDir, pkg))
+	}
+	inst := &installer{
+		db:         db,
+		cache:      cacheDir,
+		downloader: downloader,
+		repoMap:    client.RepoMap{srv.URL: client.Repo{Priority: priority.Default, Packages: specs}},
+		confirm:    confirm,
+		dryRun:     dryRun,
+	}
+	return inst, logDir
+}
+
+// installedPackages returns sorted name.arch.version identifiers from db.
+func installedPackages(t *testing.T, db *googetdb.GooDB) []string {
+	t.Helper()
+	state, err := db.FetchPkgs("")
+	if err != nil {
+		t.Fatalf("db.FetchPkgs: %v", err)
+	}
+	var got []string
+	for _, ps := range state {
+		got = append(got, ps.PackageSpec.String())
+	}
+	slices.Sort(got)
+	return got
+}
+
+// TestInstallSatisfiedDepsAcrossModes verifies that already-satisfied
+// dependencies and providers are omitted from enumerateDeps and installation
+// across -dry_run, interactive confirmation prompts, and -noconfirm modes,
+// even when absent from -sources or when newer versions exist in the repo.
+func TestInstallSatisfiedDepsAcrossModes(t *testing.T) {
+	logger.Init("GooGet", true, false, io.Discard)
+	modes := []struct {
+		name      string
+		dryRun    bool
+		confirm   bool
+		stdin     string
+		wantApply bool
+		wantList  bool
+		wantAsk   bool
+	}{
+		{name: "dry_run", dryRun: true, wantList: true},
+		{name: "interactive_decline", confirm: true, stdin: "n\n", wantList: true, wantAsk: true},
+		{name: "interactive_accept", confirm: true, stdin: "y\n", wantApply: true, wantList: true, wantAsk: true},
+		{name: "noconfirm", wantApply: true},
+	}
+	cases := []struct {
+		name           string
+		state          client.GooGetState
+		packages       []goolib.PkgSpec
+		omittedOutput  []string
+		wantNoOpState  []string
+		wantApplyState []string
+	}{
+		{
+			name: "direct_dep_absent_from_sources",
+			state: client.GooGetState{
+				{PackageSpec: &goolib.PkgSpec{Name: "B", Arch: "noarch", Version: "1.0.0"}},
+			},
+			packages: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "1.0.0", PkgDependencies: map[string]string{"B": "1.0.0"}},
+			},
+			omittedOutput:  []string{"B.noarch."},
+			wantNoOpState:  []string{"B.noarch.1.0.0"},
+			wantApplyState: []string{"A.noarch.1.0.0", "B.noarch.1.0.0"},
+		},
+		{
+			name: "versioned_provider_absent_from_sources",
+			state: client.GooGetState{
+				{PackageSpec: &goolib.PkgSpec{Name: "P", Arch: "noarch", Version: "1.0.0", Provides: []string{"virt=2.0.0"}}},
+			},
+			packages: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "1.0.0", PkgDependencies: map[string]string{"virt": "1.5.0"}},
+			},
+			omittedOutput:  []string{"P.noarch.", "virt"},
+			wantNoOpState:  []string{"P.noarch.1.0.0"},
+			wantApplyState: []string{"A.noarch.1.0.0", "P.noarch.1.0.0"},
+		},
+		{
+			name: "direct_dep_omits_newer_repo_version",
+			state: client.GooGetState{
+				{PackageSpec: &goolib.PkgSpec{Name: "B", Arch: "noarch", Version: "1.0.0"}},
+			},
+			packages: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "1.0.0", PkgDependencies: map[string]string{"B": "1.0.0"}},
+				{Name: "B", Arch: "noarch", Version: "2.0.0"},
+			},
+			omittedOutput:  []string{"B.noarch.2.0.0", "B.noarch.1.0.0"},
+			wantNoOpState:  []string{"B.noarch.1.0.0"},
+			wantApplyState: []string{"A.noarch.1.0.0", "B.noarch.1.0.0"},
+		},
+		{
+			name: "provider_omits_newer_repo_provider",
+			state: client.GooGetState{
+				{PackageSpec: &goolib.PkgSpec{Name: "P", Arch: "noarch", Version: "1.0.0", Provides: []string{"virt=2.0.0"}}},
+			},
+			packages: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "1.0.0", PkgDependencies: map[string]string{"virt": "1.5.0"}},
+				{Name: "P2", Arch: "noarch", Version: "3.0.0", Provides: []string{"virt=3.0.0"}},
+			},
+			omittedOutput:  []string{"P2.noarch.", "P.noarch.", "virt"},
+			wantNoOpState:  []string{"P.noarch.1.0.0"},
+			wantApplyState: []string{"A.noarch.1.0.0", "P.noarch.1.0.0"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, m := range modes {
+				t.Run(m.name, func(t *testing.T) {
+					inst, logDir := newTestInstaller(t, tc.state, tc.packages, m.dryRun, m.confirm)
+					var runErr error
+					var out string
+					run := func() {
+						out = captureStdout(func() {
+							runErr = inst.installFromRepo(t.Context(), "A", []string{"noarch"})
+						})
+					}
+					if m.confirm {
+						withStdin(t, m.stdin, run)
+					} else {
+						run()
+					}
+					if runErr != nil {
+						t.Fatalf("installFromRepo(%q) unexpected error: %v", "A", runErr)
+					}
+					if m.wantList {
+						if !strings.Contains(out, "The following packages will be installed:\n  A.noarch.1.0.0\n") {
+							t.Errorf("installFromRepo(%q) stdout = %q, want listing containing only A.noarch.1.0.0", "A", out)
+						}
+						for _, omit := range tc.omittedOutput {
+							if strings.Contains(out, omit) {
+								t.Errorf("installFromRepo(%q) stdout unexpectedly contained %q:\n%s", "A", omit, out)
+							}
+						}
+					}
+					const wantPrompt = "Do you wish to install A.noarch.1.0.0 and all dependencies?"
+					if got := strings.Contains(out, wantPrompt); got != m.wantAsk {
+						t.Errorf("installFromRepo(%q) stdout contained confirmation prompt = %t, want %t:\n%s", "A", got, m.wantAsk, out)
+					}
+					for _, pkg := range tc.packages {
+						wantInstalled := m.wantApply && pkg.Name == "A"
+						if got := checkInstalled(t, logDir, pkg); got != wantInstalled {
+							t.Errorf("checkInstalled(%s) = %t, want %t", pkg, got, wantInstalled)
+						}
+					}
+					wantState := tc.wantNoOpState
+					if m.wantApply {
+						wantState = tc.wantApplyState
+					}
+					if diff := cmp.Diff(wantState, installedPackages(t, inst.db)); diff != "" {
+						t.Errorf("DB state after installFromRepo(%q) (-want +got):\n%s", "A", diff)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestInstallPreflightFailsFastOnUnsatisfiedDeps verifies that installFromRepo
+// rejects missing or below-minimum unsatisfied dependencies during preflight
+// across -dry_run, interactive, and -noconfirm modes before downloading or
+// installing any package.
+func TestInstallPreflightFailsFastOnUnsatisfiedDeps(t *testing.T) {
+	logger.Init("GooGet", true, false, io.Discard)
+	modes := []struct {
+		name    string
+		dryRun  bool
+		confirm bool
+	}{
+		{name: "dry_run", dryRun: true},
+		{name: "interactive", confirm: true},
+		{name: "noconfirm"},
+	}
+	cases := []struct {
+		name      string
+		state     client.GooGetState
+		packages  []goolib.PkgSpec
+		wantErr   string
+		wantState []string
+	}{
+		{
+			name: "missing_direct_dep",
+			packages: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "1.0.0", PkgDependencies: map[string]string{"B": "1.0.0"}},
+			},
+			wantErr: "cannot resolve dependency B version 1.0.0 or greater",
+		},
+		{
+			name: "below_minimum_direct_dep_absent_from_sources",
+			state: client.GooGetState{
+				{PackageSpec: &goolib.PkgSpec{Name: "B", Arch: "noarch", Version: "1.0.0"}},
+			},
+			packages: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "1.0.0", PkgDependencies: map[string]string{"B": "2.0.0"}},
+			},
+			wantErr:   "cannot resolve dependency B version 2.0.0 or greater",
+			wantState: []string{"B.noarch.1.0.0"},
+		},
+		{
+			name: "below_minimum_provider_absent_from_sources",
+			state: client.GooGetState{
+				{PackageSpec: &goolib.PkgSpec{Name: "P", Arch: "noarch", Version: "1.0.0", Provides: []string{"virt=1.0.0"}}},
+			},
+			packages: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "1.0.0", PkgDependencies: map[string]string{"virt": "2.0.0"}},
+			},
+			wantErr:   "cannot resolve dependency virt version 2.0.0 or greater",
+			wantState: []string{"P.noarch.1.0.0"},
+		},
+		{
+			name: "missing_transitive_dep",
+			packages: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "1.0.0", PkgDependencies: map[string]string{"B": "1.0.0"}},
+				{Name: "B", Arch: "noarch", Version: "1.0.0", PkgDependencies: map[string]string{"C": "1.0.0"}},
+			},
+			wantErr: "cannot resolve dependency C version 1.0.0 or greater",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, m := range modes {
+				t.Run(m.name, func(t *testing.T) {
+					inst, logDir := newTestInstaller(t, tc.state, tc.packages, m.dryRun, m.confirm)
+					var runErr error
+					run := func() {
+						captureStdout(func() {
+							runErr = inst.installFromRepo(t.Context(), "A", []string{"noarch"})
+						})
+					}
+					if m.confirm {
+						withStdin(t, "y\n", run)
+					} else {
+						run()
+					}
+					if runErr == nil || !strings.Contains(runErr.Error(), tc.wantErr) {
+						t.Fatalf("installFromRepo(%q) = %v, want error containing %q", "A", runErr, tc.wantErr)
+					}
+					entries, err := os.ReadDir(inst.cache)
+					if err != nil {
+						t.Fatalf("os.ReadDir(%q): %v", inst.cache, err)
+					}
+					if len(entries) != 0 {
+						t.Errorf("os.ReadDir(%q) after failed installFromRepo(%q) returned %d entries, want 0", inst.cache, "A", len(entries))
+					}
+					for _, pkg := range tc.packages {
+						if got := checkInstalled(t, logDir, pkg); got {
+							t.Errorf("checkInstalled(%s) after failed installFromRepo(%q) = %t, want false", pkg, "A", got)
+						}
+					}
+					if diff := cmp.Diff(tc.wantState, installedPackages(t, inst.db)); diff != "" {
+						t.Errorf("DB state after failed installFromRepo(%q) (-want +got):\n%s", "A", diff)
+					}
+				})
+			}
+		})
+	}
+}
+
 // newReinstallDB returns a database holding an installed package A and the
 // bytes of its file after setup.
 func newReinstallDB(t *testing.T) (*googetdb.GooDB, string, []byte) {
