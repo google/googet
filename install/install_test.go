@@ -1726,6 +1726,398 @@ func TestListDeps_VersionRequirement(t *testing.T) {
 	}
 }
 
+// newListDepsFixture creates a fresh database seeded with installed packages
+// and a single-repo map holding repoPkgs.
+func newListDepsFixture(t *testing.T, installed, repoPkgs []*goolib.PkgSpec) (*googetdb.GooDB, client.RepoMap) {
+	t.Helper()
+	if err := settings.Initialize(t.TempDir(), false); err != nil {
+		t.Fatalf("settings.Initialize: %v", err)
+	}
+	db, err := googetdb.NewDB(settings.DBFile())
+	if err != nil {
+		t.Fatalf("googetdb.NewDB: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	if len(installed) > 0 {
+		state := make([]client.PackageState, 0, len(installed))
+		for _, ps := range installed {
+			state = append(state, client.PackageState{PackageSpec: ps})
+		}
+		if err := db.WriteStateToDB(state); err != nil {
+			t.Fatalf("WriteStateToDB: %v", err)
+		}
+	}
+
+	specs := make([]goolib.RepoSpec, 0, len(repoPkgs))
+	for _, ps := range repoPkgs {
+		specs = append(specs, goolib.RepoSpec{PackageSpec: ps})
+	}
+	rm := client.RepoMap{"repo1": client.Repo{Priority: priority.Value(500), Packages: specs}}
+	return db, rm
+}
+
+// TestListDeps_SatisfiedDependencies verifies that ListDeps skips dependencies
+// already satisfied by an installed package or provider while still resolving
+// unsatisfied dependencies and respecting architecture locks.
+func TestListDeps_SatisfiedDependencies(t *testing.T) {
+	consumerPI := goolib.PackageInfo{Name: "consumer_pkg", Arch: "noarch", Ver: "1.0.0"}
+	for _, tc := range []struct {
+		name      string
+		archs     []string
+		installed []*goolib.PkgSpec
+		deps      map[string]string
+		repoPkgs  []*goolib.PkgSpec
+		want      []goolib.PackageInfo
+	}{
+		{
+			name: "direct_dep_exact_version_absent_from_repo",
+			installed: []*goolib.PkgSpec{
+				{Name: "dep_pkg", Version: "2.0.0", Arch: "noarch"},
+			},
+			deps: map[string]string{"dep_pkg": "2.0.0"},
+			want: []goolib.PackageInfo{consumerPI},
+		},
+		{
+			name: "direct_dep_newer_version_absent_from_repo",
+			installed: []*goolib.PkgSpec{
+				{Name: "dep_pkg", Version: "3.0.0", Arch: "noarch"},
+			},
+			deps: map[string]string{"dep_pkg": "1.0.0"},
+			want: []goolib.PackageInfo{consumerPI},
+		},
+		{
+			name: "direct_dep_satisfied_skips_transitive_deps",
+			installed: []*goolib.PkgSpec{
+				{Name: "dep_pkg", Version: "1.0.0", Arch: "noarch"},
+			},
+			deps: map[string]string{"dep_pkg": "1.0.0"},
+			repoPkgs: []*goolib.PkgSpec{
+				{
+					Name:            "dep_pkg",
+					Version:         "1.0.0",
+					Arch:            "noarch",
+					PkgDependencies: map[string]string{"missing_transitive": "1.0.0"},
+				},
+			},
+			want: []goolib.PackageInfo{consumerPI},
+		},
+		{
+			name: "direct_dep_satisfied_omits_newer_repo_version",
+			installed: []*goolib.PkgSpec{
+				{Name: "dep_pkg", Version: "1.0.0", Arch: "noarch"},
+			},
+			deps: map[string]string{"dep_pkg": "1.0.0"},
+			repoPkgs: []*goolib.PkgSpec{
+				{
+					Name:            "dep_pkg",
+					Version:         "2.0.0",
+					Arch:            "noarch",
+					PkgDependencies: map[string]string{"missing_transitive": "1.0.0"},
+				},
+			},
+			want: []goolib.PackageInfo{consumerPI},
+		},
+		{
+			name:  "direct_dep_specific_arch_satisfied",
+			archs: []string{"noarch", "x86_64"},
+			installed: []*goolib.PkgSpec{
+				{Name: "dep_pkg", Version: "1.0.0", Arch: "x86_64"},
+			},
+			deps: map[string]string{"dep_pkg.x86_64": "1.0.0"},
+			want: []goolib.PackageInfo{consumerPI},
+		},
+		{
+			name:  "direct_dep_different_arch_not_satisfied",
+			archs: []string{"noarch", "x86_64"},
+			installed: []*goolib.PkgSpec{
+				{Name: "dep_pkg", Version: "2.0.0", Arch: "noarch"},
+			},
+			deps: map[string]string{"dep_pkg.x86_64": "1.0.0"},
+			repoPkgs: []*goolib.PkgSpec{
+				{Name: "dep_pkg", Version: "1.0.0", Arch: "x86_64"},
+			},
+			want: []goolib.PackageInfo{
+				consumerPI,
+				{Name: "dep_pkg", Arch: "x86_64", Ver: "1.0.0"},
+			},
+		},
+		{
+			name: "direct_dep_satisfied_alongside_unsatisfied",
+			installed: []*goolib.PkgSpec{
+				{Name: "sat_dep", Version: "1.0.0", Arch: "noarch"},
+			},
+			deps: map[string]string{"sat_dep": "1.0.0", "unsat_dep": "1.0.0"},
+			repoPkgs: []*goolib.PkgSpec{
+				{Name: "unsat_dep", Version: "1.2.0", Arch: "noarch"},
+			},
+			want: []goolib.PackageInfo{
+				consumerPI,
+				{Name: "unsat_dep", Arch: "noarch", Ver: "1.2.0"},
+			},
+		},
+		{
+			name: "transitive_dep_satisfied_absent_from_repo",
+			installed: []*goolib.PkgSpec{
+				{Name: "leaf_dep", Version: "1.0.0", Arch: "noarch"},
+			},
+			deps: map[string]string{"mid_dep": "1.0.0"},
+			repoPkgs: []*goolib.PkgSpec{
+				{
+					Name:            "mid_dep",
+					Version:         "1.0.0",
+					Arch:            "noarch",
+					PkgDependencies: map[string]string{"leaf_dep": "1.0.0"},
+				},
+			},
+			want: []goolib.PackageInfo{
+				consumerPI,
+				{Name: "mid_dep", Arch: "noarch", Ver: "1.0.0"},
+			},
+		},
+		{
+			name: "shared_dep_satisfied_for_root_but_upgraded_for_transitive",
+			installed: []*goolib.PkgSpec{
+				{Name: "dep_pkg", Version: "1.0.0", Arch: "noarch"},
+			},
+			deps: map[string]string{"dep_pkg": "1.0.0", "mid_dep": "1.0.0"},
+			repoPkgs: []*goolib.PkgSpec{
+				{
+					Name:            "mid_dep",
+					Version:         "1.0.0",
+					Arch:            "noarch",
+					PkgDependencies: map[string]string{"dep_pkg": "2.0.0"},
+				},
+				{Name: "dep_pkg", Version: "2.0.0", Arch: "noarch"},
+			},
+			want: []goolib.PackageInfo{
+				consumerPI,
+				{Name: "mid_dep", Arch: "noarch", Ver: "1.0.0"},
+				{Name: "dep_pkg", Arch: "noarch", Ver: "2.0.0"},
+			},
+		},
+		{
+			name: "unversioned_provides_absent_from_repo",
+			installed: []*goolib.PkgSpec{
+				{Name: "provider_pkg", Version: "1.0.0", Arch: "noarch", Provides: []string{"virt"}},
+			},
+			deps: map[string]string{"virt": "3.0.0"},
+			want: []goolib.PackageInfo{consumerPI},
+		},
+		{
+			name: "versioned_provides_exact_absent_from_repo",
+			installed: []*goolib.PkgSpec{
+				{Name: "provider_pkg", Version: "1.0.0", Arch: "noarch", Provides: []string{"virt=3.0.0"}},
+			},
+			deps: map[string]string{"virt": "3.0.0"},
+			want: []goolib.PackageInfo{consumerPI},
+		},
+		{
+			name: "versioned_provides_newer_absent_from_repo",
+			installed: []*goolib.PkgSpec{
+				{Name: "provider_pkg", Version: "1.0.0", Arch: "noarch", Provides: []string{"virt=5.0.0"}},
+			},
+			deps: map[string]string{"virt": "3.0.0"},
+			want: []goolib.PackageInfo{consumerPI},
+		},
+		{
+			name: "versioned_provides_satisfied_omits_newer_repo_provider",
+			installed: []*goolib.PkgSpec{
+				{Name: "provider_old", Version: "1.0.0", Arch: "noarch", Provides: []string{"virt=2.0.0"}},
+			},
+			deps: map[string]string{"virt": "2.0.0"},
+			repoPkgs: []*goolib.PkgSpec{
+				{Name: "provider_new", Version: "3.0.0", Arch: "noarch", Provides: []string{"virt=4.0.0"}},
+			},
+			want: []goolib.PackageInfo{consumerPI},
+		},
+		{
+			name: "direct_dep_below_minimum_resolves_upgrade",
+			installed: []*goolib.PkgSpec{
+				{Name: "dep_pkg", Version: "1.0.0", Arch: "noarch"},
+			},
+			deps: map[string]string{"dep_pkg": "2.0.0"},
+			repoPkgs: []*goolib.PkgSpec{
+				{Name: "dep_pkg", Version: "2.0.0", Arch: "noarch"},
+			},
+			want: []goolib.PackageInfo{
+				consumerPI,
+				{Name: "dep_pkg", Arch: "noarch", Ver: "2.0.0"},
+			},
+		},
+		{
+			name: "versioned_provides_below_minimum_resolves_upgrade",
+			installed: []*goolib.PkgSpec{
+				{Name: "provider_pkg", Version: "1.0.0", Arch: "noarch", Provides: []string{"virt=2.0.0"}},
+			},
+			deps: map[string]string{"virt": "3.0.0"},
+			repoPkgs: []*goolib.PkgSpec{
+				{Name: "provider_pkg", Version: "2.0.0", Arch: "noarch", Provides: []string{"virt=3.0.0"}},
+			},
+			want: []goolib.PackageInfo{
+				consumerPI,
+				{Name: "provider_pkg", Arch: "noarch", Ver: "2.0.0"},
+			},
+		},
+		{
+			name:  "below_minimum_respects_installed_arch_lock",
+			archs: []string{"noarch", "x86_64"},
+			installed: []*goolib.PkgSpec{
+				{Name: "dep_pkg", Version: "1.0.0", Arch: "x86_64", LockArch: true},
+			},
+			deps: map[string]string{"dep_pkg": "2.0.0"},
+			repoPkgs: []*goolib.PkgSpec{
+				{Name: "dep_pkg", Version: "2.0.0", Arch: "noarch", LockArch: true},
+				{Name: "dep_pkg", Version: "2.0.0", Arch: "x86_64", LockArch: true},
+			},
+			want: []goolib.PackageInfo{
+				consumerPI,
+				{Name: "dep_pkg", Arch: "x86_64", Ver: "2.0.0"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			archs := tc.archs
+			if len(archs) == 0 {
+				archs = []string{"noarch"}
+			}
+			consumer := &goolib.PkgSpec{
+				Name:            consumerPI.Name,
+				Version:         consumerPI.Ver,
+				Arch:            consumerPI.Arch,
+				PkgDependencies: tc.deps,
+			}
+			db, rm := newListDepsFixture(t, tc.installed, append([]*goolib.PkgSpec{consumer}, tc.repoPkgs...))
+			got, err := ListDeps(consumerPI, rm, "repo1", archs, db)
+			if err != nil {
+				t.Fatalf("ListDeps(%v) unexpected error: %v", consumerPI, err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("ListDeps(%v) mismatch (-want +got):\n%s", consumerPI, diff)
+			}
+		})
+	}
+}
+
+// TestListDeps_BelowMinimumAbsentErrors verifies that ListDeps fails fast when
+// an installed dependency or provider is below the required version and absent
+// from the repository.
+func TestListDeps_BelowMinimumAbsentErrors(t *testing.T) {
+	consumerPI := goolib.PackageInfo{Name: "consumer_pkg", Arch: "noarch", Ver: "1.0.0"}
+	for _, tc := range []struct {
+		name      string
+		installed []*goolib.PkgSpec
+		deps      map[string]string
+		wantErr   string
+	}{
+		{
+			name: "below_minimum_direct_dep_absent_from_repo",
+			installed: []*goolib.PkgSpec{
+				{Name: "dep_pkg", Version: "1.0.0", Arch: "noarch"},
+			},
+			deps:    map[string]string{"dep_pkg": "2.0.0"},
+			wantErr: "cannot resolve dependency dep_pkg version 2.0.0 or greater for consumer_pkg.noarch",
+		},
+		{
+			name: "below_minimum_versioned_provides_absent_from_repo",
+			installed: []*goolib.PkgSpec{
+				{Name: "provider_pkg", Version: "1.0.0", Arch: "noarch", Provides: []string{"virt=2.0.0"}},
+			},
+			deps:    map[string]string{"virt": "3.0.0"},
+			wantErr: "cannot resolve dependency virt version 3.0.0 or greater for consumer_pkg.noarch",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			consumer := &goolib.PkgSpec{
+				Name:            consumerPI.Name,
+				Version:         consumerPI.Ver,
+				Arch:            consumerPI.Arch,
+				PkgDependencies: tc.deps,
+			}
+			db, rm := newListDepsFixture(t, tc.installed, []*goolib.PkgSpec{consumer})
+			got, err := ListDeps(consumerPI, rm, "repo1", []string{"noarch"}, db)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ListDeps(%v) = (%v, %v), want error containing %q", consumerPI, got, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestListDeps_InvalidVersionPropagatesError verifies that ListDeps propagates
+// version-parsing errors from isSatisfied rather than falling through to
+// repository resolution.
+func TestListDeps_InvalidVersionPropagatesError(t *testing.T) {
+	consumerPI := goolib.PackageInfo{Name: "consumer_pkg", Arch: "noarch", Ver: "1.0.0"}
+	for _, tc := range []struct {
+		name      string
+		installed []*goolib.PkgSpec
+		deps      map[string]string
+		badVer    string
+	}{
+		{
+			name: "invalid_required_version",
+			installed: []*goolib.PkgSpec{
+				{Name: "dep_pkg", Version: "1.0.0", Arch: "noarch"},
+			},
+			deps:   map[string]string{"dep_pkg": "not-a-version"},
+			badVer: "not-a-version",
+		},
+		{
+			name: "invalid_installed_version",
+			installed: []*goolib.PkgSpec{
+				{Name: "dep_pkg", Version: "bad-ver", Arch: "noarch"},
+			},
+			deps:   map[string]string{"dep_pkg": "1.0.0"},
+			badVer: "bad-ver",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, wantParseErr := goolib.ParseVersion(tc.badVer)
+			if wantParseErr == nil {
+				t.Fatalf("goolib.ParseVersion(%q) = nil, want parse error", tc.badVer)
+			}
+			consumer := &goolib.PkgSpec{
+				Name:            consumerPI.Name,
+				Version:         consumerPI.Ver,
+				Arch:            consumerPI.Arch,
+				PkgDependencies: tc.deps,
+			}
+			db, rm := newListDepsFixture(t, tc.installed, []*goolib.PkgSpec{
+				consumer,
+				{Name: "dep_pkg", Version: "2.0.0", Arch: "noarch"},
+			})
+			got, err := ListDeps(consumerPI, rm, "repo1", []string{"noarch"}, db)
+			if err == nil || err.Error() != wantParseErr.Error() {
+				t.Fatalf("ListDeps(%v) = (%v, %v), want parse error %q", consumerPI, got, err, wantParseErr)
+			}
+		})
+	}
+}
+
+// TestListDeps_ClosedDBPropagatesError verifies that ListDeps propagates
+// database errors returned by isSatisfied instead of falling through to
+// repository resolution.
+func TestListDeps_ClosedDBPropagatesError(t *testing.T) {
+	consumerPI := goolib.PackageInfo{Name: "consumer_pkg", Arch: "noarch", Ver: "1.0.0"}
+	consumer := &goolib.PkgSpec{
+		Name:            consumerPI.Name,
+		Version:         consumerPI.Ver,
+		Arch:            consumerPI.Arch,
+		PkgDependencies: map[string]string{"dep_pkg": "1.0.0"},
+	}
+	db, rm := newListDepsFixture(t, nil, []*goolib.PkgSpec{
+		consumer,
+		{Name: "dep_pkg", Version: "1.0.0", Arch: "noarch"},
+	})
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+	got, err := ListDeps(consumerPI, rm, "repo1", []string{"noarch"}, db)
+	if err == nil || !strings.Contains(err.Error(), "database is closed") {
+		t.Fatalf("ListDeps(%v) with closed DB = (%v, %v), want error containing %q", consumerPI, got, err, "database is closed")
+	}
+}
+
 func TestBuildConflictMap(t *testing.T) {
 	if err := settings.Initialize(t.TempDir(), false); err != nil {
 		t.Fatalf("settings.Initialize: %v", err)

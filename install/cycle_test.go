@@ -405,3 +405,186 @@ func TestCharacterizeCycleLeavesOffCycleDependencies(t *testing.T) {
 		}
 	}
 }
+
+// TestListDepsAndFromRepoCycleParity checks that ListDeps and FromRepo agree
+// on dependency cycles when an installed package already satisfies a cycle
+// edge, while keeping preview behavior consistent on unsatisfied cycles.
+func TestListDepsAndFromRepoCycleParity(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		installed      []goolib.PkgSpec
+		available      []goolib.PkgSpec
+		target         goolib.PackageInfo
+		wantListDeps   []string
+		wantInstallErr string
+		wantInstalled  []string
+	}{
+		{
+			name:      "cycle_dep_already_installed",
+			installed: []goolib.PkgSpec{{Name: "B", Arch: "noarch", Version: "1"}},
+			available: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"B": "1"}},
+				{Name: "B", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"A": "1"}},
+			},
+			target:        goolib.PackageInfo{Name: "A", Arch: "noarch", Ver: "1"},
+			wantListDeps:  []string{"A.noarch.1"},
+			wantInstalled: []string{"A.noarch.1", "B.noarch.1"},
+		},
+		{
+			name:      "cycle_dep_already_installed_absent_from_repo",
+			installed: []goolib.PkgSpec{{Name: "B", Arch: "noarch", Version: "1"}},
+			available: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"B": "1"}},
+			},
+			target:        goolib.PackageInfo{Name: "A", Arch: "noarch", Ver: "1"},
+			wantListDeps:  []string{"A.noarch.1"},
+			wantInstalled: []string{"A.noarch.1", "B.noarch.1"},
+		},
+		{
+			name:      "upgrade_cycle_satisfied_by_installed_root",
+			installed: []goolib.PkgSpec{{Name: "A", Arch: "noarch", Version: "1"}},
+			available: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "2", PkgDependencies: map[string]string{"B": "1"}},
+				{Name: "B", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"A": "1"}},
+			},
+			target:        goolib.PackageInfo{Name: "A", Arch: "noarch", Ver: "2"},
+			wantListDeps:  []string{"A.noarch.2", "B.noarch.1"},
+			wantInstalled: []string{"A.noarch.2", "B.noarch.1"},
+		},
+		{
+			name:      "off_root_cycle_broken_by_installed_dep",
+			installed: []goolib.PkgSpec{{Name: "B", Arch: "noarch", Version: "1"}},
+			available: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"B": "1"}},
+				{Name: "B", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"C": "1"}},
+				{Name: "C", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"B": "1"}},
+			},
+			target:        goolib.PackageInfo{Name: "A", Arch: "noarch", Ver: "1"},
+			wantListDeps:  []string{"A.noarch.1"},
+			wantInstalled: []string{"A.noarch.1", "B.noarch.1"},
+		},
+		{
+			name:      "upgrade_cycle_unsatisfied_by_older_installed_root",
+			installed: []goolib.PkgSpec{{Name: "A", Arch: "noarch", Version: "1"}},
+			available: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "2", PkgDependencies: map[string]string{"B": "1"}},
+				{Name: "B", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"A": "2"}},
+			},
+			target:         goolib.PackageInfo{Name: "A", Arch: "noarch", Ver: "2"},
+			wantListDeps:   []string{"A.noarch.2", "B.noarch.1"},
+			wantInstallErr: "cannot install A.noarch: dependency cycle A.noarch.2 -> B.noarch.1 -> A.noarch.2",
+			wantInstalled:  []string{"A.noarch.1"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRelFixture(t, tc.installed, tc.available)
+			dl, err := ListDeps(tc.target, f.rm, f.repo(t), []string{"noarch"}, f.db)
+			if err != nil {
+				t.Fatalf("ListDeps(%v) unexpected error: %v", tc.target, err)
+			}
+			gotListDeps := make([]string, 0, len(dl))
+			for _, d := range dl {
+				gotListDeps = append(gotListDeps, d.String())
+			}
+			if diff := cmp.Diff(tc.wantListDeps, gotListDeps); diff != "" {
+				t.Errorf("ListDeps(%v) mismatch (-want +got):\n%s", tc.target, diff)
+			}
+
+			err = fromRepoInfoWithTimeout(t, f, tc.target, f.repo(t))
+			if tc.wantInstallErr != "" {
+				if err == nil || err.Error() != tc.wantInstallErr {
+					t.Errorf("FromRepo(%v) = %v, want %q", tc.target, err, tc.wantInstallErr)
+				}
+			} else if err != nil {
+				t.Errorf("FromRepo(%v) unexpected error: %v", tc.target, err)
+			}
+			if diff := cmp.Diff(tc.wantInstalled, f.installed(t)); diff != "" {
+				t.Errorf("installed packages after FromRepo(%v) (-want +got):\n%s", tc.target, diff)
+			}
+		})
+	}
+}
+
+// TestListDepsAndFromRepoSelfDepParity checks that ListDeps and FromRepo both
+// reject unsatisfied self-dependencies in empty and partially installed
+// databases.
+func TestListDepsAndFromRepoSelfDepParity(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		installed     []goolib.PkgSpec
+		available     []goolib.PkgSpec
+		target        goolib.PackageInfo
+		wantErr       string
+		wantInstalled []string
+	}{
+		{
+			name: "empty_db_direct_self_dep",
+			available: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "1", PkgDependencies: map[string]string{"A": "1"}},
+			},
+			target:  goolib.PackageInfo{Name: "A", Arch: "noarch", Ver: "1"},
+			wantErr: "dependency A of A.noarch resolves to the package itself",
+		},
+		{
+			name: "empty_db_provides_self_dep",
+			available: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "1", Provides: []string{"virt"}, PkgDependencies: map[string]string{"virt": "1"}},
+			},
+			target:  goolib.PackageInfo{Name: "A", Arch: "noarch", Ver: "1"},
+			wantErr: "dependency virt of A.noarch resolves to the package itself",
+		},
+		{
+			name:      "installed_below_required_self_dep",
+			installed: []goolib.PkgSpec{{Name: "A", Arch: "noarch", Version: "1"}},
+			available: []goolib.PkgSpec{
+				{Name: "A", Arch: "noarch", Version: "2", PkgDependencies: map[string]string{"A": "2"}},
+			},
+			target:        goolib.PackageInfo{Name: "A", Arch: "noarch", Ver: "2"},
+			wantErr:       "dependency A of A.noarch resolves to the package itself",
+			wantInstalled: []string{"A.noarch.1"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRelFixture(t, tc.installed, tc.available)
+			dl, listErr := ListDeps(tc.target, f.rm, f.repo(t), []string{"noarch"}, f.db)
+			installErr := fromRepoInfoWithTimeout(t, f, tc.target, f.repo(t))
+			if listErr == nil || !strings.Contains(listErr.Error(), tc.wantErr) {
+				t.Errorf("ListDeps(%v) = (%v, %v), want error containing %q", tc.target, dl, listErr, tc.wantErr)
+			}
+			if installErr == nil || !strings.Contains(installErr.Error(), tc.wantErr) {
+				t.Errorf("FromRepo(%v) = %v, want error containing %q", tc.target, installErr, tc.wantErr)
+			}
+			if diff := cmp.Diff(tc.wantInstalled, f.installed(t)); diff != "" {
+				t.Errorf("installed packages after rejected FromRepo(%v) (-want +got):\n%s", tc.target, diff)
+			}
+		})
+	}
+}
+
+// TestListDepsAndFromRepoSatisfiedSelfDep checks that an already-installed
+// package satisfying a self-dependency allows both ListDeps and FromRepo to
+// succeed.
+func TestListDepsAndFromRepoSatisfiedSelfDep(t *testing.T) {
+	target := goolib.PackageInfo{Name: "A", Arch: "noarch", Ver: "2"}
+	f := newRelFixture(t,
+		[]goolib.PkgSpec{{Name: "A", Arch: "noarch", Version: "1"}},
+		[]goolib.PkgSpec{{Name: "A", Arch: "noarch", Version: "2", PkgDependencies: map[string]string{"A": "1"}}},
+	)
+	dl, err := ListDeps(target, f.rm, f.repo(t), []string{"noarch"}, f.db)
+	if err != nil {
+		t.Fatalf("ListDeps(%v) unexpected error: %v", target, err)
+	}
+	gotListDeps := make([]string, 0, len(dl))
+	for _, d := range dl {
+		gotListDeps = append(gotListDeps, d.String())
+	}
+	if diff := cmp.Diff([]string{"A.noarch.2"}, gotListDeps); diff != "" {
+		t.Errorf("ListDeps(%v) mismatch (-want +got):\n%s", target, diff)
+	}
+	if err := fromRepoInfoWithTimeout(t, f, target, f.repo(t)); err != nil {
+		t.Errorf("FromRepo(%v) unexpected error: %v", target, err)
+	}
+	if diff := cmp.Diff([]string{"A.noarch.2"}, f.installed(t)); diff != "" {
+		t.Errorf("installed packages after FromRepo(%v) (-want +got):\n%s", target, diff)
+	}
+}
