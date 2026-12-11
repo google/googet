@@ -545,8 +545,6 @@ func TestGoopackToVerifyCommandEndToEnd(t *testing.T) {
 		t.Skipf("goolib.Exec does not support %s", runtime.GOOS)
 	}
 	logger.Init("test", false, false, io.Discard)
-	origInactivity := goolib.InactivityMode
-	t.Cleanup(func() { goolib.InactivityMode = origInactivity })
 
 	scriptName := "verify.sh"
 	scriptBody := "#!/bin/sh\n[ -f \"$(dirname \"$0\")/helper.txt\" ]\n"
@@ -591,17 +589,10 @@ func TestGoopackToVerifyCommandEndToEnd(t *testing.T) {
 					Arch:    "noarch",
 					Verify:  goolib.ExecFile{Path: "scripts/" + scriptName},
 				},
-				Sources: []goolib.PkgSources{
-					{
-						Include: []string{scriptName, "helper.txt"},
-						Target:  "scripts",
-						Root:    srcDir,
-					},
-				},
 			}
 			outDir := t.TempDir()
-			if err := createPackage(gs, srcDir, outDir, format); err != nil {
-				t.Fatalf("createPackage(%s) failed: %v", format, err)
+			if err := packageFiles(fileMap{"scripts": []string{scriptSrc, helperSrc}}, gs, outDir, format); err != nil {
+				t.Fatalf("packageFiles(%s) failed: %v", format, err)
 			}
 
 			pkgBytes := readPackage(t, gs, outDir)
