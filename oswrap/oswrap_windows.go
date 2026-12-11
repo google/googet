@@ -135,6 +135,15 @@ func OpenFile(name string, flag int, perm os.FileMode) (*os.File, error) {
 	return os.OpenFile(name, flag, perm)
 }
 
+// Chmod calls os.Chmod with name normalized.
+func Chmod(name string, mode os.FileMode) error {
+	name, err := normPath(name)
+	if err != nil {
+		return err
+	}
+	return os.Chmod(name, mode)
+}
+
 // OpenShared opens the existing file name for reading with name normalized.
 // Unlike os.Open, which shares only read and write access, it also shares
 // delete access (FILE_SHARE_DELETE). An unelevated reader can then never stop

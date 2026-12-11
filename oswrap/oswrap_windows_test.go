@@ -219,3 +219,84 @@ func TestIsTransientShareErrorWindows(t *testing.T) {
 		}
 	}
 }
+
+func TestChmodWindows(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(path, []byte("data"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", path, err)
+	}
+	t.Cleanup(func() { os.Chmod(path, 0644) })
+	if err := Chmod(path, 0444); err != nil {
+		t.Fatalf("Chmod(%q, 0444) failed: %v", path, err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) after read-only Chmod failed: %v", path, err)
+	}
+	if fi.Mode().Perm()&0200 != 0 {
+		t.Errorf("os.Stat(%q).Mode().Perm() after Chmod(0444) = %04o, want write bit cleared", path, fi.Mode().Perm())
+	}
+	if err := Chmod(path, 0644); err != nil {
+		t.Fatalf("Chmod(%q, 0644) failed: %v", path, err)
+	}
+	fi, err = os.Stat(path)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) after writable Chmod failed: %v", path, err)
+	}
+	if fi.Mode().Perm()&0200 == 0 {
+		t.Errorf("os.Stat(%q).Mode().Perm() after Chmod(0644) = %04o, want write bit set", path, fi.Mode().Perm())
+	}
+	if err := os.WriteFile(path, []byte("updated"), 0644); err != nil {
+		t.Errorf("os.WriteFile(%q) after Chmod(0644) failed: %v", path, err)
+	}
+}
+
+func TestChmodLongPath(t *testing.T) {
+	// Longer than MAX_PATH (260), which requires the \\?\ prefix that normPath adds.
+	dir := filepath.Join(t.TempDir(), strings.Repeat("d", 100), strings.Repeat("e", 100), strings.Repeat("f", 100))
+	if err := MkdirAll(dir, 0755); err != nil {
+		t.Fatalf("MkdirAll(%q) failed: %v", dir, err)
+	}
+	name := filepath.Join(dir, "file")
+	f, err := Create(name)
+	if err != nil {
+		t.Fatalf("Create(%q) failed: %v", name, err)
+	}
+	if _, err := f.WriteString("long"); err != nil {
+		f.Close()
+		t.Fatalf("WriteString(%q) failed: %v", name, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close(%q) failed: %v", name, err)
+	}
+	t.Cleanup(func() { Chmod(name, 0644) })
+
+	if err := Chmod(name, 0444); err != nil {
+		t.Fatalf("Chmod(%d-char path, 0444) failed: %v", len(name), err)
+	}
+	fi, err := Stat(name)
+	if err != nil {
+		t.Fatalf("Stat(%q) after Chmod(0444) failed: %v", name, err)
+	}
+	if fi.Mode().Perm()&0200 != 0 {
+		t.Errorf("Stat(%q).Mode().Perm() after Chmod(0444) = %04o, want write bit cleared", name, fi.Mode().Perm())
+	}
+	if err := Chmod(name, 0644); err != nil {
+		t.Fatalf("Chmod(%d-char path, 0644) failed: %v", len(name), err)
+	}
+	fi, err = Stat(name)
+	if err != nil {
+		t.Fatalf("Stat(%q) after Chmod(0644) failed: %v", name, err)
+	}
+	if fi.Mode().Perm()&0200 == 0 {
+		t.Errorf("Stat(%q).Mode().Perm() after Chmod(0644) = %04o, want write bit set", name, fi.Mode().Perm())
+	}
+}
+
+func TestChmodNormPathError(t *testing.T) {
+	// A NUL byte causes normPath (via filepath.Abs -> syscall.FullPath) to
+	// fail; Chmod must propagate that error rather than returning nil.
+	if err := Chmod("bad\x00path", 0644); err == nil {
+		t.Error(`Chmod("bad\x00path", 0644) = nil, want normPath error`)
+	}
+}

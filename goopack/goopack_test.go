@@ -33,8 +33,13 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/googet/v3/client"
+	"github.com/google/googet/v3/download"
 	"github.com/google/googet/v3/goolib"
 	"github.com/google/googet/v3/oswrap"
+	"github.com/google/googet/v3/testutil"
+	"github.com/google/googet/v3/verify"
+	"github.com/google/logger"
 )
 
 func TestPathMatch(t *testing.T) {
@@ -393,5 +398,252 @@ func TestCreatePackageDisablesInactivityWatchdog(t *testing.T) {
 	}
 	if got, want := goolib.InactivityMode, goolib.InactivityOff; got != want {
 		t.Errorf("goolib.InactivityMode after createPackage() = %q, want %q", got, want)
+	}
+}
+
+func TestWriteFilesModeNormalization(t *testing.T) {
+	tests := []struct {
+		name      string
+		inputMode os.FileMode
+		wantMode  int64
+		special   bool
+		unixOnly  bool
+	}{
+		{name: "readonly_0444", inputMode: 0444, wantMode: 0644},
+		{name: "readonly_exec_0555", inputMode: 0555, wantMode: 0755, unixOnly: true},
+		{name: "owner_readonly_0400", inputMode: 0400, wantMode: 0600, unixOnly: true},
+		{name: "owner_readexec_0500", inputMode: 0500, wantMode: 0700, unixOnly: true},
+		{name: "group_exec_0750", inputMode: 0750, wantMode: 0750, unixOnly: true},
+		{name: "standard_0644", inputMode: 0644, wantMode: 0644, unixOnly: true},
+		{name: "setuid_0555_stripped", inputMode: os.ModeSetuid | 0555, wantMode: 0755, special: true, unixOnly: true},
+		{name: "setgid_0444_stripped", inputMode: os.ModeSetgid | 0444, wantMode: 0644, special: true, unixOnly: true},
+		{name: "sticky_0555_stripped", inputMode: os.ModeSticky | 0555, wantMode: 0755, special: true, unixOnly: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.unixOnly && runtime.GOOS == "windows" {
+				t.Skip("Unix permission bit combination not supported on Windows")
+			}
+			dir := t.TempDir()
+			f := filepath.Join(dir, "file.bin")
+			if err := os.WriteFile(f, []byte("payload"), 0644); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", f, err)
+			}
+			t.Cleanup(func() { os.Chmod(f, 0644) })
+			if err := os.Chmod(f, tc.inputMode); err != nil {
+				if tc.special {
+					t.Skipf("filesystem does not allow chmod %v: %v", tc.inputMode, err)
+				}
+				t.Fatalf("os.Chmod(%q, %v) failed: %v", f, tc.inputMode, err)
+			}
+			if tc.special {
+				fi, err := os.Stat(f)
+				if err != nil {
+					t.Fatalf("os.Stat(%q) failed: %v", f, err)
+				}
+				if fi.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) == 0 {
+					t.Skipf("filesystem stripped special bits from %v (got %v)", tc.inputMode, fi.Mode())
+				}
+			}
+
+			var buf bytes.Buffer
+			tw := tar.NewWriter(&buf)
+			if err := writeFiles(tw, fileMap{"bin": []string{f}}); err != nil {
+				t.Fatalf("writeFiles(mode=%v) error = %v", tc.inputMode, err)
+			}
+			if err := tw.Close(); err != nil {
+				t.Fatalf("tar.Writer.Close() error = %v", err)
+			}
+			tr := tar.NewReader(&buf)
+			hdr, err := tr.Next()
+			if err != nil {
+				t.Fatalf("tar.Reader.Next() error = %v", err)
+			}
+			if hdr.Typeflag != tar.TypeReg {
+				t.Errorf("writeFiles(mode=%v) Typeflag = %q, want %q", tc.inputMode, hdr.Typeflag, tar.TypeReg)
+			}
+			if hdr.Mode&0600 != 0600 {
+				t.Errorf("writeFiles(mode=%v) header Mode = %#o, want owner read+write bits (0600) set", tc.inputMode, hdr.Mode)
+			}
+			if hdr.Mode&^0777 != 0 {
+				t.Errorf("writeFiles(mode=%v) header Mode = %#o, want no bits outside 0777", tc.inputMode, hdr.Mode)
+			}
+			if runtime.GOOS != "windows" && hdr.Mode != tc.wantMode {
+				t.Errorf("writeFiles(mode=%v) header Mode = %#o, want %#o", tc.inputMode, hdr.Mode, tc.wantMode)
+			}
+		})
+	}
+}
+
+func TestPackageFilesEmitsRegularWritableHeaders(t *testing.T) {
+	src := t.TempDir()
+	f := filepath.Join(src, "script.sh")
+	if err := os.WriteFile(f, []byte("#!/bin/sh\nexit 0\n"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", f, err)
+	}
+	t.Cleanup(func() { os.Chmod(f, 0644) })
+	inMode := os.FileMode(0555)
+	if runtime.GOOS == "windows" {
+		inMode = 0444
+	}
+	if err := os.Chmod(f, inMode); err != nil {
+		t.Fatalf("os.Chmod(%q, %04o) failed: %v", f, inMode, err)
+	}
+	gs := &goolib.GooSpec{PackageSpec: &goolib.PkgSpec{Name: "norm", Version: "1.0.0@1", Arch: "noarch"}}
+	outDir := t.TempDir()
+	if err := packageFiles(fileMap{"scripts": []string{f}}, gs, outDir, goolib.CompressionGzip); err != nil {
+		t.Fatalf("packageFiles() error = %v", err)
+	}
+
+	b := readPackage(t, gs, outDir)
+	rc, err := goolib.NewPackageReader(bytes.NewReader(b))
+	if err != nil {
+		t.Fatalf("goolib.NewPackageReader() error = %v", err)
+	}
+	defer rc.Close()
+
+	tr := tar.NewReader(rc)
+	gotModes := map[string]int64{}
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("tar.Reader.Next() error = %v", err)
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			t.Errorf("entry %q Typeflag = %q, want %q", hdr.Name, hdr.Typeflag, tar.TypeReg)
+		}
+		if hdr.Mode&0600 != 0600 {
+			t.Errorf("entry %q Mode = %#o, want owner read+write bits (0600) set", hdr.Name, hdr.Mode)
+		}
+		if hdr.Mode&^0777 != 0 {
+			t.Errorf("entry %q Mode = %#o, want no special bits outside 0777", hdr.Name, hdr.Mode)
+		}
+		gotModes[hdr.Name] = hdr.Mode
+	}
+	if _, ok := gotModes["scripts/script.sh"]; !ok {
+		t.Errorf("package entries = %v, want scripts/script.sh", gotModes)
+	}
+	if _, ok := gotModes["norm.pkgspec"]; !ok {
+		t.Errorf("package entries = %v, want norm.pkgspec", gotModes)
+	}
+	if runtime.GOOS != "windows" {
+		if got := gotModes["scripts/script.sh"]; got != 0755 {
+			t.Errorf("entry scripts/script.sh Mode = %#o, want %#o", got, int64(0755))
+		}
+	}
+}
+
+// TestGoopackToVerifyCommandEndToEnd exercises the full packaging, download,
+// single-file verify extraction, full-package retry extraction, and second
+// verification flow using read-only source inputs.
+func TestGoopackToVerifyCommandEndToEnd(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skipf("goolib.Exec does not support %s", runtime.GOOS)
+	}
+	logger.Init("test", false, false, io.Discard)
+	origInactivity := goolib.InactivityMode
+	t.Cleanup(func() { goolib.InactivityMode = origInactivity })
+
+	scriptName := "verify.sh"
+	scriptBody := "#!/bin/sh\n[ -f \"$(dirname \"$0\")/helper.txt\" ]\n"
+	scriptInMode := os.FileMode(0555)
+	if runtime.GOOS == "windows" {
+		scriptName = "verify.cmd"
+		scriptBody = "@if exist \"%~dp0helper.txt\" (exit /b 0) else (exit /b 1)\r\n"
+		scriptInMode = 0444
+	}
+
+	downloader, err := client.NewDownloader("")
+	if err != nil {
+		t.Fatalf("client.NewDownloader() failed: %v", err)
+	}
+
+	for _, format := range goolib.CompressionFormats() {
+		t.Run(format, func(t *testing.T) {
+			srcDir := t.TempDir()
+			scriptSrc := filepath.Join(srcDir, scriptName)
+			helperSrc := filepath.Join(srcDir, "helper.txt")
+			if err := os.WriteFile(scriptSrc, []byte(scriptBody), 0644); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", scriptSrc, err)
+			}
+			if err := os.WriteFile(helperSrc, []byte("ok"), 0644); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", helperSrc, err)
+			}
+			t.Cleanup(func() {
+				os.Chmod(scriptSrc, 0644)
+				os.Chmod(helperSrc, 0644)
+			})
+			if err := os.Chmod(scriptSrc, scriptInMode); err != nil {
+				t.Fatalf("os.Chmod(%q, %04o) failed: %v", scriptSrc, scriptInMode, err)
+			}
+			if err := os.Chmod(helperSrc, 0444); err != nil {
+				t.Fatalf("os.Chmod(%q, 0444) failed: %v", helperSrc, err)
+			}
+
+			gs := &goolib.GooSpec{
+				PackageSpec: &goolib.PkgSpec{
+					Name:    "e2epkg",
+					Version: "1.0.0@1",
+					Arch:    "noarch",
+					Verify:  goolib.ExecFile{Path: "scripts/" + scriptName},
+				},
+				Sources: []goolib.PkgSources{
+					{
+						Include: []string{scriptName, "helper.txt"},
+						Target:  "scripts",
+						Root:    srcDir,
+					},
+				},
+			}
+			outDir := t.TempDir()
+			if err := createPackage(gs, srcDir, outDir, format); err != nil {
+				t.Fatalf("createPackage(%s) failed: %v", format, err)
+			}
+
+			pkgBytes := readPackage(t, gs, outDir)
+			checksum := goolib.Checksum(bytes.NewReader(pkgBytes))
+			srv, gets := testutil.ServeBytes(t, pkgBytes)
+
+			pkgName := goolib.PackageInfo{Name: gs.PackageSpec.Name, Arch: gs.PackageSpec.Arch, Ver: gs.PackageSpec.Version}.PkgName()
+			localPath := filepath.Join(t.TempDir(), "missing-cache", pkgName)
+			ps := client.PackageState{
+				LocalPath:   localPath,
+				DownloadURL: srv.URL + "/" + pkgName,
+				Checksum:    checksum,
+				PackageSpec: gs.PackageSpec,
+			}
+
+			ok, err := verify.Command(t.Context(), ps, downloader)
+			if err != nil {
+				t.Fatalf("verify.Command(%s) error = %v, want nil", format, err)
+			}
+			if !ok {
+				t.Errorf("verify.Command(%s) = false, want true", format)
+			}
+			if got := gets.Load(); got != 1 {
+				t.Errorf("verify.Command(%s) GET downloads = %d, want 1", format, got)
+			}
+
+			extractDir := download.ExtractDir(localPath)
+			for _, rel := range []string{filepath.Join("scripts", scriptName), filepath.Join("scripts", "helper.txt")} {
+				p := filepath.Join(extractDir, rel)
+				fi, err := os.Stat(p)
+				if err != nil {
+					t.Errorf("os.Stat(%q) after verify.Command failed: %v", p, err)
+					continue
+				}
+				if fi.Mode().Perm()&0600 != 0600 {
+					t.Errorf("extracted %q mode = %04o, want owner read+write bits (0600) set", rel, fi.Mode().Perm())
+				}
+			}
+			// Removing localPath verifies no open file handle remains (especially on Windows).
+			if err := os.Remove(localPath); err != nil {
+				t.Errorf("os.Remove(%q) after verify.Command failed: %v", localPath, err)
+			}
+		})
 	}
 }

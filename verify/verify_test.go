@@ -28,12 +28,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/googet/v3/client"
+	"github.com/google/googet/v3/download"
 	"github.com/google/googet/v3/goolib"
 	"github.com/google/googet/v3/oswrap"
 	"github.com/google/googet/v3/testutil"
@@ -207,12 +209,7 @@ func TestCommandLocalPackage(t *testing.T) {
 			testutil.WritePackage(t, &pkg, format, []testutil.File{
 				{Name: script, Mode: 0755, Body: []byte(body)},
 			})
-			var downloads atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				downloads.Add(1)
-				w.Write(pkg.Bytes())
-			}))
-			t.Cleanup(srv.Close)
+			srv, downloads := testutil.ServeBytes(t, pkg.Bytes())
 			for _, tc := range []struct {
 				name          string
 				local         []byte // Contents of the cached package; nil means none.
@@ -398,5 +395,770 @@ func TestRetryFromFullPackage(t *testing.T) {
 				t.Errorf("retryFromFullPackage(%v) = %v, want %v", tt.err, got, tt.want)
 			}
 		})
+	}
+}
+
+// gzipBytes compresses raw bytes with gzip.
+func gzipBytes(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	gw := gzip.NewWriter(&out)
+	if _, err := gw.Write(raw); err != nil {
+		t.Fatalf("gzip.Writer.Write() failed: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip.Writer.Close() failed: %v", err)
+	}
+	return out.Bytes()
+}
+
+// newTestDownloader returns a client.Downloader for tests.
+func newTestDownloader(t *testing.T) *client.Downloader {
+	t.Helper()
+	d, err := client.NewDownloader("")
+	if err != nil {
+		t.Fatalf("client.NewDownloader() failed: %v", err)
+	}
+	return d
+}
+
+// newTestPackageState constructs a PackageState for foo.noarch.1.0.0@1.
+func newTestPackageState(localPath, downloadURL, checksum, verifyPath string) client.PackageState {
+	return client.PackageState{
+		LocalPath:   localPath,
+		DownloadURL: downloadURL,
+		Checksum:    checksum,
+		PackageSpec: &goolib.PkgSpec{
+			Name:    "foo",
+			Arch:    "noarch",
+			Version: "1.0.0@1",
+			Verify:  goolib.ExecFile{Path: verifyPath},
+		},
+	}
+}
+
+// verifyScriptForOS returns an OS-runnable script filename and body that exits 0.
+func verifyScriptForOS() (string, string) {
+	if runtime.GOOS == "windows" {
+		return "verify.cmd", "@exit /b 0\r\n"
+	}
+	return "verify.sh", "#!/bin/sh\nexit 0\n"
+}
+
+func TestExtractVerifyAllowedAndReadOnlyRetry(t *testing.T) {
+	umask := testutil.Umask(t)
+	tests := []struct {
+		name     string
+		mode     int64
+		wantUnix os.FileMode
+	}{
+		{name: "mode_0555", mode: 0555, wantUnix: 0755},
+		{name: "mode_0444", mode: 0444, wantUnix: 0644},
+		{name: "mode_0000", mode: 0000, wantUnix: 0600},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rawTar := testutil.BuildTar(t, func(t *testing.T, tw *tar.Writer) {
+				// Preceding directory and non-matching file entries must be skipped.
+				if err := tw.WriteHeader(&tar.Header{Name: "scripts/", Typeflag: tar.TypeDir, Mode: 0755}); err != nil {
+					t.Fatalf("WriteHeader(dir) failed: %v", err)
+				}
+				other := []byte("ignore")
+				if err := tw.WriteHeader(&tar.Header{Name: "other.txt", Typeflag: tar.TypeReg, Mode: 0644, Size: int64(len(other))}); err != nil {
+					t.Fatalf("WriteHeader(other) failed: %v", err)
+				}
+				if _, err := tw.Write(other); err != nil {
+					t.Fatalf("Write(other) failed: %v", err)
+				}
+				body := []byte("verify script")
+				if err := tw.WriteHeader(&tar.Header{Name: "scripts/verify.sh", Typeflag: tar.TypeReg, Mode: tc.mode, Size: int64(len(body))}); err != nil {
+					t.Fatalf("WriteHeader(verify) failed: %v", err)
+				}
+				if _, err := tw.Write(body); err != nil {
+					t.Fatalf("Write(verify) failed: %v", err)
+				}
+			})
+			pkgBytes := gzipBytes(t, rawTar)
+
+			dir := filepath.Join(t.TempDir(), "verify")
+			if err := extractVerify(bytes.NewReader(pkgBytes), "scripts/verify.sh", dir); err != nil {
+				t.Fatalf("initial extractVerify(mode=%04o) error = %v", tc.mode, err)
+			}
+			extracted := filepath.Join(dir, "scripts", "verify.sh")
+			t.Cleanup(func() { os.Chmod(extracted, 0644) })
+			fi, err := os.Lstat(extracted)
+			if err != nil {
+				t.Fatalf("initial os.Lstat(%q) failed: %v", extracted, err)
+			}
+			if fi.Mode().Perm()&0600 != 0600 {
+				t.Errorf("initial extractVerify(mode=%04o) mode = %04o, want owner read+write (0600) set", tc.mode, fi.Mode().Perm())
+			}
+			if runtime.GOOS != "windows" {
+				want := tc.wantUnix &^ umask
+				if fi.Mode().Perm() != want {
+					t.Errorf("initial extractVerify(mode=%04o) perm = %04o, want %04o", tc.mode, fi.Mode().Perm(), want)
+				}
+			}
+
+			// Mark extracted file read-only and verify retry extraction recovers cleanly.
+			if err := os.Chmod(extracted, 0444); err != nil {
+				t.Fatalf("os.Chmod(%q, 0444) failed: %v", extracted, err)
+			}
+			if err := extractVerify(bytes.NewReader(pkgBytes), "scripts/verify.sh", dir); err != nil {
+				t.Fatalf("retry extractVerify(mode=%04o) over read-only file error = %v", tc.mode, err)
+			}
+			fi, err = os.Lstat(extracted)
+			if err != nil {
+				t.Fatalf("retry os.Lstat(%q) failed: %v", extracted, err)
+			}
+			if fi.Mode().Perm()&0600 != 0600 {
+				t.Errorf("retry extractVerify(mode=%04o) mode = %04o, want owner read+write (0600) set", tc.mode, fi.Mode().Perm())
+			}
+			if runtime.GOOS != "windows" {
+				want := tc.wantUnix &^ umask
+				if fi.Mode().Perm() != want {
+					t.Errorf("retry extractVerify(mode=%04o) perm = %04o, want %04o", tc.mode, fi.Mode().Perm(), want)
+				}
+			}
+		})
+	}
+}
+
+func TestExtractVerifyLegacyTypeRegA(t *testing.T) {
+	rawTar := testutil.BuildTar(t, func(t *testing.T, tw *tar.Writer) {
+		body := []byte("legacy script")
+		if err := tw.WriteHeader(&tar.Header{Name: "scripts/verify.sh", Typeflag: tar.TypeReg, Mode: 0555, Size: int64(len(body))}); err != nil {
+			t.Fatalf("WriteHeader() failed: %v", err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatalf("Write() failed: %v", err)
+		}
+	})
+	pkgBytes := gzipBytes(t, testutil.PatchFirstTarTypeflag(t, rawTar, tar.TypeRegA))
+
+	dir := filepath.Join(t.TempDir(), "verify")
+	if err := extractVerify(bytes.NewReader(pkgBytes), "scripts/verify.sh", dir); err != nil {
+		t.Fatalf("extractVerify(TypeRegA) error = %v", err)
+	}
+	extracted := filepath.Join(dir, "scripts", "verify.sh")
+	got, err := os.ReadFile(extracted)
+	if err != nil || string(got) != "legacy script" {
+		t.Errorf("extracted scripts/verify.sh = %q, %v; want %q, nil", got, err, "legacy script")
+	}
+}
+
+func TestExtractVerifyRefusesExistingSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "outside.txt")
+	if err := os.WriteFile(target, []byte("untouched"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", target, err)
+	}
+	extractDir := filepath.Join(dir, "pkg")
+	if err := os.MkdirAll(extractDir, 0755); err != nil {
+		t.Fatalf("os.MkdirAll(%q) failed: %v", extractDir, err)
+	}
+	link := filepath.Join(extractDir, "verify.sh")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("os.Symlink unsupported: %v", err)
+	}
+	pkgBytes := gzipBytes(t, testutil.BuildTar(t, func(t *testing.T, tw *tar.Writer) {
+		body := []byte("overwritten")
+		if err := tw.WriteHeader(&tar.Header{Name: "verify.sh", Typeflag: tar.TypeReg, Mode: 0755, Size: int64(len(body))}); err != nil {
+			t.Fatalf("WriteHeader() failed: %v", err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatalf("Write() failed: %v", err)
+		}
+	}))
+
+	err := extractVerify(bytes.NewReader(pkgBytes), "verify.sh", extractDir)
+	if !errors.Is(err, download.ErrNonRegularFile) {
+		t.Fatalf("extractVerify() over symlink = %v, want %v", err, download.ErrNonRegularFile)
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "untouched" {
+		t.Errorf("symlink target = %q, %v; want %q, nil", got, err, "untouched")
+	}
+}
+
+func TestExtractVerifyRejectsNonRegular(t *testing.T) {
+	tests := []struct {
+		name      string
+		hdr       tar.Header
+		patchFlag byte
+	}{
+		{
+			name: "symlink",
+			hdr:  tar.Header{Name: "verify.sh", Typeflag: tar.TypeSymlink, Linkname: "/bin/sh", Mode: 0777},
+		},
+		{
+			name: "hardlink",
+			hdr:  tar.Header{Name: "verify.sh", Typeflag: tar.TypeLink, Linkname: "other.sh", Mode: 0755},
+		},
+		{
+			name: "fifo",
+			hdr:  tar.Header{Name: "verify.sh", Typeflag: tar.TypeFifo, Mode: 0644},
+		},
+		{
+			name: "directory",
+			hdr:  tar.Header{Name: "verify.sh", Typeflag: tar.TypeDir, Mode: 0755},
+		},
+		{
+			name: "char_device",
+			hdr:  tar.Header{Name: "verify.sh", Typeflag: tar.TypeChar, Mode: 0600, Devmajor: 1, Devminor: 3},
+		},
+		{
+			name: "block_device",
+			hdr:  tar.Header{Name: "verify.sh", Typeflag: tar.TypeBlock, Mode: 0600, Devmajor: 8, Devminor: 0},
+		},
+		{
+			name:      "unknown_typeflag",
+			hdr:       tar.Header{Name: "verify.sh", Typeflag: tar.TypeReg, Mode: 0755, Size: 0},
+			patchFlag: 'Z',
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rawBytes := testutil.BuildTar(t, func(t *testing.T, tw *tar.Writer) {
+				hdr := tc.hdr
+				if err := tw.WriteHeader(&hdr); err != nil {
+					t.Fatalf("WriteHeader(%s) failed: %v", tc.name, err)
+				}
+			})
+			if tc.patchFlag != 0 {
+				rawBytes = testutil.PatchFirstTarTypeflag(t, rawBytes, tc.patchFlag)
+			}
+			pkgBytes := gzipBytes(t, rawBytes)
+
+			dir := filepath.Join(t.TempDir(), "verify")
+			err := extractVerify(bytes.NewReader(pkgBytes), "verify.sh", dir)
+			if !errors.Is(err, errCommandNotRegular) {
+				t.Fatalf("extractVerify(%s) = %v, want %v", tc.name, err, errCommandNotRegular)
+			}
+			if _, statErr := os.Lstat(filepath.Join(dir, "verify.sh")); !os.IsNotExist(statErr) {
+				t.Errorf("extractVerify(%s) created verify.sh (Lstat err = %v)", tc.name, statErr)
+			}
+		})
+	}
+}
+
+func TestExtractVerifyFromMissingPath(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.goo")
+	if err := extractVerifyFromPath(missing, "verify.sh", t.TempDir()); !os.IsNotExist(err) {
+		t.Errorf("extractVerifyFromPath(%q) = %v, want IsNotExist error", missing, err)
+	}
+}
+
+func TestExtractVerifyInvalidArchive(t *testing.T) {
+	if err := extractVerify(strings.NewReader("not compressed"), "verify.sh", t.TempDir()); err == nil {
+		t.Error("extractVerify(uncompressed) = nil, want error")
+	}
+	if err := extractVerify(bytes.NewReader(gzipBytes(t, []byte("truncated tar"))), "verify.sh", t.TempDir()); err == nil {
+		t.Error("extractVerify(truncated tar) = nil, want error")
+	}
+}
+
+func TestExtractVerifyRefusesRootPath(t *testing.T) {
+	pkgBytes := gzipBytes(t, testutil.BuildTar(t, func(t *testing.T, tw *tar.Writer) {
+		body := []byte("payload")
+		if err := tw.WriteHeader(&tar.Header{Name: ".", Typeflag: tar.TypeReg, Mode: 0755, Size: int64(len(body))}); err != nil {
+			t.Fatalf("WriteHeader(.) failed: %v", err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatalf("Write(.) failed: %v", err)
+		}
+	}))
+	tests := []struct {
+		name       string
+		verifyPath string
+	}{
+		{name: "dot", verifyPath: "."},
+		{name: "dot_slash", verifyPath: "./"},
+		{name: "nested_dotdot", verifyPath: "sub/.."},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "extract-root")
+			if err := extractVerify(bytes.NewReader(pkgBytes), tc.verifyPath, dir); !errors.Is(err, download.ErrNonRegularFile) {
+				t.Fatalf("extractVerify(%q) = %v, want %v", tc.verifyPath, err, download.ErrNonRegularFile)
+			}
+			if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+				t.Errorf("extractVerify(%q) created %q on disk (Lstat err = %v)", tc.verifyPath, dir, err)
+			}
+		})
+	}
+}
+
+func TestCommandRedownloadChecksumMismatch(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skipf("goolib.Exec does not support %s", runtime.GOOS)
+	}
+	t.Parallel()
+
+	marker := filepath.Join(t.TempDir(), "executed")
+	scriptName := "verify.sh"
+	tamperedScript := fmt.Sprintf("#!/bin/sh\necho ran > %q\nexit 0\n", marker)
+	if runtime.GOOS == "windows" {
+		scriptName = "verify.cmd"
+		tamperedScript = fmt.Sprintf("@echo ran > %q\r\n@exit /b 0\r\n", marker)
+	}
+
+	var tamperedPkg bytes.Buffer
+	testutil.WritePackage(t, &tamperedPkg, goolib.CompressionGzip, []testutil.File{
+		{Name: scriptName, Mode: 0755, Body: []byte(tamperedScript)},
+	})
+	var expectedPkg bytes.Buffer
+	testutil.WritePackage(t, &expectedPkg, goolib.CompressionGzip, []testutil.File{
+		{Name: scriptName, Mode: 0755, Body: []byte("trusted payload")},
+	})
+
+	srv, gets := testutil.ServeBytes(t, tamperedPkg.Bytes())
+	downloader := newTestDownloader(t)
+
+	localPath := filepath.Join(t.TempDir(), "foo.noarch.1.0.0@1.goo")
+	ps := newTestPackageState(
+		localPath,
+		srv.URL+"/foo.noarch.1.0.0@1.goo",
+		goolib.Checksum(bytes.NewReader(expectedPkg.Bytes())),
+		scriptName,
+	)
+
+	ok, err := Command(t.Context(), ps, downloader)
+	if ok || err == nil {
+		t.Fatalf("Command() with checksum mismatch = (%t, %v), want (false, non-nil error)", ok, err)
+	}
+	if download.IsPermanent(err) {
+		t.Errorf("Command() download.IsPermanent(%v) = true, want false for retryable checksum mismatch", err)
+	}
+	if got := gets.Load(); got != 3 {
+		t.Errorf("Command() GET attempts = %d, want 3", got)
+	}
+	if _, statErr := os.Stat(localPath); !os.IsNotExist(statErr) {
+		t.Errorf("corrupt local package %q still exists (stat err = %v)", localPath, statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(download.ExtractDir(localPath), scriptName)); !os.IsNotExist(statErr) {
+		t.Errorf("tampered verify script was extracted (stat err = %v)", statErr)
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Errorf("tampered verify script executed and wrote %q (stat err = %v)", marker, statErr)
+	}
+}
+
+func TestCommandRedownloadMissingMetadata(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skipf("goolib.Exec does not support %s", runtime.GOOS)
+	}
+	scriptName, _ := verifyScriptForOS()
+	downloader := newTestDownloader(t)
+
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	tests := []struct {
+		name        string
+		downloadURL string
+		checksum    string
+		wantErr     error
+	}{
+		{
+			name:        "empty_checksum_missing_cache",
+			downloadURL: srv.URL + "/foo.noarch.1.0.0@1.goo",
+			checksum:    "",
+			wantErr:     errMissingChecksum,
+		},
+		{
+			name:        "empty_download_url",
+			downloadURL: "",
+			checksum:    "deadbeef",
+			wantErr:     errMissingDownloadURL,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			requests.Store(0)
+			ps := newTestPackageState(
+				filepath.Join(t.TempDir(), "foo.noarch.1.0.0@1.goo"),
+				tc.downloadURL,
+				tc.checksum,
+				scriptName,
+			)
+			ok, err := Command(t.Context(), ps, downloader)
+			if ok || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Command(%s) = (%t, %v), want (false, %v)", tc.name, ok, err, tc.wantErr)
+			}
+			if got := requests.Load(); got != 0 {
+				t.Errorf("Command(%s) HTTP requests = %d, want 0", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestCommandLocalInstallEmptyChecksum(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skipf("goolib.Exec does not support %s", runtime.GOOS)
+	}
+	scriptName, scriptBody := verifyScriptForOS()
+	var pkg bytes.Buffer
+	testutil.WritePackage(t, &pkg, goolib.CompressionGzip, []testutil.File{
+		{Name: scriptName, Mode: 0755, Body: []byte(scriptBody)},
+	})
+	localPath := filepath.Join(t.TempDir(), "foo.noarch.1.0.0@1.goo")
+	if err := os.WriteFile(localPath, pkg.Bytes(), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", localPath, err)
+	}
+	ps := newTestPackageState(localPath, "", "", scriptName)
+	ok, err := Command(t.Context(), ps, nil)
+	if !ok || err != nil {
+		t.Fatalf("Command() on local install = (%t, %v), want (true, nil)", ok, err)
+	}
+}
+
+func TestCommandCacheParentBlockedByFile(t *testing.T) {
+	downloader := newTestDownloader(t)
+	blocker := filepath.Join(t.TempDir(), "notadir")
+	if err := os.WriteFile(blocker, []byte("x"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", blocker, err)
+	}
+	ps := newTestPackageState(
+		filepath.Join(blocker, "nested", "foo.noarch.1.0.0@1.goo"),
+		"http://127.0.0.1:1/foo.goo",
+		"deadbeef",
+		"verify.sh",
+	)
+	if ok, err := Command(t.Context(), ps, downloader); ok || err == nil {
+		t.Errorf("Command() with blocked cache parent = (%t, %v), want (false, error)", ok, err)
+	}
+}
+
+func TestCommandUnreadableCachedFile(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs non-root Unix permission enforcement")
+	}
+	downloader := newTestDownloader(t)
+	localPath := filepath.Join(t.TempDir(), "foo.noarch.1.0.0@1.goo")
+	if err := os.WriteFile(localPath, []byte("locked"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", localPath, err)
+	}
+	t.Cleanup(func() { os.Chmod(localPath, 0644) })
+	if err := os.Chmod(localPath, 0000); err != nil {
+		t.Fatalf("os.Chmod(%q, 0000) failed: %v", localPath, err)
+	}
+	ps := newTestPackageState(localPath, "http://127.0.0.1:1/foo.goo", "deadbeef", "verify.sh")
+	if ok, err := Command(t.Context(), ps, downloader); ok || !errors.Is(err, os.ErrPermission) {
+		t.Errorf("Command() on 0000 cached file = (%t, %v), want (false, %v)", ok, err, os.ErrPermission)
+	}
+}
+
+func TestCommandUnwritableCacheParent(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs non-root Unix permission enforcement")
+	}
+	downloader := newTestDownloader(t)
+	parent := filepath.Join(t.TempDir(), "ro")
+	if err := os.Mkdir(parent, 0755); err != nil {
+		t.Fatalf("os.Mkdir(%q) failed: %v", parent, err)
+	}
+	t.Cleanup(func() { os.Chmod(parent, 0755) })
+	if err := os.Chmod(parent, 0555); err != nil {
+		t.Fatalf("os.Chmod(%q, 0555) failed: %v", parent, err)
+	}
+	ps := newTestPackageState(
+		filepath.Join(parent, "sub", "foo.noarch.1.0.0@1.goo"),
+		"http://127.0.0.1:1/foo.goo",
+		"deadbeef",
+		"verify.sh",
+	)
+	if ok, err := Command(t.Context(), ps, downloader); ok || !errors.Is(err, os.ErrPermission) {
+		t.Errorf("Command() with 0555 cache parent = (%t, %v), want (false, %v)", ok, err, os.ErrPermission)
+	}
+}
+
+func TestCommandCreatesMissingCacheDir(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skipf("goolib.Exec does not support %s", runtime.GOOS)
+	}
+	scriptName, scriptBody := verifyScriptForOS()
+	var pkg bytes.Buffer
+	testutil.WritePackage(t, &pkg, goolib.CompressionGzip, []testutil.File{
+		{Name: scriptName, Mode: 0755, Body: []byte(scriptBody)},
+	})
+	srv, gets := testutil.ServeBytes(t, pkg.Bytes())
+	downloader := newTestDownloader(t)
+
+	localPath := filepath.Join(t.TempDir(), "nested", "cache", "foo.noarch.1.0.0@1.goo")
+	ps := newTestPackageState(
+		localPath,
+		srv.URL+"/foo.noarch.1.0.0@1.goo",
+		goolib.Checksum(bytes.NewReader(pkg.Bytes())),
+		scriptName,
+	)
+
+	ok, err := Command(t.Context(), ps, downloader)
+	if !ok || err != nil {
+		t.Fatalf("Command() with missing cache parent dir = (%t, %v), want (true, nil)", ok, err)
+	}
+	if got := gets.Load(); got != 1 {
+		t.Errorf("GET requests = %d, want 1", got)
+	}
+	if _, err := os.Stat(localPath); err != nil {
+		t.Errorf("cached package %q not saved: %v", localPath, err)
+	}
+}
+
+func TestCommandRetryFromFullPackageSingleDownload(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skipf("goolib.Exec does not support %s", runtime.GOOS)
+	}
+	scriptName := "verify.sh"
+	scriptBody := "#!/bin/sh\n[ -f \"$(dirname \"$0\")/helper.txt\" ]\n"
+	if runtime.GOOS == "windows" {
+		scriptName = "verify.cmd"
+		scriptBody = "@if exist \"%~dp0helper.txt\" (exit /b 0) else (exit /b 1)\r\n"
+	}
+
+	// Store verify script with read-only 0555 mode in the tar archive so full
+	// extraction must cleanly overwrite the previously extracted script.
+	var pkg bytes.Buffer
+	testutil.WritePackage(t, &pkg, goolib.CompressionGzip, []testutil.File{
+		{Name: scriptName, Mode: 0555, Body: []byte(scriptBody)},
+		{Name: "helper.txt", Mode: 0444, Body: []byte("helper")},
+	})
+	srv, gets := testutil.ServeBytes(t, pkg.Bytes())
+	downloader := newTestDownloader(t)
+
+	tempDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("filepath.EvalSymlinks() failed: %v", err)
+	}
+	localPath := filepath.Join(tempDir, "foo.noarch.1.0.0@1.goo")
+	ps := newTestPackageState(
+		localPath,
+		srv.URL+"/foo.noarch.1.0.0@1.goo",
+		goolib.Checksum(bytes.NewReader(pkg.Bytes())),
+		scriptName,
+	)
+
+	ok, err := Command(t.Context(), ps, downloader)
+	if !ok || err != nil {
+		t.Fatalf("Command() with retryFromFullPackage = (%t, %v), want (true, nil)", ok, err)
+	}
+	if got := gets.Load(); got != 1 {
+		t.Errorf("GET requests across retryFromFullPackage = %d, want 1", got)
+	}
+	if n, supported := openHandles(localPath); supported && n != 0 {
+		t.Errorf("open handles to %q after Command = %d, want 0", localPath, n)
+	}
+	if err := os.Remove(localPath); err != nil {
+		t.Errorf("os.Remove(%q) after Command failed: %v", localPath, err)
+	}
+}
+
+func TestCommandReleasesHandlesOnExtractError(t *testing.T) {
+	var pkg bytes.Buffer
+	testutil.WritePackage(t, &pkg, goolib.CompressionGzip, []testutil.File{
+		{Name: "other.txt", Mode: 0644, Body: []byte("no verify script")},
+	})
+	downloader := newTestDownloader(t)
+
+	tests := []struct {
+		name     string
+		preCache bool
+	}{
+		{name: "cached_package", preCache: true},
+		{name: "redownloaded_package", preCache: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := testutil.ServeBytes(t, pkg.Bytes())
+			tempDir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatalf("filepath.EvalSymlinks() failed: %v", err)
+			}
+			localPath := filepath.Join(tempDir, "foo.noarch.1.0.0@1.goo")
+			if tc.preCache {
+				if err := os.WriteFile(localPath, pkg.Bytes(), 0644); err != nil {
+					t.Fatalf("os.WriteFile(%q) failed: %v", localPath, err)
+				}
+			}
+			ps := newTestPackageState(
+				localPath,
+				srv.URL+"/foo.noarch.1.0.0@1.goo",
+				goolib.Checksum(bytes.NewReader(pkg.Bytes())),
+				"missing.sh",
+			)
+			ok, err := Command(t.Context(), ps, downloader)
+			if ok || err == nil {
+				t.Fatalf("Command() with missing verify script = (%t, %v), want (false, error)", ok, err)
+			}
+			if n, supported := openHandles(localPath); supported && n != 0 {
+				t.Errorf("open handles to %q after extract error = %d, want 0", localPath, n)
+			}
+			if err := os.Remove(localPath); err != nil {
+				t.Errorf("os.Remove(%q) after extract error failed: %v", localPath, err)
+			}
+		})
+	}
+}
+
+func TestCommandRedownloadHTTPStatusErrors(t *testing.T) {
+	t.Parallel()
+	downloader := newTestDownloader(t)
+
+	tests := []struct {
+		name     string
+		status   int
+		wantAuth bool
+	}{
+		{name: "permanent_404", status: http.StatusNotFound, wantAuth: false},
+		{name: "auth_401", status: http.StatusUnauthorized, wantAuth: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var gets atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					gets.Add(1)
+				}
+				w.WriteHeader(tc.status)
+			}))
+			t.Cleanup(srv.Close)
+
+			ps := newTestPackageState(
+				filepath.Join(t.TempDir(), "foo.noarch.1.0.0@1.goo"),
+				srv.URL+"/foo.noarch.1.0.0@1.goo",
+				"deadbeef",
+				"verify.sh",
+			)
+			_, err := Command(t.Context(), ps, downloader)
+			if !download.IsPermanent(err) {
+				t.Errorf("Command(status=%d) download.IsPermanent(%v) = false, want true", tc.status, err)
+			}
+			if got := download.IsAuthFailure(err); got != tc.wantAuth {
+				t.Errorf("Command(status=%d) download.IsAuthFailure(%v) = %t, want %t", tc.status, err, got, tc.wantAuth)
+			}
+			if got := gets.Load(); got != 1 {
+				t.Errorf("Command(status=%d) GET requests = %d, want 1", tc.status, got)
+			}
+		})
+	}
+}
+
+func TestCommandRedownloadCanceledContext(t *testing.T) {
+	t.Parallel()
+	downloader := newTestDownloader(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	ps := newTestPackageState(
+		filepath.Join(t.TempDir(), "foo.noarch.1.0.0@1.goo"),
+		srv.URL+"/foo.noarch.1.0.0@1.goo",
+		"deadbeef",
+		"verify.sh",
+	)
+	if _, err := Command(ctx, ps, downloader); !errors.Is(err, context.Canceled) {
+		t.Errorf("Command(canceled) error = %v, want %v", err, context.Canceled)
+	}
+}
+
+func TestCommandRedownloadStalledDownload(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", "100")
+			return
+		}
+		w.Header().Set("Content-Length", "100")
+		w.Write([]byte("part"))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+
+	stallDL := &client.Downloader{
+		HTTPClient:   &http.Client{},
+		StallTimeout: 50 * time.Millisecond,
+	}
+	ps := newTestPackageState(
+		filepath.Join(t.TempDir(), "foo.noarch.1.0.0@1.goo"),
+		srv.URL+"/foo.noarch.1.0.0@1.goo",
+		"deadbeef",
+		"verify.sh",
+	)
+	if _, err := Command(t.Context(), ps, stallDL); !errors.Is(err, client.ErrStalled) {
+		t.Errorf("Command(stalled) error = %v, want %v", err, client.ErrStalled)
+	}
+}
+
+func TestCommandSmallCorruptCacheRangeResume(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skipf("goolib.Exec does not support %s", runtime.GOOS)
+	}
+	t.Parallel()
+
+	scriptName, scriptBody := verifyScriptForOS()
+	var pkg bytes.Buffer
+	testutil.WritePackage(t, &pkg, goolib.CompressionGzip, []testutil.File{
+		{Name: scriptName, Mode: 0755, Body: []byte(scriptBody)},
+	})
+	payload := pkg.Bytes()
+
+	var gets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Accept-Ranges", "bytes")
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			return
+		}
+		gets.Add(1)
+		if rng := r.Header.Get("Range"); rng != "" {
+			start, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(rng, "bytes="), "-"))
+			if err == nil && start < len(payload) {
+				part := payload[start:]
+				w.Header().Set("Content-Length", strconv.Itoa(len(part)))
+				w.WriteHeader(http.StatusPartialContent)
+				w.Write(part)
+				return
+			}
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.Write(payload)
+	}))
+	t.Cleanup(srv.Close)
+
+	downloader := newTestDownloader(t)
+
+	// A small corrupt cached file triggers a Range-resume checksum mismatch on
+	// attempt 1, which deletes the corrupt file and succeeds on attempt 2.
+	localPath := filepath.Join(t.TempDir(), "foo.noarch.1.0.0@1.goo")
+	if err := os.WriteFile(localPath, []byte("corrupt"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", localPath, err)
+	}
+	ps := newTestPackageState(
+		localPath,
+		srv.URL+"/foo.noarch.1.0.0@1.goo",
+		goolib.Checksum(bytes.NewReader(payload)),
+		scriptName,
+	)
+
+	ok, err := Command(t.Context(), ps, downloader)
+	if !ok || err != nil {
+		t.Fatalf("Command() recovering from small corrupt cache = (%t, %v), want (true, nil)", ok, err)
+	}
+	if got := gets.Load(); got != 2 {
+		t.Errorf("GET requests for small corrupt cache against range server = %d, want 2", got)
+	}
+	if got, err := os.ReadFile(localPath); err != nil || !bytes.Equal(got, payload) {
+		t.Errorf("recovered cache file len = %d (err = %v), want %d matching payload", len(got), err, len(payload))
 	}
 }
