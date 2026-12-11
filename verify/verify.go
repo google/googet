@@ -22,7 +22,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/google/googet/v3/client"
 	"github.com/google/googet/v3/download"
@@ -32,47 +31,11 @@ import (
 	"github.com/google/logger"
 )
 
-const (
-	httpOK = 200
+var (
+	errCommandNotRegular  = errors.New("verify command is not a regular file")
+	errMissingDownloadURL = errors.New("DownloadURL not saved")
+	errMissingChecksum    = errors.New("checksum not saved")
 )
-
-func extractVerify(r io.Reader, verify, dir string) error {
-	path, err := goolib.JoinWithin(dir, verify)
-	if err != nil {
-		return fmt.Errorf("invalid verify command: %v", err)
-	}
-	zr, err := goolib.NewPackageReader(r)
-	if err != nil {
-		return err
-	}
-	defer zr.Close()
-	tr := tar.NewReader(zr)
-	for {
-		header, err := tr.Next()
-		if err == io.EOF {
-			return fmt.Errorf("verify command %q not found in package", verify)
-		}
-		if err != nil {
-			return err
-		}
-		if filepath.Clean(header.Name) != filepath.Clean(verify) {
-			continue
-		}
-
-		if err := oswrap.MkdirAll(filepath.Dir(path), 0755); err != nil {
-			return err
-		}
-		f, err := oswrap.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, os.FileMode(header.Mode))
-		if err != nil {
-			return err
-		}
-		if _, err := io.Copy(f, tr); err != nil {
-			f.Close()
-			return err
-		}
-		return f.Close()
-	}
-}
 
 // Files compares the checksum of all files that got installed from the package,
 // returning true if all files match.
@@ -124,66 +87,22 @@ func Command(ctx context.Context, ps client.PackageState, downloader *client.Dow
 	pkg := fmt.Sprintf("%s.%s.%s", ps.PackageSpec.Name, ps.PackageSpec.Arch, ps.PackageSpec.Version)
 	logger.Infof("Running verification command for %s", pkg)
 	fmt.Printf("Running verification command for %s...\n", pkg)
-	f, err := os.Open(ps.LocalPath)
-	if err != nil && !os.IsNotExist(err) {
+
+	if err := ensureVerifiedPackage(ctx, ps, pkg, downloader); err != nil {
 		return false, err
-	}
-	if err == nil {
-		// f is also closed explicitly before re-extraction so Windows does not
-		// keep the package locked; this covers the early returns.
-		defer f.Close()
-	}
-	var rd bool
-	if os.IsNotExist(err) {
-		logger.Infof("Local package does not exist for %s, pulling from repo...", pkg)
-		rd = true
-	}
-	// Force redownload if checksum does not match.
-	// If checksum is empty this was a local install so ignore.
-	if !rd && ps.Checksum != "" && goolib.Checksum(f) != ps.Checksum {
-		logger.Info("Local package checksum does not match, pulling from repo...")
-		rd = true
-	}
-	// goolib.Checksum may already have read f; extraction needs it at offset 0.
-	if !rd {
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return false, err
-		}
 	}
 
-	dir := strings.TrimSuffix(ps.LocalPath, filepath.Ext(ps.LocalPath))
-	var r io.Reader
-	r = f
-	if rd {
-		if ps.DownloadURL == "" {
-			return false, fmt.Errorf("can not pull package %s from repo, DownloadURL not saved", pkg)
-		}
-		resp, err := downloader.Get(ctx, ps.DownloadURL)
-		if err != nil {
-			return false, err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != httpOK {
-			return false, fmt.Errorf("Invalid return code from server, got: %d, want: %d", resp.StatusCode, httpOK)
-		}
-		r = resp.Body
-	}
-	if err := extractVerify(r, ps.PackageSpec.Verify.Path, dir); err != nil {
+	dir := download.ExtractDir(ps.LocalPath)
+	if err := extractVerifyFromPath(ps.LocalPath, ps.PackageSpec.Verify.Path, dir); err != nil {
 		return false, err
 	}
-	f.Close()
 
 	// Try running just the extracted verify command, and run it again from the
 	// full package if that is worth it.
-	err = system.Verify(dir, ps.PackageSpec)
+	err := system.Verify(dir, ps.PackageSpec)
 	if retryFromFullPackage(err) {
 		if goolib.Interrupted() != nil {
 			return false, goolib.ErrInterrupted
-		}
-		if rd {
-			if err := download.Package(ctx, ps.DownloadURL, ps.LocalPath, ps.Checksum, downloader); err != nil {
-				return false, fmt.Errorf("error redownloading package: %v", err)
-			}
 		}
 		dir, err = download.ExtractPkg(ps.LocalPath)
 		if err != nil {
@@ -200,6 +119,96 @@ func Command(ctx context.Context, ps client.PackageState, downloader *client.Dow
 		return false, nil
 	}
 	return true, nil
+}
+
+// ensureVerifiedPackage verifies the cached package at ps.LocalPath or
+// redownloads it with checksum verification via download.Package.
+func ensureVerifiedPackage(ctx context.Context, ps client.PackageState, pkg string, downloader *client.Downloader) error {
+	cached, err := cachedPackageMatches(ps, pkg)
+	if err != nil {
+		return err
+	}
+	if cached {
+		return nil
+	}
+	if ps.DownloadURL == "" {
+		return fmt.Errorf("can not pull package %s from repo: %w", pkg, errMissingDownloadURL)
+	}
+	if ps.Checksum == "" {
+		return fmt.Errorf("can not pull package %s from repo: %w", pkg, errMissingChecksum)
+	}
+	if err := oswrap.MkdirAll(filepath.Dir(ps.LocalPath), 0755); err != nil {
+		return err
+	}
+	if err := download.Package(ctx, ps.DownloadURL, ps.LocalPath, ps.Checksum, downloader); err != nil {
+		return fmt.Errorf("redownloading package: %w", err)
+	}
+	return nil
+}
+
+// cachedPackageMatches reports whether ps.LocalPath exists on disk and matches
+// ps.Checksum (or has no saved checksum from a local install). The file handle
+// is closed before returning so Windows never keeps ps.LocalPath locked.
+func cachedPackageMatches(ps client.PackageState, pkg string) (bool, error) {
+	f, err := oswrap.Open(ps.LocalPath)
+	if os.IsNotExist(err) {
+		logger.Infof("Local package does not exist for %s, pulling from repo...", pkg)
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	// Force redownload if checksum does not match. If checksum is empty, this
+	// was a local install so ignore.
+	if ps.Checksum != "" && goolib.Checksum(f) != ps.Checksum {
+		logger.Info("Local package checksum does not match, pulling from repo...")
+		return false, nil
+	}
+	return true, nil
+}
+
+// extractVerifyFromPath opens localPath, extracts verifyPath into dir, and
+// closes the archive handle before returning.
+func extractVerifyFromPath(localPath, verifyPath, dir string) error {
+	f, err := oswrap.Open(localPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return extractVerify(f, verifyPath, dir)
+}
+
+func extractVerify(r io.Reader, verify, dir string) error {
+	path, err := goolib.JoinWithin(dir, verify)
+	if err != nil {
+		return fmt.Errorf("invalid verify command: %v", err)
+	}
+	if path == filepath.Clean(dir) {
+		return fmt.Errorf("invalid verify command %q: %w", verify, download.ErrNonRegularFile)
+	}
+	zr, err := goolib.NewPackageReader(r)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+	tr := tar.NewReader(zr)
+	for {
+		header, err := tr.Next()
+		if err == io.EOF {
+			return fmt.Errorf("verify command %q not found in package", verify)
+		}
+		if err != nil {
+			return err
+		}
+		if filepath.Clean(header.Name) != filepath.Clean(verify) {
+			continue
+		}
+		if header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeRegA {
+			return fmt.Errorf("%w: %q (type %q)", errCommandNotRegular, verify, header.Typeflag)
+		}
+		return download.ExtractRegularFile(path, header.FileInfo().Mode(), tr)
+	}
 }
 
 // retryFromFullPackage reports whether a verify command that failed with err

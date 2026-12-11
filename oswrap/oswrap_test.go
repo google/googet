@@ -912,3 +912,48 @@ func TestIsTransientShareErrorUnix(t *testing.T) {
 		}
 	}
 }
+
+func TestChmodUnix(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("see TestChmodWindows")
+	}
+	tests := []struct {
+		name    string
+		initial os.FileMode
+		want    os.FileMode
+	}{
+		{name: "readonly_0444_to_0644", initial: 0444, want: 0644},
+		{name: "readonly_0555_to_0755", initial: 0555, want: 0755},
+		{name: "writable_0644_to_0444", initial: 0644, want: 0444},
+		{name: "zero_0000_to_0600", initial: 0000, want: 0600},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "file")
+			if err := os.WriteFile(path, []byte("data"), 0644); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", path, err)
+			}
+			t.Cleanup(func() { os.Chmod(path, 0644) })
+			if err := os.Chmod(path, tc.initial); err != nil {
+				t.Fatalf("os.Chmod(%q, %04o) setup failed: %v", path, tc.initial, err)
+			}
+			if err := Chmod(path, tc.want); err != nil {
+				t.Fatalf("Chmod(%q, %04o) failed: %v", path, tc.want, err)
+			}
+			fi, err := os.Stat(path)
+			if err != nil {
+				t.Fatalf("os.Stat(%q) failed: %v", path, err)
+			}
+			if got := fi.Mode().Perm(); got != tc.want {
+				t.Errorf("Chmod(%q, %04o) left mode %04o, want %04o", path, tc.want, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestChmodMissingFile(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing")
+	if err := Chmod(missing, 0644); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Chmod(%q, 0644) = %v, want %v", missing, err, fs.ErrNotExist)
+	}
+}

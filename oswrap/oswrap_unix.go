@@ -56,6 +56,11 @@ func OpenFile(name string, flag int, perm os.FileMode) (*os.File, error) {
 	return os.OpenFile(name, flag, perm)
 }
 
+// Chmod calls os.Chmod.
+func Chmod(name string, mode os.FileMode) error {
+	return os.Chmod(name, mode)
+}
+
 // OpenShared calls os.Open. On Windows it also shares delete access, so an
 // open reader never stops an elevated writer from renaming or deleting the
 // file; Unix places no such restriction on renames or deletes.

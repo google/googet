@@ -27,6 +27,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1277,8 +1278,8 @@ func TestPackageGCSRefusesNonRegular(t *testing.T) {
 		retries.Store(0)
 		testLog.take()
 		err := Package(context.Background(), "gs://bkt/pkg.goo", dst, chksum, stallDownloader(time.Second))
-		if !errors.Is(err, errNotRegularFile) {
-			t.Errorf("Package(gs://bkt/pkg.goo) = %v, want an error matching errNotRegularFile", err)
+		if !errors.Is(err, ErrNonRegularFile) {
+			t.Errorf("Package(gs://bkt/pkg.goo) = %v, want an error matching ErrNonRegularFile", err)
 		}
 		if n := requests.Load(); n != 0 {
 			t.Errorf("Package made %d GCS requests, want 0", n)
@@ -1342,8 +1343,8 @@ func TestRemoveFile(t *testing.T) {
 	if err := removeFile(filepath.Join(dir, "missing")); err != nil {
 		t.Errorf("removeFile(missing) = %v, want nil", err)
 	}
-	if err := removeFile(dir); !errors.Is(err, errNotRegularFile) {
-		t.Errorf("removeFile(directory) = %v, want an error matching errNotRegularFile", err)
+	if err := removeFile(dir); !errors.Is(err, ErrNonRegularFile) {
+		t.Errorf("removeFile(directory) = %v, want an error matching ErrNonRegularFile", err)
 	}
 	if _, err := os.Stat(dir); err != nil {
 		t.Errorf("removeFile(directory) removed it: %v", err)
@@ -1364,5 +1365,758 @@ func TestExtractDir(t *testing.T) {
 		if got := ExtractDir(tc.src); got != tc.want {
 			t.Errorf("ExtractDir(%q) = %q, want %q", tc.src, got, tc.want)
 		}
+	}
+}
+
+// writeTarPkg writes rawTar compressed with format to test.pkg in a fresh
+// temporary directory and returns its path.
+func writeTarPkg(t *testing.T, format string, rawTar []byte) string {
+	t.Helper()
+	src := filepath.Join(t.TempDir(), "test.pkg")
+	f, err := oswrap.Create(src)
+	if err != nil {
+		t.Fatalf("oswrap.Create(%q) failed: %v", src, err)
+	}
+	cw, err := goolib.NewPackageWriter(f, format)
+	if err != nil {
+		f.Close()
+		t.Fatalf("goolib.NewPackageWriter(%s) failed: %v", format, err)
+	}
+	if _, err := cw.Write(rawTar); err != nil {
+		cw.Close()
+		f.Close()
+		t.Fatalf("writing compressed tar failed: %v", err)
+	}
+	if err := errors.Join(cw.Close(), f.Close()); err != nil {
+		t.Fatalf("closing package %q failed: %v", src, err)
+	}
+	return src
+}
+
+func TestExtractRegularFileModeNormalization(t *testing.T) {
+	umask := testutil.Umask(t)
+	tests := []struct {
+		name     string
+		mode     os.FileMode
+		wantUnix os.FileMode
+	}{
+		{name: "mode_0555", mode: 0555, wantUnix: 0755},
+		{name: "mode_0444", mode: 0444, wantUnix: 0644},
+		{name: "mode_0000", mode: 0000, wantUnix: 0600},
+		{name: "mode_0111", mode: 0111, wantUnix: 0711},
+		{name: "mode_0750", mode: 0750, wantUnix: 0750},
+		{name: "setuid_0555_stripped", mode: os.ModeSetuid | 0555, wantUnix: 0755},
+		{name: "setgid_0444_stripped", mode: os.ModeSetgid | 0444, wantUnix: 0644},
+		{name: "sticky_0555_stripped", mode: os.ModeSticky | 0555, wantUnix: 0755},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "sub", "file.bin")
+			const wantBody = "extracted payload"
+			if err := ExtractRegularFile(path, tc.mode, strings.NewReader(wantBody)); err != nil {
+				t.Fatalf("ExtractRegularFile(%q, %v) error = %v", path, tc.mode, err)
+			}
+			gotBody, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("os.ReadFile(%q) failed: %v", path, err)
+			}
+			if string(gotBody) != wantBody {
+				t.Errorf("ExtractRegularFile(%q, %v) body = %q, want %q", path, tc.mode, gotBody, wantBody)
+			}
+			fi, err := os.Lstat(path)
+			if err != nil {
+				t.Fatalf("os.Lstat(%q) failed: %v", path, err)
+			}
+			if fi.Mode().Perm()&0600 != 0600 {
+				t.Errorf("ExtractRegularFile(%q, %v) mode = %04o, want owner read+write (0600) set", path, tc.mode, fi.Mode().Perm())
+			}
+			if runtime.GOOS != "windows" {
+				if fi.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+					t.Errorf("ExtractRegularFile(%q, %v) mode = %v, want special bits stripped", path, tc.mode, fi.Mode())
+				}
+				want := tc.wantUnix &^ umask
+				if got := fi.Mode().Perm(); got != want {
+					t.Errorf("ExtractRegularFile(%q, %v) perm = %04o, want %04o", path, tc.mode, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestExtractRegularFileOverReadOnly(t *testing.T) {
+	umask := testutil.Umask(t)
+	tests := []struct {
+		name         string
+		existingMode os.FileMode
+		tarMode      os.FileMode
+		wantUnix     os.FileMode
+	}{
+		{name: "readonly_0444_with_0444", existingMode: 0444, tarMode: 0444, wantUnix: 0644},
+		{name: "readonly_0555_with_0555", existingMode: 0555, tarMode: 0555, wantUnix: 0755},
+		{name: "readonly_0444_with_0555", existingMode: 0444, tarMode: 0555, wantUnix: 0755},
+		{name: "zero_0000_with_0000", existingMode: 0000, tarMode: 0000, wantUnix: 0600},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "script")
+			if err := os.WriteFile(path, []byte("old"), 0644); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", path, err)
+			}
+			t.Cleanup(func() { os.Chmod(path, 0644) })
+			if err := os.Chmod(path, tc.existingMode); err != nil {
+				t.Fatalf("os.Chmod(%q, %04o) setup failed: %v", path, tc.existingMode, err)
+			}
+
+			// Guard against vacuous passes by verifying the file starts
+			// non-writable (and triggers ErrPermission on raw OpenFile for
+			// non-root Unix and Windows).
+			preStat, err := os.Lstat(path)
+			if err != nil {
+				t.Fatalf("pre-extract os.Lstat(%q) failed: %v", path, err)
+			}
+			if preStat.Mode().Perm()&0200 != 0 {
+				t.Fatalf("pre-extract mode = %04o, want write bit cleared", preStat.Mode().Perm())
+			}
+			if runtime.GOOS == "windows" || os.Geteuid() != 0 {
+				if f, openErr := os.OpenFile(path, os.O_RDWR|os.O_TRUNC, 0644); openErr == nil {
+					f.Close()
+					t.Fatalf("raw os.OpenFile(%q, O_RDWR|O_TRUNC) succeeded on read-only file, want ErrPermission", path)
+				} else if !errors.Is(openErr, os.ErrPermission) {
+					t.Fatalf("raw os.OpenFile(%q) error = %v, want ErrPermission", path, openErr)
+				}
+			}
+
+			if err := ExtractRegularFile(path, tc.tarMode, strings.NewReader("updated")); err != nil {
+				t.Fatalf("ExtractRegularFile(%q, %04o) over %04o failed: %v", path, tc.tarMode, tc.existingMode, err)
+			}
+			gotBody, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("os.ReadFile(%q) after extract failed: %v", path, err)
+			}
+			if string(gotBody) != "updated" {
+				t.Errorf("ExtractRegularFile(%q, %04o) over %04o body = %q, want %q", path, tc.tarMode, tc.existingMode, gotBody, "updated")
+			}
+			postStat, err := os.Lstat(path)
+			if err != nil {
+				t.Fatalf("post-extract os.Lstat(%q) failed: %v", path, err)
+			}
+			if postStat.Mode().Perm()&0600 != 0600 {
+				t.Errorf("ExtractRegularFile(%q, %04o) over %04o mode = %04o, want owner read+write (0600) set", path, tc.tarMode, tc.existingMode, postStat.Mode().Perm())
+			}
+			if runtime.GOOS != "windows" {
+				want := tc.wantUnix &^ umask
+				if postStat.Mode().Perm() != want {
+					t.Errorf("ExtractRegularFile(%q, %04o) over %04o perm = %04o, want %04o", path, tc.tarMode, tc.existingMode, postStat.Mode().Perm(), want)
+				}
+			}
+		})
+	}
+}
+
+func TestExtractRegularFileConvergesExistingUnixMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permission and special mode bits do not apply on Windows")
+	}
+	umask := testutil.Umask(t)
+	tests := []struct {
+		name         string
+		existingMode os.FileMode
+		tarMode      os.FileMode
+		wantMode     os.FileMode
+		special      bool
+	}{
+		{name: "writable_0644_to_exec_0755", existingMode: 0644, tarMode: 0555, wantMode: 0755},
+		{name: "writeonly_0200_to_0644", existingMode: 0200, tarMode: 0444, wantMode: 0644},
+		{name: "windows_pkg_0666_honors_umask", existingMode: 0644, tarMode: 0666, wantMode: 0666},
+		{name: "world_writable_0777_honors_umask", existingMode: 0755, tarMode: 0777, wantMode: 0777},
+		{name: "setuid_0755_cleared_to_0644", existingMode: os.ModeSetuid | 0755, tarMode: 0644, wantMode: 0644, special: true},
+		{name: "sticky_0644_cleared_to_0644", existingMode: os.ModeSticky | 0644, tarMode: 0644, wantMode: 0644, special: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "file")
+			if err := os.WriteFile(path, []byte("old"), 0644); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", path, err)
+			}
+			t.Cleanup(func() { os.Chmod(path, 0644) })
+			if err := os.Chmod(path, tc.existingMode); err != nil {
+				if tc.special {
+					t.Skipf("filesystem does not allow chmod %v: %v", tc.existingMode, err)
+				}
+				t.Fatalf("os.Chmod(%q, %v) setup failed: %v", path, tc.existingMode, err)
+			}
+			if tc.special {
+				fi, err := os.Lstat(path)
+				if err != nil {
+					t.Fatalf("pre-extract os.Lstat(%q) failed: %v", path, err)
+				}
+				if fi.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) == 0 {
+					t.Skipf("filesystem stripped special bits from %v (got %v)", tc.existingMode, fi.Mode())
+				}
+			}
+
+			if err := ExtractRegularFile(path, tc.tarMode, strings.NewReader("updated")); err != nil {
+				t.Fatalf("ExtractRegularFile(%q, %04o) over %v failed: %v", path, tc.tarMode, tc.existingMode, err)
+			}
+			postStat, err := os.Lstat(path)
+			if err != nil {
+				t.Fatalf("post-extract os.Lstat(%q) failed: %v", path, err)
+			}
+			want := tc.wantMode &^ umask
+			if postStat.Mode() != want {
+				t.Errorf("ExtractRegularFile(%q, %04o) over %v mode = %v, want %v", path, tc.tarMode, tc.existingMode, postStat.Mode(), want)
+			}
+		})
+	}
+}
+
+func TestExtractRegularFileRefusesInvalidPath(t *testing.T) {
+	tests := []struct {
+		name string
+		path func(base string) string
+	}{
+		{name: "empty", path: func(string) string { return "" }},
+		{name: "dot", path: func(string) string { return "." }},
+		{name: "dotdot", path: func(string) string { return ".." }},
+		{name: "trailing_separator", path: func(base string) string { return filepath.Join(base, "newdir") + string(filepath.Separator) }},
+		{name: "nested_dot", path: func(base string) string { return filepath.Join(base, "newdir") + string(filepath.Separator) + "." }},
+		{name: "nested_dotdot", path: func(base string) string { return filepath.Join(base, "newdir") + string(filepath.Separator) + ".." }},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			target := tc.path(base)
+			if err := ExtractRegularFile(target, 0644, strings.NewReader("x")); !errors.Is(err, ErrNonRegularFile) {
+				t.Errorf("ExtractRegularFile(%q) = %v, want %v", target, err, ErrNonRegularFile)
+			}
+			newDir := filepath.Join(base, "newdir")
+			if _, err := os.Lstat(newDir); !os.IsNotExist(err) {
+				t.Errorf("ExtractRegularFile(%q) created %q on disk (Lstat err = %v)", target, newDir, err)
+			}
+		})
+	}
+}
+
+func TestExtractRegularFileRefusesSymlink(t *testing.T) {
+	tests := []struct {
+		name       string
+		targetMode os.FileMode
+	}{
+		{name: "writable_target", targetMode: 0644},
+		{name: "readonly_target", targetMode: 0444},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "target")
+			if err := os.WriteFile(target, []byte("original"), 0644); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", target, err)
+			}
+			t.Cleanup(func() { os.Chmod(target, 0644) })
+			if err := os.Chmod(target, tc.targetMode); err != nil {
+				t.Fatalf("os.Chmod(%q, %04o) failed: %v", target, tc.targetMode, err)
+			}
+			link := filepath.Join(dir, "link")
+			if err := os.Symlink(target, link); err != nil {
+				t.Skipf("os.Symlink unsupported: %v", err)
+			}
+
+			err := ExtractRegularFile(link, 0644, strings.NewReader("overwritten"))
+			if !errors.Is(err, ErrNonRegularFile) {
+				t.Fatalf("ExtractRegularFile(%q) = %v, want %v", link, err, ErrNonRegularFile)
+			}
+			gotLink, err := os.Readlink(link)
+			if err != nil || gotLink != target {
+				t.Errorf("os.Readlink(%q) = %q, %v; want %q, nil", link, gotLink, err, target)
+			}
+			gotBody, err := os.ReadFile(target)
+			if err != nil || string(gotBody) != "original" {
+				t.Errorf("symlink target body = %q, %v; want %q, nil", gotBody, err, "original")
+			}
+			fi, err := os.Lstat(target)
+			if err != nil {
+				t.Fatalf("os.Lstat(%q) failed: %v", target, err)
+			}
+			if runtime.GOOS != "windows" && fi.Mode().Perm() != tc.targetMode {
+				t.Errorf("symlink target perm = %04o, want unchanged %04o", fi.Mode().Perm(), tc.targetMode)
+			}
+		})
+	}
+}
+
+func TestExtractRegularFileRefusesDanglingSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "missing-target")
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("os.Symlink unsupported: %v", err)
+	}
+	if err := ExtractRegularFile(link, 0644, strings.NewReader("overwritten")); !errors.Is(err, ErrNonRegularFile) {
+		t.Fatalf("ExtractRegularFile(%q) = %v, want %v", link, err, ErrNonRegularFile)
+	}
+	if gotLink, err := os.Readlink(link); err != nil || gotLink != target {
+		t.Errorf("os.Readlink(%q) = %q, %v; want %q, nil", link, gotLink, err, target)
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Errorf("dangling symlink target was created (Lstat err = %v)", err)
+	}
+}
+
+func TestExtractRegularFileRefusesDirectory(t *testing.T) {
+	tests := []struct {
+		name    string
+		dirMode os.FileMode
+	}{
+		{name: "writable_dir", dirMode: 0755},
+		{name: "readonly_dir", dirMode: 0555},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dirPath := filepath.Join(t.TempDir(), "existing_dir")
+			if err := os.Mkdir(dirPath, 0755); err != nil {
+				t.Fatalf("os.Mkdir(%q) failed: %v", dirPath, err)
+			}
+			t.Cleanup(func() { os.Chmod(dirPath, 0755) })
+			inner := filepath.Join(dirPath, "keep.txt")
+			if err := os.WriteFile(inner, []byte("keep"), 0644); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", inner, err)
+			}
+			if err := os.Chmod(dirPath, tc.dirMode); err != nil {
+				t.Fatalf("os.Chmod(%q, %04o) failed: %v", dirPath, tc.dirMode, err)
+			}
+
+			err := ExtractRegularFile(dirPath, 0644, strings.NewReader("payload"))
+			if !errors.Is(err, ErrNonRegularFile) {
+				t.Fatalf("ExtractRegularFile(%q) = %v, want %v", dirPath, err, ErrNonRegularFile)
+			}
+			fi, err := os.Lstat(dirPath)
+			if err != nil {
+				t.Fatalf("os.Lstat(%q) failed: %v", dirPath, err)
+			}
+			if !fi.IsDir() {
+				t.Errorf("os.Lstat(%q).IsDir() = false, want true", dirPath)
+			}
+			// Verifies Chmod was not called on the non-regular directory.
+			if runtime.GOOS != "windows" && fi.Mode().Perm() != tc.dirMode {
+				t.Errorf("directory perm after refused extract = %04o, want unchanged %04o", fi.Mode().Perm(), tc.dirMode)
+			}
+			if got, err := os.ReadFile(inner); err != nil || string(got) != "keep" {
+				t.Errorf("inner file = %q, %v; want %q, nil", got, err, "keep")
+			}
+		})
+	}
+}
+
+func TestExtractRegularFileReaderError(t *testing.T) {
+	readErr := errors.New("read boom")
+	path := filepath.Join(t.TempDir(), "file")
+	err := ExtractRegularFile(path, 0644, &failingReader{data: []byte("part"), err: readErr})
+	if !errors.Is(err, readErr) {
+		t.Errorf("ExtractRegularFile(%q) = %v, want %v", path, err, readErr)
+	}
+}
+
+func TestExtractRegularFileParentIsFile(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "notadir")
+	if err := os.WriteFile(parent, []byte("x"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", parent, err)
+	}
+	target := filepath.Join(parent, "child")
+	if err := ExtractRegularFile(target, 0644, strings.NewReader("x")); err == nil {
+		t.Errorf("ExtractRegularFile(%q) with regular file parent = nil, want error", target)
+	}
+}
+
+func TestExtractRegularFileUnsearchableParent(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs non-root Unix permission enforcement")
+	}
+	parent := filepath.Join(t.TempDir(), "locked")
+	if err := os.Mkdir(parent, 0755); err != nil {
+		t.Fatalf("os.Mkdir(%q) failed: %v", parent, err)
+	}
+	t.Cleanup(func() { os.Chmod(parent, 0755) })
+	if err := os.Chmod(parent, 0000); err != nil {
+		t.Fatalf("os.Chmod(%q, 0000) failed: %v", parent, err)
+	}
+	target := filepath.Join(parent, "child")
+	if err := ExtractRegularFile(target, 0644, strings.NewReader("x")); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("ExtractRegularFile(%q) in 0000 parent = %v, want %v", target, err, os.ErrPermission)
+	}
+}
+
+func TestExtractRegularFileUnwritableParent(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs non-root Unix permission enforcement")
+	}
+	parent := filepath.Join(t.TempDir(), "readonly_parent")
+	if err := os.Mkdir(parent, 0755); err != nil {
+		t.Fatalf("os.Mkdir(%q) failed: %v", parent, err)
+	}
+	existing := filepath.Join(parent, "existing")
+	if err := os.WriteFile(existing, []byte("old"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", existing, err)
+	}
+	t.Cleanup(func() { os.Chmod(parent, 0755) })
+	if err := os.Chmod(parent, 0555); err != nil {
+		t.Fatalf("os.Chmod(%q, 0555) failed: %v", parent, err)
+	}
+	for _, target := range []string{
+		filepath.Join(parent, "newfile"),
+		filepath.Join(parent, "nested", "newfile"),
+		existing,
+	} {
+		if err := ExtractRegularFile(target, 0644, strings.NewReader("x")); !errors.Is(err, os.ErrPermission) {
+			t.Errorf("ExtractRegularFile(%q) in 0555 parent = %v, want %v", target, err, os.ErrPermission)
+		}
+	}
+}
+
+func TestExtractPkgReadOnlyRetry(t *testing.T) {
+	umask := testutil.Umask(t)
+	rawTar := testutil.BuildTar(t, func(t *testing.T, tw *tar.Writer) {
+		entries := []struct {
+			name string
+			mode int64
+			body string
+		}{
+			{name: "scripts/run.sh", mode: 0555, body: "#!/bin/sh\nexit 0\n"},
+			{name: "config.txt", mode: 0444, body: "readonly config"},
+			{name: "zero.dat", mode: 0000, body: "zero mode"},
+			{name: "suid.bin", mode: 04555, body: "special bits"},
+			{name: "winpkg.txt", mode: 0666, body: "windows packaged mode"},
+		}
+		for _, e := range entries {
+			if err := tw.WriteHeader(&tar.Header{
+				Name:     e.name,
+				Typeflag: tar.TypeReg,
+				Mode:     e.mode,
+				Size:     int64(len(e.body)),
+			}); err != nil {
+				t.Fatalf("WriteHeader(%q) failed: %v", e.name, err)
+			}
+			if _, err := tw.Write([]byte(e.body)); err != nil {
+				t.Fatalf("Write(%q) failed: %v", e.name, err)
+			}
+		}
+	})
+	wantModes := map[string]os.FileMode{
+		"scripts/run.sh": 0755,
+		"config.txt":     0644,
+		"zero.dat":       0600,
+		"suid.bin":       0755,
+		"winpkg.txt":     0666,
+	}
+
+	for _, format := range goolib.CompressionFormats() {
+		t.Run(format, func(t *testing.T) {
+			src := writeTarPkg(t, format, rawTar)
+
+			dst, err := ExtractPkg(src)
+			if err != nil {
+				t.Fatalf("initial ExtractPkg(%q) failed: %v", src, err)
+			}
+			for rel, wantUnix := range wantModes {
+				p := filepath.Join(dst, filepath.FromSlash(rel))
+				fi, err := os.Lstat(p)
+				if err != nil {
+					t.Errorf("initial os.Lstat(%q) failed: %v", p, err)
+					continue
+				}
+				if fi.Mode().Perm()&0600 != 0600 {
+					t.Errorf("initial ExtractPkg(%q) %q mode = %04o, want owner read+write (0600) set", format, rel, fi.Mode().Perm())
+				}
+				if runtime.GOOS != "windows" {
+					if fi.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+						t.Errorf("initial ExtractPkg(%q) %q mode = %v, want special bits stripped", format, rel, fi.Mode())
+					}
+					want := wantUnix &^ umask
+					if fi.Mode().Perm() != want {
+						t.Errorf("initial ExtractPkg(%q) %q perm = %04o, want %04o", format, rel, fi.Mode().Perm(), want)
+					}
+				}
+			}
+
+			// Simulate pre-existing read-only files from an older client and
+			// confirm retry extraction recovers cleanly.
+			for _, rel := range []string{"scripts/run.sh", "config.txt", "zero.dat"} {
+				p := filepath.Join(dst, filepath.FromSlash(rel))
+				t.Cleanup(func() { os.Chmod(p, 0644) })
+				roMode := os.FileMode(0555)
+				if rel == "config.txt" {
+					roMode = 0444
+				} else if rel == "zero.dat" && runtime.GOOS != "windows" {
+					roMode = 0000
+				}
+				if err := os.Chmod(p, roMode); err != nil {
+					t.Fatalf("os.Chmod(%q, %04o) setup failed: %v", p, roMode, err)
+				}
+			}
+
+			if _, err := ExtractPkg(src); err != nil {
+				t.Fatalf("retry ExtractPkg(%q) over read-only files failed: %v", src, err)
+			}
+			for rel, wantUnix := range wantModes {
+				p := filepath.Join(dst, filepath.FromSlash(rel))
+				fi, err := os.Lstat(p)
+				if err != nil {
+					t.Errorf("retry os.Lstat(%q) failed: %v", p, err)
+					continue
+				}
+				if fi.Mode().Perm()&0600 != 0600 {
+					t.Errorf("retry ExtractPkg(%q) %q mode = %04o, want owner read+write (0600) set", format, rel, fi.Mode().Perm())
+				}
+				if runtime.GOOS != "windows" {
+					want := wantUnix &^ umask
+					if fi.Mode().Perm() != want {
+						t.Errorf("retry ExtractPkg(%q) %q perm = %04o, want %04o", format, rel, fi.Mode().Perm(), want)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestExtractPkgDirAndReg(t *testing.T) {
+	rawTar := testutil.BuildTar(t, func(t *testing.T, tw *tar.Writer) {
+		if err := tw.WriteHeader(&tar.Header{Name: "nested/", Typeflag: tar.TypeDir, Mode: 0755}); err != nil {
+			t.Fatalf("WriteHeader(dir) failed: %v", err)
+		}
+		body := []byte("regular body")
+		if err := tw.WriteHeader(&tar.Header{Name: "nested/file.txt", Typeflag: tar.TypeReg, Mode: 0644, Size: int64(len(body))}); err != nil {
+			t.Fatalf("WriteHeader(reg) failed: %v", err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatalf("Write(reg) failed: %v", err)
+		}
+	})
+	dst, err := ExtractPkg(writeTarPkg(t, goolib.CompressionGzip, rawTar))
+	if err != nil {
+		t.Fatalf("ExtractPkg() error = %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dst, "nested", "file.txt")); err != nil || string(got) != "regular body" {
+		t.Errorf("extracted nested/file.txt = %q, %v; want %q, nil", got, err, "regular body")
+	}
+}
+
+func TestExtractPkgRegularEntryFormats(t *testing.T) {
+	tests := []struct {
+		name          string
+		hdr           tar.Header
+		body          string
+		patchTypeRegA bool
+	}{
+		{
+			name:          "legacy_type_reg_a",
+			hdr:           tar.Header{Name: "legacy.txt", Typeflag: tar.TypeReg, Mode: 0644},
+			body:          "legacy regular",
+			patchTypeRegA: true,
+		},
+		{
+			name: "pax_extended_header",
+			hdr: tar.Header{
+				Name:       "pax/" + strings.Repeat("a", 120) + ".txt",
+				Typeflag:   tar.TypeReg,
+				Mode:       0644,
+				Format:     tar.FormatPAX,
+				PAXRecords: map[string]string{"comment": "pax-metadata"},
+			},
+			body: "pax body",
+		},
+		{
+			name: "gnu_long_name",
+			hdr: tar.Header{
+				Name:     "gnu/" + strings.Repeat("b", 120) + ".txt",
+				Typeflag: tar.TypeReg,
+				Mode:     0644,
+				Format:   tar.FormatGNU,
+			},
+			body: "gnu body",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rawTar := testutil.BuildTar(t, func(t *testing.T, tw *tar.Writer) {
+				hdr := tc.hdr
+				hdr.Size = int64(len(tc.body))
+				if err := tw.WriteHeader(&hdr); err != nil {
+					t.Fatalf("WriteHeader(%s) failed: %v", tc.name, err)
+				}
+				if _, err := tw.Write([]byte(tc.body)); err != nil {
+					t.Fatalf("Write(%s) failed: %v", tc.name, err)
+				}
+			})
+			if tc.patchTypeRegA {
+				rawTar = testutil.PatchFirstTarTypeflag(t, rawTar, tar.TypeRegA)
+			}
+			dst, err := ExtractPkg(writeTarPkg(t, goolib.CompressionGzip, rawTar))
+			if err != nil {
+				t.Fatalf("ExtractPkg(%s) error = %v", tc.name, err)
+			}
+			got, err := os.ReadFile(filepath.Join(dst, filepath.FromSlash(tc.hdr.Name)))
+			if err != nil || string(got) != tc.body {
+				t.Errorf("ExtractPkg(%s) file %q = %q, %v; want %q, nil", tc.name, tc.hdr.Name, got, err, tc.body)
+			}
+		})
+	}
+}
+
+func TestExtractPkgRejectsDisallowedTypes(t *testing.T) {
+	tests := []struct {
+		name      string
+		hdr       tar.Header
+		patchFlag byte // Non-zero patches byte 156 directly for unknown typeflags.
+		wantEntry string
+	}{
+		{
+			name:      "symlink",
+			hdr:       tar.Header{Name: "badlink", Typeflag: tar.TypeSymlink, Linkname: "target", Mode: 0777},
+			wantEntry: "badlink",
+		},
+		{
+			name:      "hardlink",
+			hdr:       tar.Header{Name: "badhard", Typeflag: tar.TypeLink, Linkname: "target", Mode: 0644},
+			wantEntry: "badhard",
+		},
+		{
+			name:      "fifo",
+			hdr:       tar.Header{Name: "badfifo", Typeflag: tar.TypeFifo, Mode: 0644},
+			wantEntry: "badfifo",
+		},
+		{
+			name:      "char_device",
+			hdr:       tar.Header{Name: "badchar", Typeflag: tar.TypeChar, Mode: 0600, Devmajor: 1, Devminor: 3},
+			wantEntry: "badchar",
+		},
+		{
+			name:      "block_device",
+			hdr:       tar.Header{Name: "badblock", Typeflag: tar.TypeBlock, Mode: 0600, Devmajor: 8, Devminor: 0},
+			wantEntry: "badblock",
+		},
+		{
+			name:      "pax_global_header",
+			hdr:       tar.Header{Name: "GlobalHead.0.0", Typeflag: tar.TypeXGlobalHeader, Format: tar.FormatPAX, PAXRecords: map[string]string{"comment": "global"}},
+			wantEntry: "GlobalHead.0.0",
+		},
+		{
+			name:      "unknown_typeflag",
+			hdr:       tar.Header{Name: "badunknown", Typeflag: tar.TypeReg, Mode: 0644, Size: 0},
+			patchFlag: 'Z',
+			wantEntry: "badunknown",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rawTar := testutil.BuildTar(t, func(t *testing.T, tw *tar.Writer) {
+				hdr := tc.hdr
+				if err := tw.WriteHeader(&hdr); err != nil {
+					t.Fatalf("WriteHeader(%s) failed: %v", tc.name, err)
+				}
+			})
+			if tc.patchFlag != 0 {
+				rawTar = testutil.PatchFirstTarTypeflag(t, rawTar, tc.patchFlag)
+			}
+			src := writeTarPkg(t, goolib.CompressionGzip, rawTar)
+			_, err := ExtractPkg(src)
+			if !errors.Is(err, ErrUnsupportedTarEntry) {
+				t.Fatalf("ExtractPkg(%s) = %v, want %v", tc.name, err, ErrUnsupportedTarEntry)
+			}
+			if _, statErr := os.Lstat(filepath.Join(ExtractDir(src), tc.wantEntry)); !os.IsNotExist(statErr) {
+				t.Errorf("ExtractPkg(%s) created disallowed entry %q (Lstat err = %v)", tc.name, tc.wantEntry, statErr)
+			}
+		})
+	}
+}
+
+func TestExtractPkgDirBlockedByFile(t *testing.T) {
+	rawTar := testutil.BuildTar(t, func(t *testing.T, tw *tar.Writer) {
+		if err := tw.WriteHeader(&tar.Header{Name: "blocked/", Typeflag: tar.TypeDir, Mode: 0755}); err != nil {
+			t.Fatalf("WriteHeader(dir) failed: %v", err)
+		}
+	})
+	src := writeTarPkg(t, goolib.CompressionGzip, rawTar)
+	dst := ExtractDir(src)
+	if err := os.MkdirAll(dst, 0755); err != nil {
+		t.Fatalf("os.MkdirAll(%q) failed: %v", dst, err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "blocked"), []byte("file"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(blocked) failed: %v", err)
+	}
+	if _, err := ExtractPkg(src); err == nil {
+		t.Error("ExtractPkg() with regular file blocking TypeDir = nil, want error")
+	}
+}
+
+func TestExtractPkgRegBlockedBySymlink(t *testing.T) {
+	rawTar := testutil.BuildTar(t, func(t *testing.T, tw *tar.Writer) {
+		body := []byte("overwritten")
+		if err := tw.WriteHeader(&tar.Header{Name: "link.txt", Typeflag: tar.TypeReg, Mode: 0644, Size: int64(len(body))}); err != nil {
+			t.Fatalf("WriteHeader(reg) failed: %v", err)
+		}
+		if _, err := tw.Write(body); err != nil {
+			t.Fatalf("Write(reg) failed: %v", err)
+		}
+	})
+	src := writeTarPkg(t, goolib.CompressionGzip, rawTar)
+	dst := ExtractDir(src)
+	if err := os.MkdirAll(dst, 0755); err != nil {
+		t.Fatalf("os.MkdirAll(%q) failed: %v", dst, err)
+	}
+	target := filepath.Join(filepath.Dir(src), "outside.txt")
+	if err := os.WriteFile(target, []byte("original"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", target, err)
+	}
+	if err := os.Symlink(target, filepath.Join(dst, "link.txt")); err != nil {
+		t.Skipf("os.Symlink unsupported: %v", err)
+	}
+	_, err := ExtractPkg(src)
+	if !errors.Is(err, ErrNonRegularFile) {
+		t.Fatalf("ExtractPkg() over pre-existing symlink = %v, want %v", err, ErrNonRegularFile)
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "original" {
+		t.Errorf("symlink target body = %q, %v; want %q, nil", got, err, "original")
+	}
+}
+
+func TestExtractPkgRefusesRootRegularEntry(t *testing.T) {
+	tests := []struct {
+		name      string
+		entryName string
+	}{
+		{name: "dot", entryName: "."},
+		{name: "dot_slash_dot", entryName: "./."},
+		{name: "nested_dotdot", entryName: "sub/.."},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rawTar := testutil.BuildTar(t, func(t *testing.T, tw *tar.Writer) {
+				body := []byte("overwritten")
+				if err := tw.WriteHeader(&tar.Header{Name: tc.entryName, Typeflag: tar.TypeReg, Mode: 0644, Size: int64(len(body))}); err != nil {
+					t.Fatalf("WriteHeader(%q) failed: %v", tc.entryName, err)
+				}
+				if _, err := tw.Write(body); err != nil {
+					t.Fatalf("Write(%q) failed: %v", tc.entryName, err)
+				}
+			})
+			src := writeTarPkg(t, goolib.CompressionGzip, rawTar)
+			dst := ExtractDir(src)
+			if err := os.WriteFile(dst, []byte("original"), 0644); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", dst, err)
+			}
+			if _, err := ExtractPkg(src); !errors.Is(err, ErrNonRegularFile) {
+				t.Fatalf("ExtractPkg(entry=%q) = %v, want %v", tc.entryName, err, ErrNonRegularFile)
+			}
+			if got, err := os.ReadFile(dst); err != nil || string(got) != "original" {
+				t.Errorf("pre-existing dst %q body = %q, %v; want %q, nil", dst, got, err, "original")
+			}
+		})
 	}
 }
