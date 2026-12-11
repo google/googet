@@ -37,10 +37,10 @@ import (
 
 	"cloud.google.com/go/storage"
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/googet/v2/client"
-	"github.com/google/googet/v2/goolib"
-	"github.com/google/googet/v2/oswrap"
-	"github.com/google/googet/v2/testutil"
+	"github.com/google/googet/v3/client"
+	"github.com/google/googet/v3/goolib"
+	"github.com/google/googet/v3/oswrap"
+	"github.com/google/googet/v3/testutil"
 	"github.com/google/logger"
 	"google.golang.org/api/googleapi"
 )

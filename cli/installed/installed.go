@@ -25,9 +25,9 @@ import (
 	"path/filepath"
 	"sort"
 
-	"github.com/google/googet/v2/cli"
-	"github.com/google/googet/v2/client"
-	"github.com/google/googet/v2/goolib"
+	"github.com/google/googet/v3/cli"
+	"github.com/google/googet/v3/client"
+	"github.com/google/googet/v3/goolib"
 	"github.com/google/logger"
 	"github.com/google/subcommands"
 )

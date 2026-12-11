@@ -34,7 +34,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/google/googet/v2/progress"
+	"github.com/google/googet/v3/progress"
 	"github.com/google/logger"
 )
 

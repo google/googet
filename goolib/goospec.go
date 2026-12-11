@@ -16,6 +16,7 @@ package goolib
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,7 +34,7 @@ import (
 	"time"
 
 	"github.com/blang/semver"
-	"github.com/google/googet/v2/priority"
+	"github.com/google/googet/v3/priority"
 	"github.com/olekukonko/tablewriter/pkg/twwarp"
 )
 
@@ -156,17 +157,16 @@ func Compare(v1, v2 string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	var c int
-	if c = pv1.Semver.Compare(pv2.Semver); c == 0 {
-		if pv1.GsVer > pv2.GsVer {
-			return 1, nil
-		}
-		if pv1.GsVer < pv2.GsVer {
-			return -1, nil
-		}
-		return 0, nil
+	return pv1.Compare(pv2), nil
+}
+
+// Compare returns -1, 0 or 1 as v is older than, the same as or newer than
+// o: the semver part decides, and the GooGet release number breaks a tie.
+func (v Version) Compare(o Version) int {
+	if c := v.Semver.Compare(o.Semver); c != 0 {
+		return c
 	}
-	return c, nil
+	return cmp.Compare(v.GsVer, o.GsVer)
 }
 
 func fixVer(ver string) string {

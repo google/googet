@@ -25,7 +25,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/google/googet/v2/goolib"
+	"github.com/google/googet/v3/goolib"
 )
 
 // writeInterruptGoo writes a package whose install script sends SIGTERM to

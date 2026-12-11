@@ -29,8 +29,8 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/googet/v2/system"
-	"github.com/google/googet/v2/testutil"
+	"github.com/google/googet/v3/system"
+	"github.com/google/googet/v3/testutil"
 )
 
 // childEnvPrefix starts the name of every environment variable below.

@@ -24,8 +24,55 @@ To install on a fresh machine copy both googet.exe and the googet package
 over and run:
 
 ```
-googet -root 'c:/ProgramData/GooGet' install googet googet.x86_64.VERSION.goo
+googet -root 'c:/ProgramData/GooGet' install googet.x86_64.VERSION.goo
 ```
+
+To build the arm64 package, regenerate the licence notices for that
+architecture first and pass `-var:arch=arm64` to goopack:
+
+```
+TARGET_GOARCH=arm64 ./update_third_party_licenses.sh
+go run goopack/goopack.go -var:arch=arm64 googet.goospec
+```
+
+This replaces the committed amd64 notices in THIRD_PARTY_LICENSES; restore
+them with `git checkout -- THIRD_PARTY_LICENSES && git clean -fd --
+THIRD_PARTY_LICENSES` before building the x86_64 package, running `go test`
+or committing.
+
+## Release builds
+
+The Release workflow (`.github/workflows/release.yml`) runs when a `v*` tag is
+pushed, or when started by hand on the default branch, in which case it creates
+the tag at the commit it ran on. The tag must be `v` followed by the version in
+`googet.goospec` without the `@release` suffix (`v3.5.0` for `3.5.0@0`), and a
+version with a pre-release suffix, such as `3.5.0-rc1`, is published as a
+pre-release. For major version 2 and above, the module path in `go.mod` must end
+with `/vN` matching the release major version, so tag a new major version only
+after the module path has moved to it; otherwise the workflow stops before
+building anything. The first `releaseNotes` entry in `googet.goospec` must start
+with the version (`3.5.0 - ...`); it and the indented entries after it become
+the release notes. After the tests pass on Linux and Windows and each package
+has been installed on a fresh Windows x64 and ARM64 machine, it publishes:
+
+*   `googet-VERSION-windows-x64.zip` and `googet-VERSION-windows-arm64.zip`:
+    the portable googet.exe with its licence notices.
+*   `googet.x86_64.VERSION@RELEASE.goo` and `googet.arm64.VERSION@RELEASE.goo`:
+    the googet packages (googet calls the x64 architecture `x86_64`).
+*   `SHA256SUMS`: SHA-256 checksums of the files above.
+
+Each of these files also has a signed build provenance attestation, which shows
+that it was built by the Release workflow of this repository and from which
+commit. To check a downloaded file, use the GitHub CLI:
+
+```
+gh attestation verify googet-VERSION-windows-x64.zip -R google/googet
+```
+
+The release is created as a draft, its files are uploaded, and then it is
+published. The workflow refuses to publish if the tag points to a different
+commit, and it never replaces the files of a published release; to fix a
+release, publish a new version.
 
 ## Conf file
 

@@ -28,11 +28,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/googet/v2/client"
-	"github.com/google/googet/v2/goolib"
-	"github.com/google/googet/v2/oswrap"
-	"github.com/google/googet/v2/settings"
-	"github.com/google/googet/v2/system"
+	"github.com/google/googet/v3/client"
+	"github.com/google/googet/v3/goolib"
+	"github.com/google/googet/v3/oswrap"
+	"github.com/google/googet/v3/settings"
+	"github.com/google/googet/v3/system"
 	"github.com/google/logger"
 	"modernc.org/sqlite"
 )

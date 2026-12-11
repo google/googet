@@ -21,9 +21,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/google/googet/v2/googetdb"
-	"github.com/google/googet/v2/goolib"
-	"github.com/google/googet/v2/settings"
+	"github.com/google/googet/v3/googetdb"
+	"github.com/google/googet/v3/goolib"
+	"github.com/google/googet/v3/settings"
 )
 
 func TestInstallPkgFileSourceOutsideDir(t *testing.T) {

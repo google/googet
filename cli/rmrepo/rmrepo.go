@@ -21,9 +21,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/google/googet/v2/cli"
-	"github.com/google/googet/v2/repo"
-	"github.com/google/googet/v2/settings"
+	"github.com/google/googet/v3/cli"
+	"github.com/google/googet/v3/repo"
+	"github.com/google/googet/v3/settings"
 	"github.com/google/subcommands"
 )
 

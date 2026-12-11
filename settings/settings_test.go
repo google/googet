@@ -9,10 +9,10 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/googet/v2/client"
-	"github.com/google/googet/v2/goolib"
-	"github.com/google/googet/v2/settings"
-	"github.com/google/googet/v2/system"
+	"github.com/google/googet/v3/client"
+	"github.com/google/googet/v3/goolib"
+	"github.com/google/googet/v3/settings"
+	"github.com/google/googet/v3/system"
 )
 
 func TestInitialize(t *testing.T) {

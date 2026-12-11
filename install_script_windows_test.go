@@ -36,14 +36,14 @@ import (
 	"unsafe"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/googet/v2/goolib"
+	"github.com/google/googet/v3/goolib"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
 // smokeKinds add a FullLanguage subset, with both ways of starting a script,
 // to constrainedKinds.
-var smokeKinds = []runnerKind{constrainedCommand, fullCommand, {mode: fullLanguage, file: true}}
+var smokeKinds = []runnerKind{constrainedCommand, fullCommand, fullFile}
 
 // icacls.exe trustee arguments for the trustees of canonicalRootACEs.
 const (
@@ -2050,6 +2050,440 @@ func TestInstallScriptSetsEnvironment(t *testing.T) {
 	})
 }
 
+// setMachineEnvironmentValue sets name in the machine Environment key to value
+// with the given registry type (REG_SZ or REG_EXPAND_SZ).
+func setMachineEnvironmentValue(t *testing.T, name, value string, kind uint32) {
+	t.Helper()
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, machineEnvironmentKey, registry.SET_VALUE)
+	if err != nil {
+		t.Fatalf("opening machine Environment key to set %s: %v", name, err)
+	}
+	defer k.Close()
+	switch kind {
+	case registry.EXPAND_SZ:
+		err = k.SetExpandStringValue(name, value)
+	case registry.SZ:
+		err = k.SetStringValue(name, value)
+	default:
+		t.Fatalf("unsupported registry kind %d for machine %s", kind, name)
+	}
+	if err != nil {
+		t.Fatalf("setting machine %s (kind %d): %v", name, kind, err)
+	}
+}
+
+// deleteMachineEnvironmentValue removes name from the machine Environment key.
+func deleteMachineEnvironmentValue(t *testing.T, name string) {
+	t.Helper()
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, machineEnvironmentKey, registry.SET_VALUE)
+	if err != nil {
+		t.Fatalf("opening machine Environment key to delete %s: %v", name, err)
+	}
+	defer k.Close()
+	if err := k.DeleteValue(name); err != nil && !errors.Is(err, registry.ErrNotExist) {
+		t.Fatalf("deleting machine %s: %v", name, err)
+	}
+}
+
+// freshEnvironmentBlockPath builds a fresh environment block from the registry
+// via CreateEnvironmentBlock (bInherit=false) and returns its expanded PATH.
+func freshEnvironmentBlockPath(t *testing.T) string {
+	t.Helper()
+	var tok windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &tok); err != nil {
+		t.Fatalf("OpenProcessToken: %v", err)
+	}
+	defer tok.Close()
+	env, err := tok.Environ(false)
+	if err != nil {
+		t.Fatalf("Token.Environ(false): %v", err)
+	}
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && strings.EqualFold(k, "PATH") {
+			return v
+		}
+	}
+	return ""
+}
+
+// pathContainsEntry reports whether semicolon-delimited path contains root,
+// ignoring case and trailing backslashes.
+func pathContainsEntry(path, root string) bool {
+	want := strings.TrimRight(root, `\`)
+	for _, entry := range strings.Split(path, ";") {
+		if strings.EqualFold(strings.TrimRight(entry, `\`), want) {
+			return true
+		}
+	}
+	return false
+}
+
+type machineRootSeed int
+
+const (
+	machineRootUnset machineRootSeed = iota
+	machineRootSameSZ
+	machineRootSameExpandSZ
+	machineRootOtherSZ
+)
+
+// seedMachineRoot initializes HKLM GooGetRoot according to seed.
+func seedMachineRoot(t *testing.T, seed machineRootSeed, root string) {
+	t.Helper()
+	switch seed {
+	case machineRootUnset:
+		deleteMachineEnvironmentValue(t, "GooGetRoot")
+	case machineRootSameSZ:
+		setMachineEnvironmentValue(t, "GooGetRoot", root, registry.SZ)
+	case machineRootSameExpandSZ:
+		setMachineEnvironmentValue(t, "GooGetRoot", root, registry.EXPAND_SZ)
+	case machineRootOtherSZ:
+		setMachineEnvironmentValue(t, "GooGetRoot", filepath.Join(filepath.Dir(root), "OtherRoot"), registry.SZ)
+	default:
+		t.Fatalf("unexpected machineRootSeed %d", seed)
+	}
+}
+
+// TestInstallScriptPathKeepsStoredEntries checks that install.ps1 leaves
+// existing machine Path entries byte-for-byte as stored (including %VAR%
+// entries and non-ASCII text), preserves the Path value type, counts
+// %GooGetRoot% as the root only when Windows expands it in a fresh environment
+// block, and avoids duplicating entries that already expand to the root.
+func TestInstallScriptPathKeepsStoredEntries(t *testing.T) {
+	requireElevated(t)
+	requireGitHubActions(t, "changes the machine environment")
+	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
+		dir := longPath(t, t.TempDir())
+		for _, tc := range []struct {
+			name string
+			kind uint32
+			// suffix is appended to the current machine Path after trimming
+			// any trailing ';' to build the test seed.
+			suffix      string
+			machineRoot machineRootSeed
+			// wantRootKind is the expected HKLM GooGetRoot registry kind after
+			// install.ps1 runs; zero defaults to registry.SZ.
+			wantRootKind uint32
+			processRoot  bool
+			extraEnv     []string
+			wantAppended bool
+			// skipOracle skips the CreateEnvironmentBlock check for cases
+			// whose expansion depends on a process-only test variable.
+			skipOracle bool
+		}{
+			{
+				name:         "ExpandStringVariableEntry",
+				kind:         registry.EXPAND_SZ,
+				suffix:       `;%SystemRoot%\GooGetPathTest`,
+				wantAppended: true,
+			},
+			{
+				name:         "StringVariableEntry",
+				kind:         registry.SZ,
+				suffix:       `;%SystemRoot%\GooGetPathTest`,
+				wantAppended: true,
+			},
+			{
+				name:         "ExpandStringNonASCII",
+				kind:         registry.EXPAND_SZ,
+				suffix:       `;%SystemRoot%\GooGetPathTest;C:\Prüfung\工具`,
+				wantAppended: true,
+			},
+			{
+				name:         "StringNonASCII",
+				kind:         registry.SZ,
+				suffix:       `;%SystemRoot%\GooGetPathTest;C:\Prüfung\工具`,
+				wantAppended: true,
+			},
+			{
+				name:        "ExpandStringRootVariable",
+				kind:        registry.EXPAND_SZ,
+				suffix:      ";%GooGetRoot%",
+				machineRoot: machineRootSameSZ,
+				processRoot: true,
+			},
+			{
+				name:        "ExpandStringRootVariableNotInProcess",
+				kind:        registry.EXPAND_SZ,
+				suffix:      ";%GooGetRoot%",
+				machineRoot: machineRootSameSZ,
+			},
+			{
+				name:        "ExpandStringRootVariableTrailingBackslash",
+				kind:        registry.EXPAND_SZ,
+				suffix:      `;%googetroot%\`,
+				machineRoot: machineRootSameSZ,
+			},
+			{
+				name:        "ExpandStringRootVariableOtherMachineRoot",
+				kind:        registry.EXPAND_SZ,
+				suffix:      ";%GooGetRoot%",
+				machineRoot: machineRootOtherSZ,
+			},
+			{
+				name:         "ExpandStringRootVariableWhenRootIsExpandSZ",
+				kind:         registry.EXPAND_SZ,
+				suffix:       ";%GooGetRoot%",
+				machineRoot:  machineRootSameExpandSZ,
+				wantRootKind: registry.EXPAND_SZ,
+				wantAppended: true,
+			},
+			{
+				name:         "ExpandStringRootVariableWhenRootIsExpandSZInProcess",
+				kind:         registry.EXPAND_SZ,
+				suffix:       ";%GooGetRoot%",
+				machineRoot:  machineRootSameExpandSZ,
+				wantRootKind: registry.EXPAND_SZ,
+				processRoot:  true,
+				wantAppended: true,
+			},
+			{
+				name:         "StringRootVariable",
+				kind:         registry.SZ,
+				suffix:       ";%GooGetRoot%",
+				machineRoot:  machineRootSameSZ,
+				processRoot:  true,
+				wantAppended: true,
+			},
+			{
+				name:       "ExpandStringOtherVarExpandsToRoot",
+				kind:       registry.EXPAND_SZ,
+				suffix:     `;%GooGetPathTestDir%\ExpandStringOtherVarExpandsToRoot`,
+				extraEnv:   []string{"GooGetPathTestDir=" + dir},
+				skipOracle: true,
+			},
+			{
+				name:         "ExpandStringTrailingSemicolon",
+				kind:         registry.EXPAND_SZ,
+				suffix:       `;%SystemRoot%\GooGetPathTest;`,
+				wantAppended: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				restoreMachineEnvironmentOnCleanup(t)
+				root := filepath.Join(dir, tc.name)
+				_, original := rawMachineEnvironment(t)
+				before := strings.TrimRight(original.value, ";") + tc.suffix
+				setMachineEnvironmentValue(t, "Path", before, tc.kind)
+				seedMachineRoot(t, tc.machineRoot, root)
+				wantRootKind := tc.wantRootKind
+				if wantRootKind == 0 {
+					wantRootKind = registry.SZ
+				}
+				env := slices.Clone(tc.extraEnv)
+				if tc.processRoot {
+					env = append(env, "GooGetRoot="+root)
+				}
+				if out, err := r.invoke(t, env, installScriptPath(t), "-GooGetRoot", root); err != nil {
+					t.Fatalf("install.ps1(-GooGetRoot %q) failed: %v\n%s", root, err, out)
+				}
+				want := before
+				if tc.wantAppended {
+					if strings.HasSuffix(before, ";") {
+						want = before + root
+					} else {
+						want = before + ";" + root
+					}
+				}
+				gotRoot, path := rawMachineEnvironment(t)
+				wantRoot := registryValue{value: root, kind: wantRootKind, exists: true}
+				if diff := cmp.Diff(wantRoot, gotRoot, cmp.AllowUnexported(registryValue{})); diff != "" {
+					t.Errorf("install.ps1(-GooGetRoot %q): machine GooGetRoot mismatch (-want +got):\n%s", root, diff)
+				}
+				wantPath := registryValue{value: want, kind: tc.kind, exists: true}
+				if diff := cmp.Diff(wantPath, path, cmp.AllowUnexported(registryValue{})); diff != "" {
+					t.Errorf("install.ps1(-GooGetRoot %q): machine Path mismatch (-want +got):\n%s", root, diff)
+				}
+				if !tc.skipOracle {
+					if gotPath := freshEnvironmentBlockPath(t); !pathContainsEntry(gotPath, root) {
+						t.Errorf("install.ps1(-GooGetRoot %q): fresh CreateEnvironmentBlock PATH = %q, want entry %q", root, gotPath, root)
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestInstallScriptPathIdempotence(t *testing.T) {
+	requireElevated(t)
+	requireGitHubActions(t, "changes the machine environment")
+	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
+		dir := longPath(t, t.TempDir())
+		for _, tc := range []struct {
+			name        string
+			kind        uint32
+			suffix      string
+			machineRoot machineRootSeed
+			processRoot bool
+		}{
+			{name: "ExpandStringVariableEntry", kind: registry.EXPAND_SZ, suffix: `;%SystemRoot%\GooGetIdem`, machineRoot: machineRootUnset},
+			{name: "ExpandStringRootVariable", kind: registry.EXPAND_SZ, suffix: ";%GooGetRoot%", machineRoot: machineRootSameSZ},
+			{name: "ExpandStringRootVariableExpandSZRootInProcess", kind: registry.EXPAND_SZ, suffix: ";%GooGetRoot%", machineRoot: machineRootSameExpandSZ, processRoot: true},
+			{name: "StringRootVariable", kind: registry.SZ, suffix: ";%GooGetRoot%", machineRoot: machineRootSameSZ},
+			{name: "ExpandStringTrailingSemicolon", kind: registry.EXPAND_SZ, suffix: `;%SystemRoot%\GooGetIdem;`, machineRoot: machineRootUnset},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				restoreMachineEnvironmentOnCleanup(t)
+				root := filepath.Join(dir, tc.name)
+				_, orig := rawMachineEnvironment(t)
+				setMachineEnvironmentValue(t, "Path", strings.TrimRight(orig.value, ";")+tc.suffix, tc.kind)
+				seedMachineRoot(t, tc.machineRoot, root)
+				var env []string
+				if tc.processRoot {
+					env = []string{"GooGetRoot=" + root}
+				}
+				if out, err := r.invoke(t, env, installScriptPath(t), "-GooGetRoot", root); err != nil {
+					t.Fatalf("install.ps1(-GooGetRoot %q) run 1 failed: %v\n%s", root, err, out)
+				}
+				rootAfter1, pathAfter1 := rawMachineEnvironment(t)
+				if out, err := r.invoke(t, env, installScriptPath(t), "-GooGetRoot", root); err != nil {
+					t.Fatalf("install.ps1(-GooGetRoot %q) run 2 failed: %v\n%s", root, err, out)
+				}
+				checkMachineEnvironmentUnchanged(t, rootAfter1, pathAfter1)
+			})
+		}
+	})
+}
+
+func TestInstallScriptPathEmpty(t *testing.T) {
+	requireElevated(t)
+	requireGitHubActions(t, "changes the machine environment")
+	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
+		dir := longPath(t, t.TempDir())
+		for _, tc := range []struct {
+			name string
+			kind uint32
+		}{
+			{name: "EmptyExpandSZ", kind: registry.EXPAND_SZ},
+			{name: "EmptySZ", kind: registry.SZ},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				restoreMachineEnvironmentOnCleanup(t)
+				root := filepath.Join(dir, tc.name)
+				setMachineEnvironmentValue(t, "Path", "", tc.kind)
+				deleteMachineEnvironmentValue(t, "GooGetRoot")
+				if out, err := r.invoke(t, nil, installScriptPath(t), "-GooGetRoot", root); err != nil {
+					t.Fatalf("install.ps1(-GooGetRoot %q) failed: %v\n%s", root, err, out)
+				}
+				gotRoot, path := rawMachineEnvironment(t)
+				wantRoot := registryValue{value: root, kind: registry.SZ, exists: true}
+				if diff := cmp.Diff(wantRoot, gotRoot, cmp.AllowUnexported(registryValue{})); diff != "" {
+					t.Errorf("install.ps1(-GooGetRoot %q): machine GooGetRoot mismatch (-want +got):\n%s", root, diff)
+				}
+				wantPath := registryValue{value: root, kind: tc.kind, exists: true}
+				if diff := cmp.Diff(wantPath, path, cmp.AllowUnexported(registryValue{})); diff != "" {
+					t.Errorf("install.ps1(-GooGetRoot %q): machine Path mismatch (-want +got):\n%s", root, diff)
+				}
+				if gotPath := freshEnvironmentBlockPath(t); !pathContainsEntry(gotPath, root) {
+					t.Errorf("install.ps1(-GooGetRoot %q): fresh CreateEnvironmentBlock PATH = %q, want entry %q", root, gotPath, root)
+				}
+			})
+		}
+	})
+}
+
+func TestInstallScriptMissingPathFailsClosed(t *testing.T) {
+	requireElevated(t)
+	requireGitHubActions(t, "changes the machine environment")
+	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
+		restoreMachineEnvironmentOnCleanup(t)
+		dir := longPath(t, t.TempDir())
+		root := filepath.Join(dir, "MissingPath")
+		other := filepath.Join(dir, "OtherBefore")
+		setMachineEnvironmentValue(t, "GooGetRoot", other, registry.SZ)
+		deleteMachineEnvironmentValue(t, "Path")
+		rootBefore, pathBefore := rawMachineEnvironment(t)
+		out, err := r.invoke(t, nil, installScriptPath(t), "-GooGetRoot", root)
+		if err == nil {
+			t.Fatalf("install.ps1(-GooGetRoot %q) succeeded with missing machine Path; output:\n%s", root, out)
+		}
+		checkOutputContains(t, root, out, "machine Path environment variable is missing or not a string")
+		checkMachineEnvironmentUnchanged(t, rootBefore, pathBefore)
+	})
+}
+
+func TestInstallScriptPathFreshnessAndLength(t *testing.T) {
+	requireElevated(t)
+	requireGitHubActions(t, "changes the machine environment")
+	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
+		restoreMachineEnvironmentOnCleanup(t)
+		dir := longPath(t, t.TempDir())
+		_, orig := rawMachineEnvironment(t)
+		base := strings.TrimRight(orig.value, ";")
+
+		seeds := []struct {
+			name string
+			path string
+		}{
+			{name: "First", path: base + `;%SystemRoot%\GooGetFresh1`},
+			{name: "Long16K", path: base + strings.Repeat(`;C:\GooGetLongPathSeg`, 700) + `;%SystemRoot%\GooGetFreshLong`},
+			{name: "Third", path: base + `;%SystemRoot%\GooGetFresh3`},
+		}
+		for _, s := range seeds {
+			root := filepath.Join(dir, s.name)
+			setMachineEnvironmentValue(t, "Path", s.path, registry.EXPAND_SZ)
+			if out, err := r.invoke(t, nil, installScriptPath(t), "-GooGetRoot", root); err != nil {
+				t.Errorf("%s: install.ps1(-GooGetRoot %q) failed: %v\n%s", s.name, root, err, out)
+				continue
+			}
+			_, got := rawMachineEnvironment(t)
+			want := s.path + ";" + root
+			if got.value != want {
+				t.Errorf("%s: install.ps1(-GooGetRoot %q): machine Path segments mismatch (-want +got):\n%s", s.name, root, cmp.Diff(strings.Split(want, ";"), strings.Split(got.value, ";")))
+			}
+			if !got.exists || got.kind != registry.EXPAND_SZ {
+				t.Errorf("%s: install.ps1(-GooGetRoot %q): machine Path exists=%t kind=%d, want exists=true kind=%d (REG_EXPAND_SZ)", s.name, root, got.exists, got.kind, registry.EXPAND_SZ)
+			}
+		}
+
+		// A ~16K non-ASCII Path must either be preserved losslessly (if
+		// Win32_Environment returns it) or fail closed without modifying the
+		// registry (if Win32_Environment omits it and reg.exe cannot safely
+		// read non-ASCII entries through the console code page).
+		nonASCIILong := base + strings.Repeat(`;C:\GooGetLongPathSeg`, 700) + `;%SystemRoot%\GooGetFreshLong;C:\Prüfung\工具`
+		nonASCIIRoot := filepath.Join(dir, "Long16KNonASCII")
+		setMachineEnvironmentValue(t, "Path", nonASCIILong, registry.EXPAND_SZ)
+		rootBefore, pathBefore := rawMachineEnvironment(t)
+		out, err := r.invoke(t, nil, installScriptPath(t), "-GooGetRoot", nonASCIIRoot)
+		if err != nil {
+			checkOutputContains(t, nonASCIIRoot, out, "cannot safely read non-ASCII")
+			checkMachineEnvironmentUnchanged(t, rootBefore, pathBefore)
+		} else {
+			_, got := rawMachineEnvironment(t)
+			want := nonASCIILong + ";" + nonASCIIRoot
+			if got.value != want {
+				t.Errorf("Long16KNonASCII: install.ps1(-GooGetRoot %q): machine Path segments mismatch (-want +got):\n%s", nonASCIIRoot, cmp.Diff(strings.Split(want, ";"), strings.Split(got.value, ";")))
+			}
+			if !got.exists || got.kind != registry.EXPAND_SZ {
+				t.Errorf("Long16KNonASCII: install.ps1(-GooGetRoot %q): machine Path exists=%t kind=%d, want exists=true kind=%d (REG_EXPAND_SZ)", nonASCIIRoot, got.exists, got.kind, registry.EXPAND_SZ)
+			}
+		}
+	})
+}
+
+// runInstallScriptFromPwsh starts install.ps1 in r.host from pwsh so r.host
+// inherits pwsh's PSModulePath, verifying the language mode and exit status.
+func runInstallScriptFromPwsh(t *testing.T, pwsh psHost, r scriptRunner, root string, extraArgs ...string) {
+	t.Helper()
+	// Windows PowerShell inherits PSModulePath from pwsh, as it does when
+	// googet.exe is started from pwsh. Clearing or setting it here would hide
+	// the failure these tests are for.
+	args := append([]string{"-GooGetRoot", root}, extraArgs...)
+	words := []string{"&", psQuote(r.host.exe)}
+	for _, a := range r.commandArgs(psInvocation(installScriptPath(t), args)) {
+		words = append(words, psQuote(a))
+	}
+	command := "Write-Output ('PSModulePath: ' + $env:PSModulePath); " + strings.Join(words, " ") + "; exit $LASTEXITCODE"
+	rawOut, err := exec.Command(pwsh.exe, "-NoProfile", "-NonInteractive", "-Command", command).CombinedOutput()
+	t.Logf("pwsh: %v\n%s", err, rawOut)
+	if _, mode := splitLanguageMode(string(rawOut)); mode != r.mode {
+		t.Fatalf("language mode of %s after install.ps1(-GooGetRoot %q) = %q, want %q", r.host.name, root, mode, r.mode)
+	}
+	if err != nil {
+		t.Fatalf("install.ps1(-GooGetRoot %q) started from pwsh failed: %v", root, err)
+	}
+}
+
 func TestInstallScriptWindowsPowerShellFromPwsh(t *testing.T) {
 	requireElevated(t)
 	hosts := powerShellHosts()
@@ -2059,28 +2493,41 @@ func TestInstallScriptWindowsPowerShellFromPwsh(t *testing.T) {
 	for _, k := range []runnerKind{constrainedCommand, fullCommand} {
 		t.Run(k.String(), func(t *testing.T) {
 			r := scriptRunner{host: windowsPowerShell, runnerKind: k}
+			requireFullLanguage(t, r)
 			if r.mode == constrainedLanguage {
 				requireConstrainedLanguage(t, r)
 			}
 			root := newRoot(t, "BU", "")
-			// Windows PowerShell inherits PSModulePath from pwsh, as it does
-			// when googet.exe is started from pwsh. Clearing or setting it
-			// here would hide the failure this test is for.
-			words := []string{"&", psQuote(windowsPowerShell.exe)}
-			for _, a := range r.commandArgs(psInvocation(installScriptPath(t), []string{"-GooGetRoot", root, "-SkipEnvironment"})) {
-				words = append(words, psQuote(a))
-			}
-			command := "Write-Output ('PSModulePath: ' + $env:PSModulePath); " + strings.Join(words, " ") + "; exit $LASTEXITCODE"
-			rawOut, err := exec.Command(pwsh.exe, "-NoProfile", "-NonInteractive", "-Command", command).CombinedOutput()
-			t.Logf("pwsh: %v\n%s", err, rawOut)
-			if _, mode := splitLanguageMode(string(rawOut)); mode != r.mode {
-				t.Fatalf("language mode of Windows PowerShell after install.ps1 = %q, want %q", mode, r.mode)
-			}
-			if err != nil {
-				t.Fatalf("install.ps1 started from pwsh failed: %v", err)
-			}
+			runInstallScriptFromPwsh(t, pwsh, r, root, "-SkipEnvironment")
 			checkCanonicalRoot(t, root)
 		})
+	}
+}
+
+func TestInstallScriptWindowsPowerShellFromPwshEnvironment(t *testing.T) {
+	requireElevated(t)
+	requireGitHubActions(t, "changes the machine environment")
+	hosts := powerShellHosts()
+	windowsPowerShell, pwsh := hosts[0], hosts[1]
+	requireHost(t, windowsPowerShell)
+	requireHost(t, pwsh)
+	restoreMachineEnvironmentOnCleanup(t)
+	r := scriptRunner{host: windowsPowerShell, runnerKind: constrainedCommand}
+	requireConstrainedLanguage(t, r)
+	root := filepath.Join(longPath(t, t.TempDir()), "FromPwshEnv")
+	_, orig := rawMachineEnvironment(t)
+	seed := strings.TrimRight(orig.value, ";") + `;%SystemRoot%\FromPwshTest`
+	setMachineEnvironmentValue(t, "Path", seed, registry.EXPAND_SZ)
+	runInstallScriptFromPwsh(t, pwsh, r, root)
+	checkCanonicalRoot(t, root)
+	gotRoot, path := rawMachineEnvironment(t)
+	wantRoot := registryValue{value: root, kind: registry.SZ, exists: true}
+	if diff := cmp.Diff(wantRoot, gotRoot, cmp.AllowUnexported(registryValue{})); diff != "" {
+		t.Errorf("install.ps1(-GooGetRoot %q): machine GooGetRoot mismatch (-want +got):\n%s", root, diff)
+	}
+	wantPath := registryValue{value: seed + ";" + root, kind: registry.EXPAND_SZ, exists: true}
+	if diff := cmp.Diff(wantPath, path, cmp.AllowUnexported(registryValue{})); diff != "" {
+		t.Errorf("install.ps1(-GooGetRoot %q): machine Path mismatch (-want +got):\n%s", root, diff)
 	}
 }
 
@@ -3262,49 +3709,55 @@ func TestInstallScriptRemovesDenyAfterFailure(t *testing.T) {
 			// wantErr is a regular expression for the reported error.
 			wantErr string
 		}
-		failures := []failure{
+		check := func(t *testing.T, f failure) {
+			root := newRoot(t, "BU", "D:P(A;OICI;FA;;;BU)(A;OICI;FA;;;BA)")
+			before := ownerAndDACL(t, root)
+			directoriesBefore := programFilesACLDirectories(t)
+			env := guardMachineEnvironment(t)
+
+			o := f.o
+			o.snapshot = []string{root}
+			o.setEnvironment = env.mayUpdate
+			out, steps, err := replayRootPermissions(t, r, root, o)
+
+			if err == nil {
+				t.Errorf("Set-GooGetRootPermissions succeeded, want failure\n%s", out)
+			} else if !regexp.MustCompile(f.wantErr).MatchString(strings.Join(strings.Fields(out), " ")) {
+				t.Errorf("output does not match %q:\n%s", f.wantErr, out)
+			} else {
+				checkNoLanguageError(t, out)
+			}
+			if strings.Contains(out, "Could not remove the deny entry") || strings.Contains(out, "Kept the deny entry") {
+				t.Errorf("the deny entry was not removed:\n%s", out)
+			}
+			if denies := everyoneDenyACEs(t, ownerAndDACL(t, root)); len(denies) != 0 {
+				t.Errorf("deny entries for Everyone left on %s: %q", root, denies)
+			}
+			if n := len(steps); n == 0 || !isDenyRemoval(root, steps[n-1]) || steps[n-1].Exit != 0 {
+				t.Errorf("the last step does not remove the deny entry from %s", root)
+			}
+			checkIcaclsArguments(t, root, steps)
+			checkNarrowingOnly(t, root, before, canonicalRootACEs, steps)
+			checkNoNewACLDirectories(t, directoriesBefore)
+			env.unchanged(t)
+		}
+		for _, f := range []failure{
 			{name: "Deny", o: replayOptions{fail: "/deny"}, wantErr: `were not applied: icacls /deny`},
 			{name: "ACLDirectoryLock", o: replayOptions{fail: aclDirectoryPrefix + "[0-9]+ /inheritance:r"}, wantErr: `were not applied: icacls /inheritance:r`},
 			{name: "Restore", o: replayOptions{fail: "/restore"}, wantErr: `were not applied: icacls /restore`},
+		} {
+			t.Run(f.name, func(t *testing.T) { check(t, f) })
 		}
-		mutants := failureInjectionMutants(t, scriptRunner{host: r.host, runnerKind: fullCommand})
-		for i, m := range mutants {
-			failures = append(failures, failure{name: fmt.Sprintf("Statement%d", i+1), o: replayOptions{script: m}, wantErr: fmt.Sprintf("INJECTED FAILURE %d", i+1)})
-		}
-		for _, f := range failures {
-			t.Run(f.name, func(t *testing.T) {
-				root := newRoot(t, "BU", "D:P(A;OICI;FA;;;BU)(A;OICI;FA;;;BA)")
-				before := ownerAndDACL(t, root)
-				directoriesBefore := programFilesACLDirectories(t)
-				env := guardMachineEnvironment(t)
-
-				o := f.o
-				o.snapshot = []string{root}
-				o.setEnvironment = env.mayUpdate
-				out, steps, err := replayRootPermissions(t, r, root, o)
-
-				if err == nil {
-					t.Errorf("Set-GooGetRootPermissions succeeded, want failure\n%s", out)
-				} else if !regexp.MustCompile(f.wantErr).MatchString(strings.Join(strings.Fields(out), " ")) {
-					t.Errorf("output does not match %q:\n%s", f.wantErr, out)
-				} else {
-					checkNoLanguageError(t, out)
-				}
-				if strings.Contains(out, "Could not remove the deny entry") || strings.Contains(out, "Kept the deny entry") {
-					t.Errorf("the deny entry was not removed:\n%s", out)
-				}
-				if denies := everyoneDenyACEs(t, ownerAndDACL(t, root)); len(denies) != 0 {
-					t.Errorf("deny entries for Everyone left on %s: %q", root, denies)
-				}
-				if n := len(steps); n == 0 || !isDenyRemoval(root, steps[n-1]) || steps[n-1].Exit != 0 {
-					t.Errorf("the last step does not remove the deny entry from %s", root)
-				}
-				checkIcaclsArguments(t, root, steps)
-				checkNarrowingOnly(t, root, before, canonicalRootACEs, steps)
-				checkNoNewACLDirectories(t, directoriesBefore)
-				env.unchanged(t)
-			})
-		}
+		// Only the injected failures need a FullLanguage runner, to parse
+		// install.ps1, so only they skip where it can't run.
+		t.Run("Statements", func(t *testing.T) {
+			parser := scriptRunner{host: r.host, runnerKind: fullCommand}
+			requireFullLanguage(t, parser)
+			for i, m := range failureInjectionMutants(t, parser) {
+				f := failure{name: fmt.Sprintf("Statement%d", i+1), o: replayOptions{script: m}, wantErr: fmt.Sprintf("INJECTED FAILURE %d", i+1)}
+				t.Run(f.name, func(t *testing.T) { check(t, f) })
+			}
+		})
 	})
 }
 

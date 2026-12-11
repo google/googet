@@ -1,8 +1,14 @@
-{{$version := "3.5.0@0" -}}
+{{/* .github/workflows/release.yml takes the release notes from the first releaseNotes entry, which must start with the version, and the indented entries after it; keep their format. */ -}}
+{{/* .github/workflows/release.yml reads the version from the next line; keep its format. */ -}}
+{{$version := "3.5.1@0" -}}
+{{/* Pass -var:arch=arm64 to goopack to build the arm64 package; any other arch fails to build. */ -}}
+{{$arch := "x86_64" -}}{{$goarch := "amd64" -}}
+{{if .arch}}{{$arch = .arch}}{{end -}}
+{{if eq $arch "arm64"}}{{$goarch = "arm64"}}{{else if ne $arch "x86_64"}}{{$goarch = "unsupported"}}{{end -}}
 {
   "name": "googet",
   "version": "{{$version}}",
-  "arch": "x86_64",
+  "arch": "{{$arch}}",
   "authors": "ajackura@google.com",
   "license": "http://www.apache.org/licenses/LICENSE-2.0",
   "description": "GooGet Package Manager",
@@ -15,10 +21,40 @@
     "path": "install.ps1"
   },
   "releaseNotes": [
-    "3.5.0  - Feat: Read zstd-compressed packages (detected from the magic bytes) as well as gzip.",
+    "3.5.1  - Fix: install.ps1 now preserves unexpanded %VAR% entries and the registry value type when adding GooGetRoot to the machine Path, does not add the root again when %GooGetRoot% already expands to it, and fails closed if the machine Path is missing, unreadable or inconsistent.",
+    "3.5.0  - Feat: Retry stalled and failed package downloads. The stalltimeout googet.conf option (default 2m) sets how long a download may receive no data before it is retried.",
+    "       - Feat: Installers, uninstallers and verify commands run in a Windows Job Object (a process group on Linux and macOS), so a timeout or interrupt also stops the processes they started; on Windows they also stop if googet exits. The installtimeout option (default 4h, 0 disables) stops a command that runs longer.",
+    "       - Feat: On Windows, an inactivity watchdog notices installers that make no progress for inactivitytimeout (default 5m). inactivitymode is monitor (default; logs a warning), enforce (stops the installer) or off. Output, CPU time, I/O, new processes and Windows Installer and servicing work count as progress; an installer waiting on a dialog nobody can answer does not.",
+    "       - Feat: A failed install rolls back the files it copied and restores the files it replaced.",
+    "       - Feat: Read zstd-compressed packages (detected from the magic bytes) as well as gzip.",
     "       - Add the goopack -compression flag (gzip or zstd); gzip remains the default. Older clients cannot read zstd packages.",
-    "       - Fix: 'googet verify' no longer fails with EOF when running the verify command from a cached package.",
-    "       - Fix: gooserve closes package files after indexing them.",
+    "       - Feat: Packages can set Homepage, HelpURL and Bugtracker in their spec; 'googet available -info' and 'googet installed -info' show them.",
+    "       - Feat: 'googet remove -dry_run', 'addrepo -dry_run' and 'rmrepo -dry_run' run without administrator rights once googet.db exists. Read-only commands run without administrator rights open the database and repo cache read-only and write nothing.",
+    "       - Change: install.ps1 sets the GooGet root permissions using well-known SIDs, so it works on any Windows display language. It keeps extra read-only permission entries, removes entries that allow more than reading, makes Administrators the owner of files directly in the root, repos and cache whose permissions let others change them and resets their permissions, and makes Administrators the owner of any such file owned by someone other than Administrators, SYSTEM or TrustedInstaller. A failed permission step now fails the install.",
+    "       - Change: GooGetRoot must be on a local volume; install.ps1 refuses network (UNC) paths.",
+    "       - Change: On Windows, googet creates and repairs its root, repos and cache with a protected ACL, makes Administrators the owner of the files it creates, and checks the files in its root before using them. googet.conf or repo files it does not trust are renamed aside and the run fails so an administrator can check them.",
+    "       - Change: googet creates its root only after the administrator check, so a run without administrator rights never creates it.",
+    "       - Change: An unreadable googet.conf is now an error for every command instead of a crash.",
+    "       - Change: A flag after a package name is now a usage error (exit status 2); put flags before package names. 'update', 'check', 'clean' and 'listrepos' reject positional arguments.",
+    "       - Change: googet keeps five rotated log files of up to 25 MiB instead of one of 10 MiB, and a failed log rotation no longer stops googet.",
+    "       - Change: 'googet remove' downloads a package again only when its uninstall command needs the package, keeps the uninstall logs when an uninstall fails, and suggests -skip_uninstaller when a needed package can no longer be downloaded.",
+    "       - Change: googet picks the same repo every time when several carry a package: the highest priority wins, now also when 'install', 'update' and 'download' look up the repo of the chosen version, and an exact tie of priority, version and architecture goes to the repo with the alphabetically first URL. On a priority tie, a version that parses is preferred over one that does not.",
+    "       - Change: Installing a package whose dependencies depend back on it now fails with a dependency cycle error. Before, such an install could go through by first installing another version or architecture of the package that met the dependency and then replacing it.",
+    "       - Change: The Go module path is now github.com/google/googet/v3, matching the release version. Go code that imports github.com/google/googet/v2 must change its imports.",
+    "       - Fix: Downloads that fail permanently (for example HTTP 404) are no longer retried, a failed download no longer leaves an empty package file, and a GCS download never deletes a directory at its destination.",
+    "       - Fix: googet uses its own HTTP client instead of changing the process-wide default, and no longer retries a request that timed out.",
+    "       - Fix: Package paths that would land outside the extraction directory are rejected.",
+    "       - Fix: Repo files and the repo index cache are written atomically, a damaged cache entry is fetched again, and files that a reader may hold open are renamed aside before they are removed.",
+    "       - Fix: googet database connections use a busy timeout and TRUNCATE journal mode.",
+    "       - Fix: 'googet install' uses the providing package's name and checks dependency versions against Provides versions.",
+    "       - Fix: -db_only installs record real file checksums, 'install -reinstall' writes nothing when it does not reinstall, and addrepo keeps the repo file inside the repos directory.",
+    "       - Fix: 'googet verify' no longer crashes when a package is not installed, and no longer fails with EOF when running the verify command from a cached package.",
+    "       - Fix: Stale files from an upgrade are removed through the same checks as other files, verify closes directory handles, and gooserve closes package files after indexing them.",
+    "       - Fix: A dependency cycle (for example A depends on B and B depends on A) no longer crashes 'googet install', 'googet update', the install prompt or -dry_run. Installing or updating a package on a cycle, or one whose dependencies need a different version of it, fails with an error naming the packages and versions, and nothing on the cycle is installed.",
+    "       - Fix: 'googet remove' no longer crashes or hangs on a dependency cycle. A dependency of the package being removed that depends on it in turn is removed before it, and dependent packages that depend on each other in a cycle are all removed. Dependent packages are removed in a fixed order, and the removal no longer hangs when one package being removed names another package being removed both with and without its architecture.",
+    "       - Fix: A Replaces entry without an architecture refers to the installed package's architecture, so packages that depend on the replaced package by its architecture are removed with it, and a dependency cycle back to it is recognized.",
+    "       - Fix: For local roots, the gooserve index records package paths relative to the server, so clients can download the packages it serves. gooserve also finds packages under a bucket-only GCS root.",
+    "       - Fix: For GCS roots with a folder, the gooserve index records package paths relative to the root folder, so clients no longer repeat the folder in download URLs. The index must be at <root>/<repo_name>/index, where -save_index writes it (a trailing slash on a GCS -root is ignored); an index copied to <root>/index must move there. gooserve also no longer lists sibling folders, such as <folder>_old, when -package_path is empty.",
     "3.4.3  - Fix: Fix semver versioning to not push version numbers by 1 decimal place.",
     "3.4.2  - Fix: 'googet update' installs the replacement package when an installed package is now provided by a package with a different name.",
     "       - Security: Bump github.com/go-jose/go-jose/v4 to v4.1.6 to fix CVE-2026-116587.",
@@ -99,8 +135,8 @@
   }],
   "build": {
     "windows":  "c:/Windows/System32/cmd.exe",
-    "windowsArgs": ["/c", "go build -ldflags=-X=main.version={{$version}} -o googet.exe"],
+    "windowsArgs": ["/c", "set GOOS=windows&& set GOARCH={{$goarch}}&& go build -ldflags=-X=main.version={{$version}} -o googet.exe"],
     "linux": "/bin/bash",
-    "linuxArgs": ["-c", "GOOS=windows go build -ldflags='-X main.version={{$version}}'"]
+    "linuxArgs": ["-c", "GOOS=windows GOARCH={{$goarch}} go build -ldflags='-X main.version={{$version}}' -o googet.exe"]
   }
 }

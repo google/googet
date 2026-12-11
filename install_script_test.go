@@ -14,6 +14,7 @@ limitations under the License.
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -53,12 +54,15 @@ type psHost struct {
 	exe string
 }
 
+// powerShell7Name is the name of the PowerShell 7 host.
+const powerShell7Name = "PowerShell7"
+
 // powerShellHosts returns Windows PowerShell and PowerShell 7 on Windows, and
 // PowerShell 7 elsewhere.
 var powerShellHosts = sync.OnceValue(func() []psHost {
-	candidates := []psHost{{name: "PowerShell7", exe: "pwsh"}}
+	candidates := []psHost{{name: powerShell7Name, exe: "pwsh"}}
 	if runtime.GOOS == "windows" {
-		candidates = []psHost{{name: "WindowsPowerShell", exe: "powershell.exe"}, {name: "PowerShell7", exe: "pwsh.exe"}}
+		candidates = []psHost{{name: "WindowsPowerShell", exe: "powershell.exe"}, {name: powerShell7Name, exe: "pwsh.exe"}}
 	}
 	var hosts []psHost
 	for _, h := range candidates {
@@ -70,6 +74,16 @@ var powerShellHosts = sync.OnceValue(func() []psHost {
 	}
 	return hosts
 })
+
+// powerShell7 returns the PowerShell 7 host of powerShellHosts.
+func powerShell7(t *testing.T) psHost {
+	t.Helper()
+	i := slices.IndexFunc(powerShellHosts(), func(h psHost) bool { return h.name == powerShell7Name })
+	if i < 0 {
+		t.Fatalf("powerShellHosts has no %s", powerShell7Name)
+	}
+	return powerShellHosts()[i]
+}
 
 // requireHost skips the test if h was not found, except on GitHub Actions,
 // where both hosts are installed and a skip would hide a failure.
@@ -95,7 +109,138 @@ func installScriptPath(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return p
+	if !slices.ContainsFunc(powerShellHosts(), enforcesConstrainedLanguage) {
+		return p
+	}
+	// Under an application control policy, the language mode a script runs
+	// in depends on where it is. Run a copy from the test's temporary
+	// directory, where the canaries of requireConstrainedLanguage and
+	// requireFullLanguage run, so that they show the mode install.ps1 runs
+	// in.
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "install.ps1")
+	if err := os.WriteFile(dst, b, 0644); err != nil {
+		t.Fatal(err)
+	}
+	return dst
+}
+
+// hostCommandModes caches hostCommandMode for each PowerShell executable.
+var hostCommandModes sync.Map
+
+// hostCommandMode returns the language mode that a -Command session of h
+// starts in, or an empty string if it can't be determined. Tests replace it.
+var hostCommandMode = func(h psHost) string {
+	if h.exe == "" {
+		return ""
+	}
+	if mode, ok := hostCommandModes.Load(h.exe); ok {
+		return mode.(string)
+	}
+	out, _ := exec.Command(h.exe, "-ExecutionPolicy", "Bypass", "-NonInteractive", "-NoProfile", "-Command",
+		"Write-Output ('"+languageModeMarker+"' + $ExecutionContext.SessionState.LanguageMode)").CombinedOutput()
+	_, mode := splitLanguageMode(string(out))
+	stored, _ := hostCommandModes.LoadOrStore(h.exe, mode)
+	return stored.(string)
+}
+
+// enforcesConstrainedLanguage reports whether -Command sessions of h start in
+// ConstrainedLanguage, as they do on a machine whose application control
+// policy enforces it. There, the language mode can't be changed from inside
+// the session, and FullLanguage can't be reached with -Command.
+func enforcesConstrainedLanguage(h psHost) bool {
+	return hostCommandMode(h) == constrainedLanguage
+}
+
+// skipUnderEnforcedPolicy skips the test because of reason, which applies
+// only on machines whose policy enforces ConstrainedLanguage. It fails
+// instead on GitHub Actions, whose runners have no such policy, so a skip
+// there would hide a failure.
+func skipUnderEnforcedPolicy(t *testing.T, h psHost, reason string) {
+	t.Helper()
+	if os.Getenv("GITHUB_ACTIONS") != "" {
+		t.Fatalf("%s enforces ConstrainedLanguage on GitHub Actions: %s", h.name, reason)
+	}
+	t.Skipf("%s: this machine's policy enforces ConstrainedLanguage for -Command: %s", h.name, reason)
+}
+
+// Reasons that requireFullLanguage skips a FullLanguage runner.
+const (
+	fullLanguageCommandReason = "FullLanguage -Command runners can't run"
+	fullLanguageFileReason    = "-File scripts in the test's temporary directory, where install.ps1 is copied, don't run in FullLanguage"
+)
+
+// fileCanaryResult is the outcome of running canaryScript with -File.
+type fileCanaryResult struct {
+	// problem describes why the canary didn't complete, or is empty if it
+	// did, which shows that -File scripts where it is run in FullLanguage.
+	problem string
+	// blocked reports whether the canary failed the way it does in
+	// ConstrainedLanguage, rather than in some other way, such as the host
+	// not starting.
+	blocked bool
+}
+
+// fileCanaryResults caches fileCanary for each PowerShell executable.
+var fileCanaryResults sync.Map
+
+// fileCanary runs canaryScript with -File from dir in h. The result is cached
+// for each host, as every dir is a test's temporary directory. Tests replace
+// it.
+var fileCanary = func(h psHost, dir string) fileCanaryResult {
+	if c, ok := fileCanaryResults.Load(h.exe); ok {
+		return c.(fileCanaryResult)
+	}
+	var c fileCanaryResult
+	if script, err := writeCanary(dir); err != nil {
+		c.problem = err.Error()
+	} else {
+		out, err := exec.Command(h.exe, fileArgs(script, nil)...).CombinedOutput()
+		c = classifyFileCanary(h, string(out), err)
+	}
+	stored, _ := fileCanaryResults.LoadOrStore(h.exe, c)
+	return stored.(fileCanaryResult)
+}
+
+// classifyFileCanary returns the result of a -File canary run in h that
+// printed out and returned err. The canary is blocked if it failed the way it
+// does in ConstrainedLanguage, and broken if it failed any other way.
+func classifyFileCanary(h psHost, out string, err error) fileCanaryResult {
+	completed := strings.Contains(out, canaryCompleted)
+	if err == nil && completed {
+		return fileCanaryResult{}
+	}
+	return fileCanaryResult{
+		problem: fmt.Sprintf("-File canary failed in %s: error %v\n%s", h.name, err, out),
+		blocked: strings.Contains(out, constrainedLanguageSignature) && !completed,
+	}
+}
+
+// requireFullLanguage skips the test if r is a FullLanguage runner that can't
+// run in FullLanguage on a machine that enforces ConstrainedLanguage for
+// -Command. A -Command runner never can there. A -File runner can only if
+// -File scripts in a test's temporary directory, where installScriptPath
+// copies install.ps1, run in FullLanguage. It fails the test if the -File
+// canary fails other than the way it does in ConstrainedLanguage.
+func requireFullLanguage(t *testing.T, r scriptRunner) {
+	t.Helper()
+	if r.mode != fullLanguage || !enforcesConstrainedLanguage(r.host) {
+		return
+	}
+	if !r.file {
+		skipUnderEnforcedPolicy(t, r.host, fullLanguageCommandReason)
+	}
+	c := fileCanary(r.host, t.TempDir())
+	if c.problem == "" {
+		return
+	}
+	if c.blocked {
+		skipUnderEnforcedPolicy(t, r.host, fullLanguageFileReason+": "+c.problem)
+	}
+	t.Fatalf("precondition: %s", c.problem)
 }
 
 // runnerKind is a language mode and a way to start scripts.
@@ -110,6 +255,7 @@ type runnerKind struct {
 var (
 	constrainedCommand = runnerKind{mode: constrainedLanguage}
 	fullCommand        = runnerKind{mode: fullLanguage}
+	fullFile           = runnerKind{mode: fullLanguage, file: true}
 )
 
 // constrainedKinds run the full scenario tables.
@@ -134,7 +280,9 @@ type scriptRunner struct {
 // prints the language mode and exits with $LASTEXITCODE.
 func (r scriptRunner) commandArgs(body string) []string {
 	var statements []string
-	if r.mode == constrainedLanguage {
+	// Setting the language mode fails in a session that already starts in
+	// ConstrainedLanguage, as it does under an enforcing policy.
+	if r.mode == constrainedLanguage && !enforcesConstrainedLanguage(r.host) {
 		statements = append(statements, "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'")
 	}
 	statements = append(statements,
@@ -205,6 +353,12 @@ func psInvocation(script string, args []string) string {
 	return strings.Join(words, " ")
 }
 
+// fileArgs returns the host arguments that run script with args through
+// -File.
+func fileArgs(script string, args []string) []string {
+	return append([]string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script}, args...)
+}
+
 // invoke runs script with args, with env added to the environment, and
 // returns its combined output.
 func (r scriptRunner) invoke(t *testing.T, env []string, script string, args ...string) (string, error) {
@@ -212,7 +366,7 @@ func (r scriptRunner) invoke(t *testing.T, env []string, script string, args ...
 	if !r.file {
 		return r.run(t, env, psInvocation(script, args))
 	}
-	cmd := exec.Command(r.host.exe, append([]string{"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script}, args...)...)
+	cmd := exec.Command(r.host.exe, fileArgs(script, args)...)
 	if len(env) != 0 {
 		cmd.Env = append(os.Environ(), env...)
 	}
@@ -220,53 +374,101 @@ func (r scriptRunner) invoke(t *testing.T, env []string, script string, args ...
 	return string(out), err
 }
 
+// canaryCompleted is the last line canaryScript prints.
+const canaryCompleted = "CANARY COMPLETED"
+
 // canaryScript fails only in ConstrainedLanguage, where calling a method of a
 // .NET type other than a core type is not allowed.
 const canaryScript = "$ErrorActionPreference = 'Stop'\r\n" +
 	"$null = [System.IO.Path]::GetFullPath('.')\r\n" +
-	"Write-Output 'CANARY COMPLETED'\r\n"
+	"Write-Output '" + canaryCompleted + "'\r\n"
 
-// canaryProblem runs canaryScript in r, both as a script and dot-sourced, and
-// returns an empty string if the outcome matches r.mode, or a description of
-// the difference otherwise.
-func canaryProblem(r scriptRunner, dir string) string {
+// constrainedLanguageSignature is part of the error that canaryScript fails
+// with in ConstrainedLanguage.
+const constrainedLanguageSignature = "core types"
+
+// writeCanary writes canaryScript to dir and returns its path.
+func writeCanary(dir string) (string, error) {
 	script := filepath.Join(dir, "canary.ps1")
-	if err := os.WriteFile(script, []byte(canaryScript), 0644); err != nil {
-		return err.Error()
+	return script, os.WriteFile(script, []byte(canaryScript), 0644)
+}
+
+// tempDirFullLanguageReason is why ConstrainedLanguage tests skip where
+// scripts in the test's temporary directory run in FullLanguage although the
+// host enforces ConstrainedLanguage for -Command.
+const tempDirFullLanguageReason = "scripts in the test's temporary directory run in FullLanguage, so these tests can't run install.ps1 in ConstrainedLanguage"
+
+// canaryResult is the outcome of running canaryScript in a runner.
+type canaryResult struct {
+	// problem describes how the outcome differs from the runner's language
+	// mode, or is empty if it matches.
+	problem string
+	// completed reports whether the canary completed in any run, which it
+	// does only in FullLanguage.
+	completed bool
+}
+
+// ranInFullLanguageUnderPolicy reports whether c, the result of running the
+// canary in r, shows that the canary ran in FullLanguage although r is a
+// ConstrainedLanguage runner whose host enforces ConstrainedLanguage for
+// -Command. There, a script's language mode depends on where the script is,
+// not on the runner. It is false for FullLanguage runners.
+func (c canaryResult) ranInFullLanguageUnderPolicy(r scriptRunner) bool {
+	return r.mode == constrainedLanguage && c.problem != "" && c.completed && enforcesConstrainedLanguage(r.host)
+}
+
+// runCanary runs canaryScript from dir in r, both as a script and
+// dot-sourced, and reports whether the outcome matches r.mode. Tests replace
+// it.
+var runCanary = func(r scriptRunner, dir string) canaryResult {
+	script, err := writeCanary(dir)
+	if err != nil {
+		return canaryResult{problem: err.Error()}
 	}
+	var c canaryResult
 	for _, operator := range []string{"&", "."} {
 		out, err := r.runRaw(nil, operator+" "+psQuote(script))
-		completed := strings.Contains(out, "CANARY COMPLETED")
+		completed := strings.Contains(out, canaryCompleted)
+		c.completed = c.completed || completed
 		switch r.mode {
 		case constrainedLanguage:
-			if err == nil || completed || !strings.Contains(out, "core types") {
-				return fmt.Sprintf("canary (%s) ran in %s %s: error %v\n%s", operator, r.host.name, r, err, out)
+			if err == nil || completed || !strings.Contains(out, constrainedLanguageSignature) {
+				c.problem = fmt.Sprintf("canary (%s) ran in %s %s: error %v\n%s", operator, r.host.name, r, err, out)
+				return c
 			}
 		case fullLanguage:
 			if _, mode := splitLanguageMode(out); err != nil || !completed || mode != fullLanguage {
-				return fmt.Sprintf("canary (%s) failed in %s %s: error %v\n%s", operator, r.host.name, r, err, out)
+				c.problem = fmt.Sprintf("canary (%s) failed in %s %s: error %v\n%s", operator, r.host.name, r, err, out)
+				return c
 			}
 		}
 	}
-	return ""
+	return c
 }
 
-// canaryResults caches canaryProblem for each host and language mode.
+// canaryResults caches runCanary for each host and language mode.
 var canaryResults sync.Map
 
 // requireConstrainedLanguage fails the test unless a script that calls a .NET
 // method fails when r runs it, which shows that scripts r runs really run in
-// ConstrainedLanguage. It never skips.
+// ConstrainedLanguage. It skips instead, through skipUnderEnforcedPolicy, if
+// the host enforces ConstrainedLanguage for -Command but the script runs in
+// FullLanguage.
 func requireConstrainedLanguage(t *testing.T, r scriptRunner) {
 	t.Helper()
 	key := r.host.exe + "|" + r.String()
-	problem, ok := canaryResults.Load(key)
+	v, ok := canaryResults.Load(key)
 	if !ok {
-		problem, _ = canaryResults.LoadOrStore(key, canaryProblem(r, t.TempDir()))
+		v, _ = canaryResults.LoadOrStore(key, runCanary(r, t.TempDir()))
 	}
-	if problem != "" {
-		t.Fatalf("precondition: %s", problem)
+	c := v.(canaryResult)
+	if c.problem == "" {
+		return
 	}
+	if c.ranInFullLanguageUnderPolicy(r) {
+		skipUnderEnforcedPolicy(t, r.host, tempDirFullLanguageReason)
+	}
+	t.Fatalf("precondition: %s", c.problem)
 }
 
 // forEachRunner runs fn in a <host>/<kind> subtest for each PowerShell host
@@ -279,6 +481,7 @@ func forEachRunner(t *testing.T, kinds []runnerKind, fn func(*testing.T, scriptR
 				t.Run(k.String(), func(t *testing.T) {
 					requireHost(t, h)
 					r := scriptRunner{host: h, runnerKind: k}
+					requireFullLanguage(t, r)
 					if r.mode == constrainedLanguage {
 						requireConstrainedLanguage(t, r)
 					}
@@ -331,9 +534,17 @@ func TestInstallScriptConstrainedLanguageCanary(t *testing.T) {
 		t.Run(h.name, func(t *testing.T) {
 			requireHost(t, h)
 			for _, k := range []runnerKind{constrainedCommand, fullCommand} {
-				if problem := canaryProblem(scriptRunner{host: h, runnerKind: k}, t.TempDir()); problem != "" {
-					t.Error(problem)
-				}
+				t.Run(k.String(), func(t *testing.T) {
+					r := scriptRunner{host: h, runnerKind: k}
+					requireFullLanguage(t, r)
+					c := runCanary(r, t.TempDir())
+					if c.ranInFullLanguageUnderPolicy(r) {
+						skipUnderEnforcedPolicy(t, h, tempDirFullLanguageReason)
+					}
+					if c.problem != "" {
+						t.Error(c.problem)
+					}
+				})
 			}
 		})
 	}
@@ -378,17 +589,17 @@ foreach ($node in $ast.FindAll({ $true }, $true)) {
 Write-Output 'GUARD COMPLETED'
 `
 
-// languageGuardViolations runs languageGuardScript on script in r and returns
-// the violations it reports.
-func languageGuardViolations(t *testing.T, r scriptRunner, script string) []string {
+// guardViolations runs guardScript on targetScript in r and returns the
+// VIOLATION lines it reports.
+func guardViolations(t *testing.T, r scriptRunner, label, guardScript, targetScript string) []string {
 	t.Helper()
 	guard := filepath.Join(t.TempDir(), "guard.ps1")
-	if err := os.WriteFile(guard, []byte(languageGuardScript), 0644); err != nil {
-		t.Fatal(err)
+	if err := os.WriteFile(guard, []byte(guardScript), 0644); err != nil {
+		t.Fatalf("writing %s script: %v", label, err)
 	}
-	out, err := r.invoke(t, nil, guard, "-Path", script)
+	out, err := r.invoke(t, nil, guard, "-Path", targetScript)
 	if err != nil || !strings.Contains(out, "GUARD COMPLETED") {
-		t.Fatalf("language guard on %s failed: %v\n%s", script, err, out)
+		t.Fatalf("%s on %s failed: %v\n%s", label, targetScript, err, out)
 	}
 	var violations []string
 	for _, line := range strings.Split(out, "\n") {
@@ -397,6 +608,13 @@ func languageGuardViolations(t *testing.T, r scriptRunner, script string) []stri
 		}
 	}
 	return violations
+}
+
+// languageGuardViolations runs languageGuardScript on script in r and returns
+// the violations it reports.
+func languageGuardViolations(t *testing.T, r scriptRunner, script string) []string {
+	t.Helper()
+	return guardViolations(t, r, "language guard", languageGuardScript, script)
 }
 
 func TestInstallScriptLanguageGuard(t *testing.T) {
@@ -426,6 +644,66 @@ func TestInstallScriptLanguageGuard(t *testing.T) {
 				}
 				if violations := languageGuardViolations(t, r, mutant); len(violations) == 0 {
 					t.Errorf("language guard found nothing in a function with %q", m.construct)
+				}
+			})
+		}
+	})
+}
+
+// importModuleGuardScript checks that every Import-Module call in $Path loads
+// its module from a $PSHOME-rooted Join-Path expression rather than a bare
+// module name, so a PSModulePath inherited from another PowerShell version
+// cannot select an incompatible copy of the module.
+const importModuleGuardScript = `param([string]$Path)
+$ErrorActionPreference = 'Stop'
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
+foreach ($e in $errors) {
+  Write-Output ('VIOLATION line ' + $e.Extent.StartLineNumber + ': parse error: ' + $e.Message)
+}
+$commands = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
+foreach ($cmd in $commands) {
+  $name = $cmd.GetCommandName()
+  if ($name -and ($name -match '^(?:Microsoft\.PowerShell\.Core\\)?(?:Import-Module|ipmo)$')) {
+    $text = $cmd.Extent.Text
+    if (($text -notmatch '\$PSHOME') -or ($text -notmatch 'Join-Path') -or ($text -notmatch "'Modules'")) {
+      Write-Output ('VIOLATION line ' + $cmd.Extent.StartLineNumber + ': Import-Module must use a $PSHOME Modules Join-Path: ' + $text)
+    }
+  }
+}
+Write-Output 'GUARD COMPLETED'
+`
+
+func importModuleGuardViolations(t *testing.T, r scriptRunner, script string) []string {
+	t.Helper()
+	return guardViolations(t, r, "import-module guard", importModuleGuardScript, script)
+}
+
+func TestInstallScriptImportModuleGuard(t *testing.T) {
+	forEachRunner(t, []runnerKind{fullCommand}, func(t *testing.T, r scriptRunner) {
+		script := installScriptPath(t)
+		if violations := importModuleGuardViolations(t, r, script); len(violations) != 0 {
+			t.Errorf("install.ps1 has Import-Module calls without a $PSHOME-rooted path:\n%s", strings.Join(violations, "\n"))
+		}
+		original, err := os.ReadFile(script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range []struct{ name, stmt string }{
+			{name: "BarePositional", stmt: "Import-Module CimCmdlets"},
+			{name: "BareNamed", stmt: "Import-Module -Name 'CimCmdlets'"},
+			{name: "AliasIpmo", stmt: "ipmo CimCmdlets"},
+			{name: "ModuleQualified", stmt: `Microsoft.PowerShell.Core\Import-Module CimCmdlets`},
+		} {
+			t.Run(m.name, func(t *testing.T) {
+				mutant := filepath.Join(t.TempDir(), "install.ps1")
+				src := string(original) + "\r\nfunction Invoke-ImportMutant {\r\n  " + m.stmt + "\r\n}\r\n"
+				if err := os.WriteFile(mutant, []byte(src), 0644); err != nil {
+					t.Fatal(err)
+				}
+				if violations := importModuleGuardViolations(t, r, mutant); len(violations) == 0 {
+					t.Errorf("importModuleGuardViolations(%q) = [], want non-empty violations", m.stmt)
 				}
 			})
 		}
@@ -814,11 +1092,659 @@ func TestInstallScriptPathWithRoot(t *testing.T) {
 		{name: "TrailingBackslash", path: `C:\Windows;C:\GooGet\`, root: `C:\GooGet`, want: "UNCHANGED"},
 		{name: "TrailingBackslashes", path: `C:\GooGet\\;C:\Windows`, root: `C:\GooGet`, want: "UNCHANGED"},
 		{name: "LongerEntryWithBackslash", path: `C:\Windows;C:\GooGet2\`, root: `C:\GooGet`, want: `C:\Windows;C:\GooGet2\;C:\GooGet`},
+		{name: "Empty", path: "", root: `C:\GooGet`, want: `C:\GooGet`},
+		{name: "TrailingSemicolon", path: `C:\Windows;`, root: `C:\GooGet`, want: `C:\Windows;C:\GooGet`},
+		{name: "TrailingDoubleSemicolon", path: `C:\Windows;;`, root: `C:\GooGet`, want: `C:\Windows;;C:\GooGet`},
+		{name: "PreservesVariableEntry", path: `%SystemRoot%\System32;%SystemRoot%`, root: `C:\GooGet`, want: `%SystemRoot%\System32;%SystemRoot%;C:\GooGet`},
 	} {
 		expr := fmt.Sprintf("& { $p = Get-GooGetPathWithRoot %s %s; if ($null -eq $p) { 'UNCHANGED' } else { $p } }", psQuote(tc.path), psQuote(tc.root))
 		cases = append(cases, evalCase{name: tc.name, expr: expr, want: tc.want})
 	}
+
+	// Non-ASCII and long (~16K) raw paths are compared inside PowerShell so
+	// console output encoding and line lengths cannot distort the result.
+	nonASCII := `C:\Prüfung\工具;%SystemRoot%`
+	cases = append(cases, evalCase{
+		name: "PreservesNonASCII",
+		expr: fmt.Sprintf(`& { $want = %s; $p = Get-GooGetPathWithRoot %s %s; if ($p -ceq $want) { 'OK' } elseif ($null -eq $p) { 'MISMATCH:null' } else { "MISMATCH:len=$($p.Length),wantLen=$($want.Length)" } }`,
+			psQuote(nonASCII+`;C:\GooGet`), psQuote(nonASCII), psQuote(`C:\GooGet`)),
+		want: "OK",
+	})
+	// Build the ~16K raw Path inside PowerShell so the test command line stays
+	// under Windows's CreateProcess 32,767-character limit.
+	cases = append(cases, evalCase{
+		name: "PreservesLongPath",
+		expr: `& { $raw = '%SystemRoot%' + (';C:\LongGooGetSegment' * 750); $want = $raw + ';C:\GooGet'; $p = Get-GooGetPathWithRoot $raw 'C:\GooGet'; if ($p -ceq $want) { 'OK' } elseif ($null -eq $p) { 'MISMATCH:null' } else { "MISMATCH:len=$($p.Length),wantLen=$($want.Length)" } }`,
+		want: "OK",
+	})
 	checkEvalCases(t, cases)
+}
+
+func TestInstallScriptExpandedPathHasOtherEntry(t *testing.T) {
+	var cases []evalCase
+	for _, tc := range []struct {
+		name, raw, expanded, target, want string
+	}{
+		{name: "EmptyExpanded", raw: "", expanded: "", target: `C:\GooGet`, want: "False"},
+		{name: "OnlyRootVarExpanded", raw: `C:\Windows;%GooGetRoot%`, expanded: `C:\Windows;C:\GooGet`, target: `C:\GooGet`, want: "False"},
+		{name: "OnlyRootVarLowercaseTrailingBackslash", raw: `C:\Windows;%googetroot%\`, expanded: `C:\Windows;C:\GooGet\`, target: `C:\GooGet`, want: "False"},
+		{name: "OtherVarExpandsToRoot", raw: `C:\Windows;%ProgramData%\GooGet`, expanded: `C:\Windows;C:\ProgramData\GooGet`, target: `C:\ProgramData\GooGet`, want: "True"},
+		{name: "OtherVarAtIndexZeroCaseAndTrailingBackslash", raw: `%ProgramData%\GooGet\;C:\Windows`, expanded: `c:\programdata\googet\\;C:\Windows`, target: `C:\ProgramData\GooGet`, want: "True"},
+		{name: "RootVarAndLiteralRoot", raw: `C:\Windows;%GooGetRoot%;C:\GooGet`, expanded: `C:\Windows;C:\GooGet;C:\GooGet`, target: `C:\GooGet`, want: "True"},
+		{name: "RootVarAndOtherVarToRoot", raw: `C:\Windows;%GooGetRoot%;%ProgramData%\GooGet`, expanded: `C:\Windows;C:\ProgramData\GooGet;C:\ProgramData\GooGet`, target: `C:\ProgramData\GooGet`, want: "True"},
+		{name: "RootVarLongerNameCountsAsOther", raw: `C:\Windows;%GooGetRoot%2`, expanded: `C:\Windows;C:\GooGet`, target: `C:\GooGet`, want: "True"},
+		{name: "EntryCountMismatchFallsBack", raw: `%MULTI%`, expanded: `C:\Windows;C:\GooGet`, target: `C:\GooGet`, want: "True"},
+	} {
+		expr := fmt.Sprintf("Test-GooGetExpandedPathHasOtherEntry %s %s %s", psQuote(tc.raw), psQuote(tc.expanded), psQuote(tc.target))
+		cases = append(cases, evalCase{name: tc.name, expr: expr, want: tc.want})
+	}
+	checkEvalCases(t, cases)
+}
+
+func TestInstallScriptStoredPathConsistent(t *testing.T) {
+	// Encode CR/LF as [char] casts so -Command arguments stay single-line;
+	// keeping the leading '' ensures PowerShell performs string concatenation.
+	psArg := func(s string) string {
+		if !strings.ContainsAny(s, "\r\n") {
+			return psQuote(s)
+		}
+		expr := strings.ReplaceAll(psQuote(s), "\r", "' + [char]13 + '")
+		expr = strings.ReplaceAll(expr, "\n", "' + [char]10 + '")
+		return "(" + expr + ")"
+	}
+	var cases []evalCase
+	for _, tc := range []struct {
+		name, raw, expanded string
+		want                string
+	}{
+		{name: "Identical", raw: `C:\Windows;C:\Tools`, expanded: `C:\Windows;C:\Tools`, want: "True"},
+		{name: "IdenticalEmpty", raw: "", expanded: "", want: "True"},
+		{name: "RegSZWithVar", raw: `C:\Windows;%SystemRoot%\x`, expanded: `C:\Windows;%SystemRoot%\x`, want: "True"},
+		{name: "ExpandedAtVar", raw: `C:\Windows;%SystemRoot%\x;C:\Prüfung\工具`, expanded: `C:\Windows;C:\Windows\x;C:\Prüfung\工具`, want: "True"},
+		{name: "ExpandedPrefixAndSuffixWithRegexChars", raw: `C:\Program Files (x86)\[App]+$1.0\%VAR%\(bin)$2`, expanded: `C:\Program Files (x86)\[App]+$1.0\Expanded\(bin)$2`, want: "True"},
+		{name: "ExpandedLonePercentBeforeVarPreservesOuterText", raw: `C:\100%foo%SystemRoot%\bar`, expanded: `C:\100%fooC:\Windows\bar`, want: "True"},
+		{name: "ExpandedMultipleVarsPreservesOuterText", raw: `C:\Pre\%A%\Mid\%B%\Post`, expanded: `C:\Pre\One\Mid\Two\Post`, want: "True"},
+		{name: "ExpandedValueContainingNewline", raw: `C:\Pre\%VAR%\Post`, expanded: "C:\\Pre\\One\nTwo\\Post", want: "True"},
+		{name: "RawMultiVarWithNewlineBetweenVars", raw: "C:\\Pre\\%A%\n%B%\\Post", expanded: "C:\\Pre\\One\nTwo\\Post", want: "True"},
+		{name: "TruncatedSuffixFailsClosed", raw: `%SystemRoot%\system32`, expanded: `C:\Windows\system32\Wbem`, want: "False"},
+		{name: "MismatchedPrefixFailsClosed", raw: `C:\Wrong\%SystemRoot%\x`, expanded: `C:\Right\C:\Windows\x`, want: "False"},
+		{name: "MismatchedSuffixFailsClosed", raw: `%SystemRoot%\Wrong`, expanded: `C:\Windows\Right`, want: "False"},
+		{name: "LeadingNewlineInExpandedFailsClosed", raw: `C:\Pre\%SystemRoot%\system32`, expanded: "\nC:\\Pre\\C:\\Windows\\system32", want: "False"},
+		{name: "TrailingNewlineInExpandedFailsClosed", raw: `%SystemRoot%\system32`, expanded: "C:\\Windows\\system32\n", want: "False"},
+		{name: "TrailingNewlineInRawFailsClosed", raw: "%SystemRoot%\\system32\n", expanded: `C:\Windows\system32`, want: "False"},
+		{name: "CaseMismatchInPrefixFailsClosed", raw: `c:\pre\%SystemRoot%\x`, expanded: `C:\pre\C:\Windows\x`, want: "False"},
+		{name: "RegexMetacharacterMismatchFailsClosed", raw: `C:\App.1\%VAR%\bin`, expanded: `C:\AppX1\Expanded\bin`, want: "False"},
+		{name: "OverlappingPrefixSuffixTruncatedFailsClosed", raw: `abc%VAR%bc`, expanded: `abc`, want: "False"},
+		{name: "CountMismatch", raw: `C:\Windows;C:\Tools`, expanded: `C:\Windows;C:\Tools;C:\Extra`, want: "False"},
+		{name: "VarExpandingToSemicolonFailsClosed", raw: `C:\Windows;%MULTI%`, expanded: `C:\Windows;C:\A;C:\B`, want: "False"},
+		{name: "NonVarEntryMismatch", raw: `C:\Stale;C:\Windows`, expanded: `C:\Fresh;C:\Windows`, want: "False"},
+		{name: "LonePercentMismatchFailsClosed", raw: `C:\100%Stale;C:\Windows`, expanded: `C:\100%Fresh;C:\Windows`, want: "False"},
+		{name: "EmptyPercentPairMismatchFailsClosed", raw: `C:\100%%Stale;C:\Windows`, expanded: `C:\100%%Fresh;C:\Windows`, want: "False"},
+		{name: "EmptyPercentPairSameOuterTextFailsClosed", raw: `C:\100%%Dir;C:\Windows`, expanded: `C:\100Dir;C:\Windows`, want: "False"},
+		{name: "TriplePercentSameOuterTextFailsClosed", raw: `C:\100%%%Dir;C:\Windows`, expanded: `C:\100Dir;C:\Windows`, want: "False"},
+		{name: "CaseMismatchWithoutVar", raw: `c:\windows`, expanded: `C:\Windows`, want: "False"},
+		{name: "EmptyRawNonEmptyExpanded", raw: "", expanded: `C:\Windows`, want: "False"},
+	} {
+		expr := fmt.Sprintf("Test-GooGetStoredPathConsistent %s %s", psArg(tc.raw), psArg(tc.expanded))
+		cases = append(cases, evalCase{name: tc.name, expr: expr, want: tc.want})
+	}
+	checkEvalCases(t, cases)
+}
+
+func TestInstallScriptRegQueryEntryParser(t *testing.T) {
+	var cases []evalCase
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		val   string
+		want  string
+	}{
+		{
+			name: "ExpandSZ",
+			lines: []string{
+				"",
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				`    Path    REG_EXPAND_SZ    %SystemRoot%\system32;C:\Tools`,
+				"",
+			},
+			val:  "Path",
+			want: `REG_EXPAND_SZ|%SystemRoot%\system32;C:\Tools`,
+		},
+		{
+			name: "UpperCaseNameMatches",
+			lines: []string{
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				`    PATH    REG_EXPAND_SZ    %SystemRoot%\system32`,
+			},
+			val:  "Path",
+			want: `REG_EXPAND_SZ|%SystemRoot%\system32`,
+		},
+		{
+			name: "TabSeparated",
+			lines: []string{
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				"    Path\tREG_EXPAND_SZ\t%SystemRoot%\\system32",
+			},
+			val:  "Path",
+			want: `REG_EXPAND_SZ|%SystemRoot%\system32`,
+		},
+		{
+			name: "PreservesLeadingSpacesInValue",
+			lines: []string{
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				`    Path    REG_EXPAND_SZ        C:\Leading`,
+			},
+			val:  "Path",
+			want: `REG_EXPAND_SZ|    C:\Leading`,
+		},
+		{
+			name: "SkipsPrefixNameMatch",
+			lines: []string{
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				`    PathExt    REG_SZ    .COM;.EXE`,
+				`    Path    REG_EXPAND_SZ    %SystemRoot%`,
+			},
+			val:  "Path",
+			want: `REG_EXPAND_SZ|%SystemRoot%`,
+		},
+		{
+			name: "RegSZEmptyValue",
+			lines: []string{
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				`    Path    REG_SZ    `,
+			},
+			val:  "Path",
+			want: "REG_SZ|",
+		},
+		{
+			name: "RegSZTrimmedEmptyValue",
+			lines: []string{
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				`    Path    REG_SZ`,
+			},
+			val:  "Path",
+			want: "REG_SZ|",
+		},
+		{
+			name: "GooGetRootSZ",
+			lines: []string{
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				`    GooGetRoot    REG_SZ    C:\ProgramData\GooGet`,
+			},
+			val:  "GooGetRoot",
+			want: `REG_SZ|C:\ProgramData\GooGet`,
+		},
+		{
+			name: "TrailingNonWhitespaceLineRejected",
+			lines: []string{
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				`    Path    REG_EXPAND_SZ    %SystemRoot%\system32`,
+				`C:\ContinuedOnNextLine`,
+			},
+			val:  "Path",
+			want: "ERROR: Cannot read registry entry for machine environment variable Path.",
+		},
+		{
+			name: "DuplicateMatchingLinesRejected",
+			lines: []string{
+				`    Path    REG_EXPAND_SZ    %SystemRoot%\system32`,
+				`    Path    REG_EXPAND_SZ    C:\Tools`,
+			},
+			val:  "Path",
+			want: "ERROR: Cannot read registry entry for machine environment variable Path.",
+		},
+		{
+			name: "LowercaseRegTypeRejected",
+			lines: []string{
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				`    Path    reg_expand_sz    C:\Windows`,
+			},
+			val:  "Path",
+			want: "ERROR: Cannot read registry entry for machine environment variable Path.",
+		},
+		{
+			name: "MalformedSpacingRejected",
+			lines: []string{
+				`HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`,
+				`    Path    REG_SZ   C:\Windows`,
+			},
+			val:  "Path",
+			want: "ERROR: Cannot read registry entry for machine environment variable Path.",
+		},
+		{
+			name:  "UnexpectedOutputThrows",
+			lines: []string{"something unrelated"},
+			val:   "Path",
+			want:  "ERROR: Cannot read registry entry for machine environment variable Path.",
+		},
+		{
+			name:  "InvalidNameRejected",
+			lines: []string{`    Path    REG_SZ    C:\Windows`},
+			val:   "Path.*",
+			want:  "ERROR: Invalid machine environment variable name: Path.*.",
+		},
+	} {
+		var quoted []string
+		for _, l := range tc.lines {
+			quoted = append(quoted, psQuote(l))
+		}
+		expr := fmt.Sprintf("& { $e = ConvertFrom-GooGetRegQueryEntry @(%s) %s; $e.Type + '|' + $e.Value }", strings.Join(quoted, ", "), psQuote(tc.val))
+		cases = append(cases, evalCase{name: tc.name, expr: expr, want: tc.want})
+	}
+	// Verify long (~16K) reg query output parses without truncation inside PowerShell.
+	cases = append(cases, evalCase{
+		name: "LongValue16K",
+		expr: `& { $val = '%SystemRoot%' + (';C:\LongGooGetSegment' * 750); $e = ConvertFrom-GooGetRegQueryEntry @('    Path    REG_EXPAND_SZ    ' + $val) 'Path'; if (($e.Type -ceq 'REG_EXPAND_SZ') -and ($e.Value -ceq $val)) { 'OK' } else { "MISMATCH:type=$($e.Type),len=$($e.Value.Length),wantLen=$($val.Length)" } }`,
+		want: "OK",
+	})
+	checkEvalCases(t, cases)
+}
+
+func TestInstallScriptMachineEnvironmentEntry(t *testing.T) {
+	checkEvalCases(t, []evalCase{
+		{
+			name: "LazyToolLookup",
+			expr: `& {
+  $script:reg = $null
+  $script:toolCalls = 0
+  function Get-GooGetSystemTool([string]$n) {
+    $script:toolCalls++
+    if ($n -cne 'reg.exe') { throw "unexpected tool: $n" }
+    return 'fake-reg'
+  }
+  function fake-reg {
+    if (($args -join '|') -cne 'query|HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment|/v|Path') {
+      throw "unexpected reg args: $($args -join ' ')"
+    }
+    $global:LASTEXITCODE = 0
+    '    Path    REG_EXPAND_SZ    %SystemRoot%'
+  }
+  try {
+    $e1 = Get-GooGetMachineEnvironmentEntry 'Path'
+    $e2 = Get-GooGetMachineEnvironmentEntry 'Path'
+    "$($script:toolCalls)|$($e1.Type)|$($e2.Value)"
+  } finally {
+    $script:reg = $null
+  }
+}`,
+			want: `1|REG_EXPAND_SZ|%SystemRoot%`,
+		},
+		{
+			name: "NonZeroExitThrows",
+			expr: `& {
+  $script:reg = 'fake-reg'
+  function fake-reg {
+    if (($args -join '|') -cne 'query|HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment|/v|Path') {
+      throw "unexpected reg args: $($args -join ' ')"
+    }
+    $global:LASTEXITCODE = 1
+    '    Path    REG_SZ    C:\Windows'
+  }
+  try {
+    Get-GooGetMachineEnvironmentEntry 'Path'
+  } finally {
+    $script:reg = $null
+    $global:LASTEXITCODE = 0
+  }
+}`,
+			want: "ERROR: Cannot read registry entry for machine environment variable Path: reg query exited with code 1.",
+		},
+	})
+}
+
+func TestInstallScriptSetEnvironmentMocked(t *testing.T) {
+	// Define the mocked-cmdlet harness once in setup so the combined command
+	// line stays well under Windows's CreateProcess 32,767-character limit.
+	const harness = `function Invoke-MockedSetEnvironment {
+  param([string]$envRoot, $impFn, $itemFn, $cimFn, $regFn, $setFn)
+  $savedEnvRoot = $env:GooGetRoot
+  $script:writes = @()
+  $script:importCalls = 0
+  $script:cimCalls = 0
+  $script:regQueries = @()
+  $script:cimImported = $false
+  $wantKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+  function Import-Module {
+    param($Name, $ErrorAction)
+    if ($Name -notmatch '[/\\]Modules[/\\]CimCmdlets$') { throw "unexpected Import-Module: $Name" }
+    $script:importCalls++
+    & $impFn
+  }
+  function Get-ItemProperty {
+    param([string]$LiteralPath, $ErrorAction)
+    if ($LiteralPath -cne $wantKey) { throw "unexpected Get-ItemProperty path: $LiteralPath" }
+    & $itemFn
+  }
+  function Get-CimInstance {
+    param([string]$ClassName, [string]$Filter, [int]$OperationTimeoutSec, $ErrorAction)
+    if (($ClassName -cne 'Win32_Environment') -or ($Filter -cne "Name='Path' AND SystemVariable=TRUE") -or ($OperationTimeoutSec -ne 30)) {
+      throw "unexpected Get-CimInstance: $ClassName / $Filter / $OperationTimeoutSec"
+    }
+    $script:cimCalls++
+    & $cimFn
+  }
+  function Get-GooGetMachineEnvironmentEntry {
+    param([string]$name)
+    $script:regQueries += $name
+    & $regFn
+  }
+  function Set-ItemProperty {
+    param([string]$LiteralPath, [string]$Name, [string]$Value, [string]$Type)
+    if ($LiteralPath -cne $wantKey) { throw "unexpected Set-ItemProperty path: $LiteralPath" }
+    & $setFn
+  }
+  try {
+    if ($envRoot -eq '') { Remove-Item Env:GooGetRoot -ErrorAction SilentlyContinue } else { $env:GooGetRoot = $envRoot }
+    Set-GooGetEnvironment 'C:\GooGet'
+    'OK|import=' + $script:importCalls + '|cim=' + $script:cimCalls + '|reg=' + ($script:regQueries -join ',') + '|writes=' + ($script:writes -join ',')
+  } catch {
+    'ERR:' + $_.Exception.Message + '|import=' + $script:importCalls + '|cim=' + $script:cimCalls + '|reg=' + ($script:regQueries -join ',') + '|writes=' + ($script:writes -join ',')
+  } finally {
+    if ($null -eq $savedEnvRoot) { Remove-Item Env:GooGetRoot -ErrorAction SilentlyContinue } else { $env:GooGetRoot = $savedEnvRoot }
+  }
+}`
+	type mockedEnvCase struct {
+		name    string
+		envRoot string
+		imp     string
+		item    string
+		cim     string
+		reg     string
+		set     string
+		want    string
+	}
+	runMocked := func(tc mockedEnvCase) string {
+		cimBody := tc.cim
+		if cimBody == "" {
+			cimBody = "throw 'unexpected CIM lookup'"
+		}
+		regBody := tc.reg
+		if regBody == "" {
+			regBody = "throw 'unexpected reg entry lookup'"
+		}
+		setBody := tc.set
+		if setBody == "" {
+			setBody = `$script:writes += ($Name + '=' + $Value + ':' + $Type)`
+		}
+		return fmt.Sprintf("Invoke-MockedSetEnvironment %s { %s } { %s } { %s } { %s } { %s }",
+			psQuote(tc.envRoot), tc.imp, tc.item, cimBody, regBody, setBody)
+	}
+
+	rawCases := []mockedEnvCase{
+		{
+			name: "MissingPathObjectNull",
+			item: "return $null",
+			want: "ERR:Cannot update machine Path: the machine Path environment variable is missing or not a string.|import=0|cim=0|reg=|writes=",
+		},
+		{
+			name: "MissingPathProperty",
+			item: `return @{ GooGetRoot = 'C:\Old' }`,
+			want: "ERR:Cannot update machine Path: the machine Path environment variable is missing or not a string.|import=0|cim=0|reg=|writes=",
+		},
+		{
+			name: "NonStringPathProperty",
+			item: `return @{ Path = @('C:\Windows'); GooGetRoot = 'C:\Old' }`,
+			want: "ERR:Cannot update machine Path: the machine Path environment variable is missing or not a string.|import=0|cim=0|reg=|writes=",
+		},
+		{
+			name: "CimThrowsFallbackAsciiSucceeds",
+			item: `return @{ Path = 'C:\Windows;C:\Tools'; GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = '%SystemRoot%;C:\Tools' }`,
+			want: `OK|import=1|cim=1|reg=Path|writes=GooGetRoot=C:\GooGet:String,Path=%SystemRoot%;C:\Tools;C:\GooGet:`,
+		},
+		{
+			name: "ImportModuleThrowsFallbackAsciiSucceeds",
+			imp:  "throw 'CimCmdlets missing'",
+			item: `return @{ Path = 'C:\Windows;C:\Tools'; GooGetRoot = 'C:\Old' }`,
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = '%SystemRoot%;C:\Tools' }`,
+			want: `OK|import=1|cim=0|reg=Path|writes=GooGetRoot=C:\GooGet:String,Path=%SystemRoot%;C:\Tools;C:\GooGet:`,
+		},
+		{
+			name: "CimThrowsFallbackRegAlsoFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			reg:  "throw 'reg query failed'",
+			want: "ERR:Cannot read stored machine Path: Win32_Environment failed (WMI disabled); reg.exe fallback failed: reg query failed|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "CimThrowsFallbackNonAsciiFailsClosed",
+			item: `return @{ Path = ('C:\Windows;C:\Pr' + [char]252 + 'fung'); GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			want: "ERR:Cannot read stored machine Path: Win32_Environment failed (WMI disabled) and reg.exe fallback cannot safely read non-ASCII or multi-line Path values.|import=1|cim=1|reg=|writes=",
+		},
+		{
+			name: "CimThrowsFallbackTruncatedRegFailsClosed",
+			item: `return @{ Path = 'C:\Windows\system32\Wbem'; GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = '%SystemRoot%\system32' }`,
+			want: "ERR:Cannot update machine Path: stored Path does not match the registry view.|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "CimThrowsFallbackUnexpectedTypeFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			reg:  `return @{ Type = 'REG_MULTI_SZ'; Value = 'C:\Windows' }`,
+			want: "ERR:Cannot read stored machine Path: Win32_Environment failed (WMI disabled); reg.exe fallback saw unexpected registry type REG_MULTI_SZ.|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "CimThrowsFallbackQuestionMarkReplacementFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = '%?%' }`,
+			want: "ERR:Cannot read stored machine Path: Win32_Environment failed (WMI disabled); reg.exe output may have lost non-ASCII characters.|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "CimZeroInstancesFallbackAsciiSucceeds",
+			item: `return @{ Path = 'C:\Windows;C:\Tools'; GooGetRoot = 'C:\Old' }`,
+			cim:  "return @()",
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = '%SystemRoot%;C:\Tools' }`,
+			want: `OK|import=1|cim=1|reg=Path|writes=GooGetRoot=C:\GooGet:String,Path=%SystemRoot%;C:\Tools;C:\GooGet:`,
+		},
+		{
+			name: "CimZeroInstancesFallbackRegSZSucceeds",
+			item: `return @{ Path = 'C:\Windows;C:\Tools'; GooGetRoot = 'C:\Old' }`,
+			cim:  "return @()",
+			reg:  `return @{ Type = 'REG_SZ'; Value = 'C:\Windows;C:\Tools' }`,
+			want: `OK|import=1|cim=1|reg=Path|writes=GooGetRoot=C:\GooGet:String,Path=C:\Windows;C:\Tools;C:\GooGet:`,
+		},
+		{
+			name: "CimZeroInstancesFallbackRegFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  "return @()",
+			reg:  "throw 'reg query failed'",
+			want: "ERR:Cannot read stored machine Path: Win32_Environment returned 0 entries; reg.exe fallback failed: reg query failed|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "CimZeroInstancesFallbackNonAsciiExpandedFailsClosed",
+			item: `return @{ Path = ('C:\Windows;C:\Pr' + [char]252 + 'fung'); GooGetRoot = 'C:\Old' }`,
+			cim:  "return @()",
+			want: "ERR:Cannot read stored machine Path: Win32_Environment returned 0 entries and reg.exe fallback cannot safely read non-ASCII or multi-line Path values.|import=1|cim=1|reg=|writes=",
+		},
+		{
+			name: "CimZeroInstancesFallbackEmbeddedNewlineFailsClosed",
+			item: "return @{ Path = ('C:\\Windows' + [char]13 + [char]10 + 'C:\\Tools'); GooGetRoot = 'C:\\Old' }",
+			cim:  "return @()",
+			want: "ERR:Cannot read stored machine Path: Win32_Environment returned 0 entries and reg.exe fallback cannot safely read non-ASCII or multi-line Path values.|import=1|cim=1|reg=|writes=",
+		},
+		{
+			name: "CimZeroInstancesFallbackNonAsciiRawFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  "return @()",
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = ('%' + [char]252 + '%') }`,
+			want: "ERR:Cannot read stored machine Path: Win32_Environment returned 0 entries; reg.exe output may have lost non-ASCII characters.|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "CimZeroInstancesFallbackQuestionMarkReplacementFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  "return @()",
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = '%?%' }`,
+			want: "ERR:Cannot read stored machine Path: Win32_Environment returned 0 entries; reg.exe output may have lost non-ASCII characters.|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "CimZeroInstancesFallbackUnexpectedTypeFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  "return @()",
+			reg:  `return @{ Type = 'REG_MULTI_SZ'; Value = 'C:\Windows' }`,
+			want: "ERR:Cannot read stored machine Path: Win32_Environment returned 0 entries; reg.exe fallback saw unexpected registry type REG_MULTI_SZ.|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "CimZeroInstancesFallbackStaleMismatchFailsClosed",
+			item: `return @{ Path = 'C:\Fresh;C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  "return @()",
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = 'C:\Stale;C:\Windows' }`,
+			want: "ERR:Cannot update machine Path: stored Path does not match the registry view.|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "CimTwoInstancesFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  `return @(@{ VariableValue = 'C:\Windows' }, @{ VariableValue = 'C:\Windows' })`,
+			want: "ERR:Cannot read stored machine Path: expected 1 Win32_Environment entry, found 2.|import=1|cim=1|reg=|writes=",
+		},
+		{
+			name: "CimNullVariableValueFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  "return @{ VariableValue = $null }",
+			want: "ERR:Cannot read stored machine Path: Win32_Environment VariableValue is not a string.|import=1|cim=1|reg=|writes=",
+		},
+		{
+			name: "CimNonStringVariableValueFailsClosed",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  `return @{ VariableValue = @('a', 'b') }`,
+			want: "ERR:Cannot read stored machine Path: Win32_Environment VariableValue is not a string.|import=1|cim=1|reg=|writes=",
+		},
+		{
+			name: "CimStaleMismatchFailsClosed",
+			item: `return @{ Path = 'C:\Fresh;C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  `return @{ VariableValue = 'C:\Stale;C:\Windows' }`,
+			want: "ERR:Cannot update machine Path: stored Path does not match the registry view.|import=1|cim=1|reg=|writes=",
+		},
+		{
+			name: "RegTypeLookupThrowsFailsClosed",
+			item: `return @{ Path = 'C:\Windows;%GooGetRoot%'; GooGetRoot = 'C:\Old' }`,
+			cim:  `return @{ VariableValue = 'C:\Windows;%GooGetRoot%' }`,
+			reg:  "throw 'reg query failed'",
+			want: "ERR:reg query failed|import=1|cim=1|reg=Path|writes=",
+		},
+		{
+			name: "HotPathSkipsCimWhenRootPresent",
+			item: `return @{ Path = 'C:\Windows;C:\GooGet'; GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			want: `OK|import=0|cim=0|reg=|writes=GooGetRoot=C:\GooGet:String`,
+		},
+		{
+			name: "HotPathNoWritesWhenBothMatch",
+			item: `return @{ Path = 'C:\Windows;C:\GooGet'; GooGetRoot = 'C:\GooGet' }`,
+			cim:  "throw 'WMI disabled'",
+			want: "OK|import=0|cim=0|reg=|writes=",
+		},
+		{
+			name:    "HotPathWithProcessEnvRootAndStringRootSkipsCim",
+			envRoot: `C:\GooGet`,
+			item:    `return @{ Path = 'C:\Windows;C:\GooGet'; GooGetRoot = 'C:\GooGet' }`,
+			cim:     "throw 'WMI disabled'",
+			reg:     `if ($name -eq 'GooGetRoot') { return @{ Type = 'REG_SZ'; Value = 'C:\GooGet' } }; throw 'unexpected'`,
+			want:    "OK|import=0|cim=0|reg=GooGetRoot|writes=",
+		},
+		{
+			name:    "HotPathWithProcessEnvRootAndUnsetMachineRootSkipsRegAndCim",
+			envRoot: `C:\GooGet`,
+			item:    `return @{ Path = 'C:\Windows;C:\GooGet' }`,
+			cim:     "throw 'WMI disabled'",
+			want:    `OK|import=0|cim=0|reg=|writes=GooGetRoot=C:\GooGet:String`,
+		},
+		{
+			name:    "HotPathWithOtherProcessEnvRootSkipsRegAndCim",
+			envRoot: `C:\Other`,
+			item:    `return @{ Path = 'C:\Windows;C:\GooGet'; GooGetRoot = 'C:\GooGet' }`,
+			cim:     "throw 'WMI disabled'",
+			want:    "OK|import=0|cim=0|reg=|writes=",
+		},
+		{
+			name:    "HotPathWithProcessEnvRootTrailingBackslashAndExpandSZRootAppendsRoot",
+			envRoot: `C:\GooGet\`,
+			item:    `return @{ Path = 'C:\Windows;C:\GooGet'; GooGetRoot = 'C:\GooGet' }`,
+			cim:     `return @{ VariableValue = '%SystemRoot%;%GooGetRoot%' }`,
+			reg:     `return @{ Type = 'REG_EXPAND_SZ'; Value = '' }`,
+			want:    `OK|import=1|cim=1|reg=GooGetRoot,Path|writes=Path=%SystemRoot%;%GooGetRoot%;C:\GooGet:`,
+		},
+		{
+			name:    "HotPathWithProcessEnvRootAndExpandSZRootAppendsRoot",
+			envRoot: `C:\GooGet`,
+			item:    `return @{ Path = 'C:\Windows;C:\GooGet'; GooGetRoot = 'C:\GooGet' }`,
+			cim:     `return @{ VariableValue = '%SystemRoot%;%GooGetRoot%' }`,
+			reg:     `return @{ Type = 'REG_EXPAND_SZ'; Value = '' }`,
+			want:    `OK|import=1|cim=1|reg=GooGetRoot,Path|writes=Path=%SystemRoot%;%GooGetRoot%;C:\GooGet:`,
+		},
+		{
+			name:    "HotPathWithProcessEnvRootAndExpandSZRootAlreadyAppendedNoWrites",
+			envRoot: `C:\GooGet`,
+			item:    `return @{ Path = 'C:\Windows;C:\GooGet;C:\GooGet'; GooGetRoot = 'C:\GooGet' }`,
+			cim:     `return @{ VariableValue = '%SystemRoot%;%GooGetRoot%;C:\GooGet' }`,
+			reg:     `return @{ Type = 'REG_EXPAND_SZ'; Value = '' }`,
+			want:    "OK|import=1|cim=1|reg=GooGetRoot,Path|writes=",
+		},
+		{
+			name:    "HotPathWithProcessEnvRootAndExpandSZRootCoveredByOtherVarNoWrites",
+			envRoot: `C:\GooGet`,
+			item:    `return @{ Path = 'C:\Windows;C:\GooGet'; GooGetRoot = 'C:\GooGet' }`,
+			cim:     `return @{ VariableValue = '%SystemRoot%;%OtherRoot%' }`,
+			reg:     `if ($name -eq 'GooGetRoot') { return @{ Type = 'REG_EXPAND_SZ'; Value = '' } }; throw 'unexpected'`,
+			want:    "OK|import=1|cim=1|reg=GooGetRoot|writes=",
+		},
+		{
+			name: "MultiStringGooGetRootRewrittenAsString",
+			item: `return @{ Path = 'C:\Windows;C:\GooGet'; GooGetRoot = @('C:\GooGet') }`,
+			cim:  "throw 'WMI disabled'",
+			want: `OK|import=0|cim=0|reg=|writes=GooGetRoot=C:\GooGet:String`,
+		},
+		{
+			name: "EmptyPathSkipsCimAndWritesRootWithoutLeadingSemicolon",
+			item: `return @{ Path = ''; GooGetRoot = 'C:\Old' }`,
+			cim:  "throw 'WMI disabled'",
+			want: `OK|import=0|cim=0|reg=|writes=GooGetRoot=C:\GooGet:String,Path=C:\GooGet:`,
+		},
+		{
+			name: "RootWriteFailureStopsBeforePathWrite",
+			item: `return @{ Path = 'C:\Windows'; GooGetRoot = 'C:\Old' }`,
+			cim:  `return @{ VariableValue = '%SystemRoot%' }`,
+			set:  "if ($Name -eq 'GooGetRoot') { throw 'access denied' }; $script:writes += $Name",
+			want: "ERR:access denied|import=1|cim=1|reg=|writes=",
+		},
+		{
+			name: "ExpandSZRootVarWithMatchingStringRootNoWrites",
+			item: `return @{ Path = 'C:\Windows;%GooGetRoot%'; GooGetRoot = 'C:\GooGet' }`,
+			cim:  `return @{ VariableValue = '%SystemRoot%;%GooGetRoot%' }`,
+			reg:  `if ($name -eq 'Path') { return @{ Type = 'REG_EXPAND_SZ'; Value = '' } }; return @{ Type = 'REG_SZ'; Value = '' }`,
+			want: "OK|import=1|cim=1|reg=Path,GooGetRoot|writes=",
+		},
+		{
+			name: "ExpandSZRootVarWithOtherMachineRootUpdatesOnlyRoot",
+			item: `return @{ Path = 'C:\Windows;%GooGetRoot%'; GooGetRoot = 'C:\Old' }`,
+			cim:  `return @{ VariableValue = '%SystemRoot%;%GooGetRoot%' }`,
+			reg:  `if ($name -eq 'Path') { return @{ Type = 'REG_EXPAND_SZ'; Value = '' } }; throw 'should not query GooGetRoot type when rewriting'`,
+			want: `OK|import=1|cim=1|reg=Path|writes=GooGetRoot=C:\GooGet:String`,
+		},
+		{
+			name: "ExpandSZRootVarWithExpandSZRootAppendsRoot",
+			item: `return @{ Path = 'C:\Windows;%GooGetRoot%'; GooGetRoot = 'C:\GooGet' }`,
+			cim:  `return @{ VariableValue = '%SystemRoot%;%GooGetRoot%' }`,
+			reg:  `return @{ Type = 'REG_EXPAND_SZ'; Value = '' }`,
+			want: `OK|import=1|cim=1|reg=Path,GooGetRoot|writes=Path=%SystemRoot%;%GooGetRoot%;C:\GooGet:`,
+		},
+		{
+			name: "RegSZRootVarAppendsRoot",
+			item: `return @{ Path = 'C:\Windows;%GooGetRoot%'; GooGetRoot = 'C:\GooGet' }`,
+			cim:  `return @{ VariableValue = 'C:\Windows;%GooGetRoot%' }`,
+			reg:  `if ($name -eq 'Path') { return @{ Type = 'REG_SZ'; Value = '' } }; throw 'unexpected'`,
+			want: `OK|import=1|cim=1|reg=Path|writes=Path=C:\Windows;%GooGetRoot%;C:\GooGet:`,
+		},
+	}
+	cases := make([]evalCase, 0, len(rawCases))
+	for _, tc := range rawCases {
+		cases = append(cases, evalCase{name: tc.name, expr: runMocked(tc), want: tc.want})
+	}
+	checkEvalCasesWithSetup(t, []string{harness}, cases)
 }
 
 func TestInstallScriptSplitPath(t *testing.T) {
@@ -1264,4 +2190,319 @@ func TestInstallScriptSystemPathResolution(t *testing.T) {
 		},
 	}
 	checkEvalCases(t, cases)
+}
+
+// simulateHostCommandMode makes hostCommandMode report mode for every host
+// until the test ends.
+func simulateHostCommandMode(t *testing.T, mode string) {
+	t.Helper()
+	orig := hostCommandMode
+	hostCommandMode = func(psHost) string { return mode }
+	t.Cleanup(func() {
+		hostCommandMode = orig
+		hostCommandModes.Clear()
+	})
+}
+
+func TestHostCommandModeProbe(t *testing.T) {
+	t.Cleanup(hostCommandModes.Clear)
+	missing := filepath.Join(t.TempDir(), "missing-pwsh")
+	for _, h := range []psHost{{name: "NotFound"}, {name: "Missing", exe: missing}} {
+		if got := hostCommandMode(h); got != "" {
+			t.Errorf("hostCommandMode(%+v) = %q, want empty", h, got)
+		}
+	}
+	if mode, ok := hostCommandModes.Load(missing); !ok || mode != "" {
+		t.Errorf("cached mode for %s = %v, %v, want empty, true", missing, mode, ok)
+	}
+	for _, h := range powerShellHosts() {
+		t.Run(h.name, func(t *testing.T) {
+			requireHost(t, h)
+			if got := hostCommandMode(h); got != fullLanguage && got != constrainedLanguage {
+				t.Errorf("hostCommandMode(%s) = %q, want %s or %s", h.name, got, fullLanguage, constrainedLanguage)
+			}
+		})
+	}
+}
+
+func TestCommandArgsUnderEnforcedPolicy(t *testing.T) {
+	const assignment = "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'"
+	h := psHost{name: "FakeHost", exe: "fake"}
+	for _, tc := range []struct {
+		hostMode string
+		kind     runnerKind
+		want     bool
+	}{
+		{hostMode: fullLanguage, kind: constrainedCommand, want: true},
+		{hostMode: "", kind: constrainedCommand, want: true},
+		{hostMode: constrainedLanguage, kind: constrainedCommand, want: false},
+		{hostMode: fullLanguage, kind: fullCommand, want: false},
+		{hostMode: constrainedLanguage, kind: fullCommand, want: false},
+	} {
+		t.Run(fmt.Sprintf("%s/Host%s", tc.kind, tc.hostMode), func(t *testing.T) {
+			simulateHostCommandMode(t, tc.hostMode)
+			args := scriptRunner{host: h, runnerKind: tc.kind}.commandArgs("Write-Output 'body'")
+			command := args[len(args)-1]
+			if got := strings.Contains(command, assignment); got != tc.want {
+				t.Errorf("command sets ConstrainedLanguage = %v, want %v: %s", got, tc.want, command)
+			}
+			if !strings.Contains(command, "Write-Output 'body'") || !strings.Contains(command, languageModeMarker) {
+				t.Errorf("command lacks the body or the language mode line: %s", command)
+			}
+		})
+	}
+}
+
+func TestInstallScriptPathUnderEnforcedPolicy(t *testing.T) {
+	repoScript, err := filepath.Abs("install.ps1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(repoScript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("NotEnforced", func(t *testing.T) {
+		simulateHostCommandMode(t, fullLanguage)
+		if got := installScriptPath(t); got != repoScript {
+			t.Errorf("installScriptPath = %s, want %s", got, repoScript)
+		}
+	})
+	t.Run("Enforced", func(t *testing.T) {
+		simulateHostCommandMode(t, constrainedLanguage)
+		got := installScriptPath(t)
+		if got == repoScript || filepath.Base(got) != "install.ps1" {
+			t.Fatalf("installScriptPath = %s, want a copy named install.ps1 outside %s", got, filepath.Dir(repoScript))
+		}
+		b, err := os.ReadFile(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(b, want) {
+			t.Errorf("%s differs from %s", got, repoScript)
+		}
+	})
+}
+
+// simulateFileCanary makes fileCanary return c for every host until the test
+// ends.
+func simulateFileCanary(t *testing.T, c fileCanaryResult) {
+	t.Helper()
+	orig := fileCanary
+	fileCanary = func(psHost, string) fileCanaryResult { return c }
+	t.Cleanup(func() {
+		fileCanary = orig
+		fileCanaryResults.Clear()
+	})
+}
+
+// simulateCanary makes runCanary return c for every runner until the test
+// ends.
+func simulateCanary(t *testing.T, c canaryResult) {
+	t.Helper()
+	orig := runCanary
+	runCanary = func(scriptRunner, string) canaryResult { return c }
+	t.Cleanup(func() {
+		runCanary = orig
+		canaryResults.Clear()
+	})
+}
+
+func TestRanInFullLanguageUnderPolicy(t *testing.T) {
+	h := psHost{name: "FakeHost", exe: "fake"}
+	completed := canaryResult{problem: "canary completed", completed: true}
+	for _, tc := range []struct {
+		name     string
+		c        canaryResult
+		kind     runnerKind
+		hostMode string
+		want     bool
+	}{
+		{name: "CompletedUnderPolicy", c: completed, kind: constrainedCommand, hostMode: constrainedLanguage, want: true},
+		{name: "Blocked", c: canaryResult{}, kind: constrainedCommand, hostMode: constrainedLanguage},
+		{name: "Broken", c: canaryResult{problem: "canary broken"}, kind: constrainedCommand, hostMode: constrainedLanguage},
+		{name: "CompletedNoProblem", c: canaryResult{completed: true}, kind: constrainedCommand, hostMode: constrainedLanguage},
+		{name: "NotEnforced", c: completed, kind: constrainedCommand, hostMode: fullLanguage},
+		{name: "HostModeUnknown", c: completed, kind: constrainedCommand, hostMode: ""},
+		{name: "FullLanguageRunner", c: completed, kind: fullCommand, hostMode: constrainedLanguage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			simulateHostCommandMode(t, tc.hostMode)
+			r := scriptRunner{host: h, runnerKind: tc.kind}
+			if got := tc.c.ranInFullLanguageUnderPolicy(r); got != tc.want {
+				t.Errorf("%+v.ranInFullLanguageUnderPolicy(%s) with host mode %q = %v, want %v", tc.c, r, tc.hostMode, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClassifyFileCanary(t *testing.T) {
+	h := psHost{name: "FakeHost"}
+	failed := errors.New("exit status 1")
+	blockedOut := "Cannot invoke method. Method invocation is supported only on core types in this language mode."
+	for _, tc := range []struct {
+		name        string
+		out         string
+		err         error
+		wantProblem bool
+		wantBlocked bool
+	}{
+		{name: "Completed", out: canaryCompleted + "\r\n"},
+		{name: "Blocked", out: blockedOut, err: failed, wantProblem: true, wantBlocked: true},
+		{name: "CompletedNonzeroExit", out: canaryCompleted + "\r\n", err: failed, wantProblem: true},
+		{name: "CompletedWithSignature", out: blockedOut + "\r\n" + canaryCompleted, err: failed, wantProblem: true},
+		{name: "OtherError", out: "The term 'x' is not recognized", err: failed, wantProblem: true},
+		{name: "NoOutput", wantProblem: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := classifyFileCanary(h, tc.out, tc.err)
+			if (got.problem != "") != tc.wantProblem || got.blocked != tc.wantBlocked {
+				t.Errorf("classifyFileCanary(%q, %v) = %+v, want problem %v, blocked %v", tc.out, tc.err, got, tc.wantProblem, tc.wantBlocked)
+			}
+		})
+	}
+}
+
+func TestFileCanaryProbe(t *testing.T) {
+	t.Cleanup(fileCanaryResults.Clear)
+	missing := filepath.Join(t.TempDir(), "missing-pwsh")
+	if got := fileCanary(psHost{name: "Missing", exe: missing}, t.TempDir()); got.problem == "" || got.blocked {
+		t.Errorf("fileCanary(%s) = %+v, want a problem, not blocked", missing, got)
+	}
+	if c, ok := fileCanaryResults.Load(missing); !ok || c.(fileCanaryResult).problem == "" || c.(fileCanaryResult).blocked {
+		t.Errorf("cached result for %s = %+v, %v, want a problem, not blocked, true", missing, c, ok)
+	}
+	for _, h := range powerShellHosts() {
+		t.Run(h.name, func(t *testing.T) {
+			requireHost(t, h)
+			c := fileCanary(h, t.TempDir())
+			// Without an enforcing policy, every script runs in FullLanguage.
+			if !enforcesConstrainedLanguage(h) && c != (fileCanaryResult{}) {
+				t.Errorf("fileCanary(%s) = %+v, want no problem", h.name, c)
+			}
+			if got := fileCanary(h, filepath.Join(t.TempDir(), "unused")); got != c {
+				t.Errorf("second fileCanary(%s) = %+v, want the cached %+v", h.name, got, c)
+			}
+		})
+	}
+}
+
+// policyHelperEnv names the case that TestInstallScriptPolicyHelper runs in a
+// child test process.
+const policyHelperEnv = childEnvPrefix + "POLICY_HELPER"
+
+// TestInstallScriptPolicyHelper runs the case named by policyHelperEnv as if
+// every PowerShell host enforced ConstrainedLanguage for -Command, so that
+// TestInstallScriptEnforcedPolicySkips can check whether it skips or fails.
+// It does nothing when policyHelperEnv is unset.
+func TestInstallScriptPolicyHelper(t *testing.T) {
+	name := os.Getenv(policyHelperEnv)
+	if name == "" {
+		return
+	}
+	simulateHostCommandMode(t, constrainedLanguage)
+	fake := psHost{name: "FakeHost", exe: "fake"}
+	blocked := fileCanaryResult{problem: "canary blocked", blocked: true}
+	// A canary that completes in a ConstrainedLanguage runner, as it does
+	// where scripts in the test's temporary directory run in FullLanguage.
+	// The cases that use it fake runCanary with it, so that their outcome
+	// doesn't depend on whether this machine's policy also constrains the
+	// temporary directory.
+	completed := canaryResult{problem: "canary completed", completed: true}
+	switch name {
+	case "FullLanguageCommand":
+		requireFullLanguage(t, scriptRunner{host: fake, runnerKind: fullCommand})
+	case "FullLanguageFile":
+		simulateFileCanary(t, fileCanaryResult{})
+		requireFullLanguage(t, scriptRunner{host: fake, runnerKind: fullFile})
+	case "FullLanguageFileBlocked":
+		simulateFileCanary(t, blocked)
+		requireFullLanguage(t, scriptRunner{host: fake, runnerKind: fullFile})
+	case "FullLanguageFileBroken":
+		simulateFileCanary(t, fileCanaryResult{problem: "canary broken"})
+		requireFullLanguage(t, scriptRunner{host: fake, runnerKind: fullFile})
+	case "ConstrainedCommand":
+		requireFullLanguage(t, scriptRunner{host: fake, runnerKind: constrainedCommand})
+	case "ConstrainedCanary":
+		simulateCanary(t, completed)
+		requireConstrainedLanguage(t, scriptRunner{host: fake, runnerKind: constrainedCommand})
+	case "CanaryTest":
+		simulateCanary(t, completed)
+		TestInstallScriptConstrainedLanguageCanary(t)
+	case "ForEachRunner":
+		forEachRunner(t, []runnerKind{fullCommand}, func(t *testing.T, r scriptRunner) {
+			t.Errorf("%s %s ran", r.host.name, r)
+		})
+	case "ForEachRunnerFileBlocked":
+		simulateFileCanary(t, blocked)
+		forEachRunner(t, []runnerKind{fullFile}, func(t *testing.T, r scriptRunner) {
+			t.Errorf("%s %s ran", r.host.name, r)
+		})
+	default:
+		t.Fatalf("unknown %s case %q", policyHelperEnv, name)
+	}
+	t.Log("POLICY HELPER RETURNED")
+}
+
+func TestInstallScriptEnforcedPolicySkips(t *testing.T) {
+	pwsh := powerShell7(t)
+	// Fragments of the skip and failure messages.
+	skipped := func(h string) string { return h + ": this machine's policy enforces ConstrainedLanguage for -Command" }
+	failed := func(h string) string { return h + " enforces ConstrainedLanguage on GitHub Actions" }
+	const helperReturn = "POLICY HELPER RETURNED"
+	fileSkip := "--- SKIP: TestInstallScriptPolicyHelper/" + pwsh.name + "/" + fullFile.String()
+	for _, tc := range []struct {
+		name          string
+		githubActions bool
+		needsHost     bool
+		// want are substrings of the child's output; status is the result
+		// line of the helper test.
+		status string
+		want   []string
+	}{
+		{name: "FullLanguageCommand", status: "--- SKIP", want: []string{skipped("FakeHost"), fullLanguageCommandReason}},
+		{name: "FullLanguageCommand", githubActions: true, status: "--- FAIL", want: []string{failed("FakeHost"), fullLanguageCommandReason}},
+		{name: "FullLanguageFile", status: "--- PASS", want: []string{helperReturn}},
+		{name: "FullLanguageFileBlocked", status: "--- SKIP", want: []string{skipped("FakeHost"), fullLanguageFileReason, "canary blocked"}},
+		{name: "FullLanguageFileBlocked", githubActions: true, status: "--- FAIL", want: []string{failed("FakeHost"), fullLanguageFileReason, "canary blocked"}},
+		{name: "FullLanguageFileBroken", status: "--- FAIL", want: []string{"precondition: canary broken"}},
+		{name: "ConstrainedCommand", status: "--- PASS", want: []string{helperReturn}},
+		{name: "ConstrainedCanary", status: "--- SKIP", want: []string{skipped("FakeHost"), tempDirFullLanguageReason}},
+		{name: "ConstrainedCanary", githubActions: true, status: "--- FAIL", want: []string{failed("FakeHost"), tempDirFullLanguageReason}},
+		{name: "CanaryTest", needsHost: true, status: "--- PASS", want: []string{"--- SKIP: TestInstallScriptPolicyHelper/" + pwsh.name + "/ConstrainedLanguage", tempDirFullLanguageReason, "--- SKIP: TestInstallScriptPolicyHelper/" + pwsh.name + "/FullLanguage", helperReturn}},
+		{name: "ForEachRunner", needsHost: true, status: "--- PASS", want: []string{"--- SKIP: TestInstallScriptPolicyHelper/" + pwsh.name + "/FullLanguage", skipped(pwsh.name), fullLanguageCommandReason, helperReturn}},
+		{name: "ForEachRunnerFileBlocked", needsHost: true, status: "--- PASS", want: []string{fileSkip, skipped(pwsh.name), fullLanguageFileReason, helperReturn}},
+	} {
+		name := tc.name
+		if tc.githubActions {
+			name += "OnGitHubActions"
+		}
+		t.Run(name, func(t *testing.T) {
+			if tc.needsHost {
+				requireHost(t, pwsh)
+			}
+			// skipUnderEnforcedPolicy treats an empty GITHUB_ACTIONS as unset.
+			githubActions := ""
+			if tc.githubActions {
+				githubActions = "true"
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestInstallScriptPolicyHelper$", "-test.v", "-test.count=1")
+			cmd.Env = childEnv(map[string]string{
+				policyHelperEnv:  tc.name,
+				"GITHUB_ACTIONS": githubActions,
+				// Under -race, this avoids the race detector's exit delay in
+				// every child run.
+				"GORACE": strings.TrimSpace(os.Getenv("GORACE") + " atexit_sleep_ms=0"),
+			})
+			out, err := cmd.CombinedOutput()
+			if gotFail := err != nil; gotFail != (tc.status == "--- FAIL") {
+				t.Errorf("child error = %v, want status %s", err, tc.status)
+			}
+			for _, w := range append([]string{tc.status + ": TestInstallScriptPolicyHelper "}, tc.want...) {
+				if !strings.Contains(string(out), w) {
+					t.Errorf("child output lacks %q:\n%s", w, out)
+				}
+			}
+		})
+	}
 }

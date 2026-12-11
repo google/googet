@@ -415,7 +415,7 @@ func TestRefusalFirst(t *testing.T) {
 import (
 	"context"
 
-	"github.com/google/googet/v2/cli"
+	"github.com/google/googet/v3/cli"
 )
 
 type cmd struct{}
