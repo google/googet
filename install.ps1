@@ -113,9 +113,11 @@ $aclDirectoryAces = @(ConvertTo-GooGetAces $aclDirectoryAccess)
 # creates in Program Files.
 $aclDirectoryPrefix = 'GooGetAcl'
 
-# FILE_ATTRIBUTE_DIRECTORY and FILE_ATTRIBUTE_REPARSE_POINT.
+# FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, and
+# FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM.
 $directoryAttribute = 0x10
 $reparsePointAttribute = 0x400
+$protectedFileAttributes = 0x7
 
 # Subdirectories of the root whose direct entries Repair-GooGetEntries checks,
 # mapped to how untrusted regular files inside them are handled: 'Replace'
@@ -1006,6 +1008,24 @@ function Repair-GooGetStagedFile([string]$path) {
   }
 }
 
+# Deletes regular file $path (whose directory item is $item), verifying via
+# $item that $path is a regular, non-reparse file. Callers deleting untrusted
+# files must first verify single-link status. Omits -Force when none of
+# ReadOnly, Hidden or System are set because Remove-Item -Force writes file
+# attributes before deleting, which fails when Administrators lacks
+# FILE_WRITE_ATTRIBUTES even though parent FILE_DELETE_CHILD allows deletion.
+function Remove-GooGetRegularFile([string]$path, $item) {
+  if ($null -eq $item) {
+    throw "Refusing to remove $path because its directory item is missing."
+  }
+  Assert-RegularFileItem $path $item
+  if (([int]$item.Attributes -band $protectedFileAttributes) -eq 0) {
+    Remove-Item -LiteralPath $path -ErrorAction Stop
+  } else {
+    Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+  }
+}
+
 # Replaces an untrusted regular file at $path by moving the original aside,
 # copying its bytes into a fresh file, verifying the new file's owner and DACL
 # before promotion, promoting it to $path, and deleting the moved-aside
@@ -1032,14 +1052,15 @@ function Repair-GooGetRegularFile([string]$path, $problems, $fileInherited) {
     }
     Rename-Item -LiteralPath $tmp -NewName $name -Force -ErrorAction Stop
     $promoted = $true
-    Remove-Item -LiteralPath $old -Force -ErrorAction Stop
+    # Refresh $old's item so attribute changes during copy/staging still select -Force.
+    $oldItem = Get-ExistingItem $old
+    Remove-GooGetRegularFile $old $oldItem
   } finally {
     if (-not $promoted) {
       try {
         $tmpItem = Get-ExistingItem $tmp
         if ($null -ne $tmpItem) {
-          Assert-RegularFileItem $tmp $tmpItem
-          Remove-Item -LiteralPath $tmp -Force -ErrorAction Stop
+          Remove-GooGetRegularFile $tmp $tmpItem
         }
       } catch {
         Write-Host "Could not remove temporary file ${tmp}: $($_.Exception.Message)"
@@ -1049,19 +1070,20 @@ function Repair-GooGetRegularFile([string]$path, $problems, $fileInherited) {
 }
 
 # Handles leftover .googet-tmp-* and .googet-repair-* files in Replace
-# directories. Callers must first verify via Get-GooGetEntryProblems that the
-# entry is a regular, non-reparse, single-link file before invoking cleanup.
-# Returns $true if the file was a leftover artifact that was removed, $false if
-# it is not a repair artifact, or throws on verify-mode remnants and orphaned
+# directories. Callers must first verify via Get-GooGetEntryProblems that $item
+# is a regular, non-reparse, single-link file before invoking cleanup. Returns
+# $true if the file was a leftover artifact that was removed, $false if it is
+# not a repair artifact, or throws on verify-mode remnants and orphaned
 # .googet-repair-* files.
-function Invoke-GooGetRepairArtifactCheck([string]$directory, [string]$name, $repair) {
+function Invoke-GooGetRepairArtifactCheck([string]$directory, $item, $repair) {
+  $name = $item.Name
   $path = "$directory\$name"
   if ($name -match $repairTmpPattern) {
     if (-not $repair) {
       throw "Refusing to use $path because a temporary repair file remains after repair."
     }
     Write-Host "Removing leftover repair file $path."
-    Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+    Remove-GooGetRegularFile $path $item
     return $true
   }
   if (-not ($name -match $repairOldPattern)) {
@@ -1080,7 +1102,7 @@ function Invoke-GooGetRepairArtifactCheck([string]$directory, [string]$name, $re
     throw "Refusing to continue because orphaned repair file $path exists without $livePath. Inspect or restore it and run install.ps1 again."
   }
   Write-Host "Removing leftover repair file $path."
-  Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+  Remove-GooGetRegularFile $path $item
   return $true
 }
 
@@ -1107,9 +1129,9 @@ function Invoke-GooGetEntryCheck([string]$root, $repair) {
       $path = "$directory\$($item.Name)"
       $isDirectory = ([int]$item.Attributes -band $directoryAttribute) -ne 0
       # Always run Get-GooGetEntryProblems before artifact cleanup so reparse
-      # points and multi-hard-link files are rejected before Remove-Item runs.
+      # points and multi-hard-link files are rejected before removal runs.
       $problems = Get-GooGetEntryProblems $path $item
-      if ((-not $isDirectory) -and ($policy -ceq 'Replace') -and (Invoke-GooGetRepairArtifactCheck $directory $item.Name $repair)) {
+      if ((-not $isDirectory) -and ($policy -ceq 'Replace') -and (Invoke-GooGetRepairArtifactCheck $directory $item $repair)) {
         $changed = $true
         continue
       }
@@ -1135,7 +1157,7 @@ function Invoke-GooGetEntryCheck([string]$root, $repair) {
           Repair-GooGetInPlaceEntry $path $problems $fileInherited
         } elseif ($policy -ceq 'Remove') {
           Write-Host "Removing untrusted cache file $path ($problem)."
-          Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+          Remove-GooGetRegularFile $path $item
         } else {
           Write-Host "Replacing untrusted file $path ($problem)."
           Repair-GooGetRegularFile $path $problems $fileInherited

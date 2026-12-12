@@ -4119,8 +4119,9 @@ func TestInstallScriptRepairsEntries(t *testing.T) {
 	})
 }
 
-// TestInstallScriptUnreadableCacheFileDeleted checks that cache files whose
-// security descriptor cannot be read are deleted without running icacls.
+// TestInstallScriptUnreadableCacheFileDeleted checks that untrusted cache
+// files whose security descriptor cannot be read or denies READ_CONTROL are
+// deleted without running icacls.
 func TestInstallScriptUnreadableCacheFileDeleted(t *testing.T) {
 	requireElevated(t)
 	cases := []struct {
@@ -4140,10 +4141,13 @@ func TestInstallScriptUnreadableCacheFileDeleted(t *testing.T) {
 			wantLog:         "cannot read permissions: Access is denied",
 		},
 		{
+			// Elevated Get-Acl can still read the owner when READ_CONTROL is
+			// denied to Administrators (whereas icacls /setowner exits 5), so
+			// cache deletion succeeds without calling icacls.
 			name:    "DeniedReadControl",
 			rel:     `cache\locked.goo`,
 			dacl:    "D:P(D;;RC;;;BA)(A;;FA;;;BA)",
-			wantLog: "cannot read permissions:",
+			wantLog: "owner is S-1-5-21-1-2-3-1001",
 		},
 	}
 	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
@@ -4219,7 +4223,9 @@ func TestInstallScriptGetACLFailsReposFileReplaced(t *testing.T) {
 func TestInstallScriptUnreadableReposFileDataFailsClosed(t *testing.T) {
 	requireElevated(t)
 	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
-		root := newRoot(t, "BA", canonicalRootDACL)
+		// Use the long path so movedPath matches the expanded path reported by
+		// PowerShell Copy-Item errors when TEMP contains an 8.3 short segment.
+		root := newRootIn(t, longPath(t, t.TempDir()), "BA", canonicalRootDACL)
 		reposDir := filepath.Join(root, "repos")
 		t.Cleanup(func() {
 			dirEntries, _ := os.ReadDir(reposDir)
@@ -5183,10 +5189,31 @@ func TestInstallScriptOpenWriteHandleCacheWithoutShareDelete(t *testing.T) {
 	})
 }
 
+// repairArtifacts returns leftover .googet-tmp-* and .googet-repair-* entry
+// names in dir.
+func repairArtifacts(t *testing.T, dir string) (tmp, repair []string) {
+	t.Helper()
+	dirEntries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("os.ReadDir(%q) failed: %v", dir, err)
+	}
+	for _, de := range dirEntries {
+		if strings.Contains(de.Name(), ".googet-tmp-") {
+			tmp = append(tmp, de.Name())
+		}
+		if strings.Contains(de.Name(), ".googet-repair-") {
+			repair = append(repair, de.Name())
+		}
+	}
+	return tmp, repair
+}
+
 // TestInstallScriptOpenWriteHandleWithShareDelete verifies with real Win32
 // handles that an open writable handle with FILE_SHARE_DELETE is severed from
-// replaced files, fails post-repair verification under NTFS DELETE_PENDING
-// until closed, and succeeds once closed.
+// replaced files: writes through the handle never modify the promoted file,
+// in-place icacls never runs on the original path, and the directory is clean
+// either immediately (under NTFS POSIX delete semantics) or after the handle
+// closes (under legacy DELETE_PENDING semantics).
 func TestInstallScriptOpenWriteHandleWithShareDelete(t *testing.T) {
 	requireElevated(t)
 	cases := []struct {
@@ -5218,38 +5245,74 @@ func TestInstallScriptOpenWriteHandleWithShareDelete(t *testing.T) {
 				ch := openFileHandle(t, p, windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE)
 				env := guardMachineEnvironment(t)
 
-				out, _, err := replayRootPermissions(t, r, root, replayOptions{setEnvironment: env.mayUpdate})
-				if err == nil {
-					t.Fatalf("Set-GooGetRootPermissions succeeded while DELETE_PENDING handle remained open on %s\n%s", p, out)
-				}
+				out, steps, err := replayRootPermissions(t, r, root, replayOptions{setEnvironment: env.mayUpdate})
 				checkNoLanguageError(t, out)
-				env.unchanged(t)
+				checkOutputContains(t, p, out, "Replacing untrusted file "+p+" (")
+				for _, s := range steps {
+					if len(s.Args) > 0 && s.Args[0] == p {
+						t.Errorf("Set-GooGetRootPermissions(%q) ran in-place icacls on %s: %v", root, p, s)
+					}
+				}
+				dir := filepath.Dir(p)
+				if err == nil {
+					// On NTFS with POSIX delete semantics, the moved-aside old
+					// file is unlinked immediately while the open handle stays
+					// attached to the anonymous file.
+					if tmpFiles, repairFiles := repairArtifacts(t, dir); len(tmpFiles) != 0 || len(repairFiles) != 0 {
+						t.Errorf("Set-GooGetRootPermissions(%q) left repair artifacts in %s = (tmp=%q, repair=%q), want none", root, dir, tmpFiles, repairFiles)
+					}
+					env.installedFor(t, root)
+				} else {
+					t.Logf("Set-GooGetRootPermissions(%q) failed while handle open: %v\n%s", root, err, out)
+					tmpFiles, repairFiles := repairArtifacts(t, dir)
+					if len(tmpFiles) != 0 {
+						t.Errorf("Set-GooGetRootPermissions(%q) left .googet-tmp-* files in %s = %q, want none", root, dir, tmpFiles)
+					}
+					if len(repairFiles) != 1 || !strings.HasPrefix(strings.ToLower(repairFiles[0]), strings.ToLower(filepath.Base(p)+".googet-repair-")) {
+						t.Fatalf("Set-GooGetRootPermissions(%q) failed with repair artifacts %q (err: %v), want single DELETE_PENDING %s.googet-repair-* entry\n%s", root, repairFiles, err, filepath.Base(p), out)
+					}
+					movedPath := filepath.Join(dir, repairFiles[0])
+					wantRefuse := "Refusing to use " + movedPath
+					wantPerms := "Permissions on " + movedPath
+					normalized := strings.Join(strings.Fields(out), " ")
+					if !strings.Contains(normalized, wantRefuse) && !strings.Contains(normalized, wantPerms) {
+						t.Errorf("Set-GooGetRootPermissions(%q) output =\n%s\nwant substring %q or %q", root, out, wantRefuse, wantPerms)
+					}
+					env.unchanged(t)
+				}
 
 				// Writes through the pre-existing handle must target the
-				// moved-aside DELETE_PENDING file and never modify the
-				// replaced file at p.
-				if _, err := windows.SetFilePointer(ch.h, 0, nil, windows.FILE_BEGIN); err != nil {
-					t.Fatalf("SetFilePointer(%s): %v", p, err)
+				// moved-aside old file and never modify the replaced file at p.
+				if _, seekErr := windows.SetFilePointer(ch.h, 0, nil, windows.FILE_BEGIN); seekErr != nil {
+					t.Fatalf("SetFilePointer(%s): %v", p, seekErr)
 				}
 				var written uint32
-				if err := windows.WriteFile(ch.h, []byte("attacker-tampered"), &written, nil); err != nil {
-					t.Fatalf("WriteFile(%s) via pre-existing handle: %v", p, err)
+				if writeErr := windows.WriteFile(ch.h, []byte("attacker-tampered"), &written, nil); writeErr != nil {
+					t.Fatalf("WriteFile(%s) via pre-existing handle: %v", p, writeErr)
 				}
 				if data, readErr := os.ReadFile(p); readErr != nil || string(data) != tc.content {
 					t.Errorf("ReadFile(%s) after write via old handle = (%q, %v), want (%q, nil)", p, string(data), readErr, tc.content)
 				}
-				if err := verifyInheritedFileSDDL(ownerAndDACL(t, p)); err != nil {
-					t.Errorf("verifyInheritedFileSDDL(%s): %v", p, err)
+				if sddlErr := verifyInheritedFileSDDL(ownerAndDACL(t, p)); sddlErr != nil {
+					t.Errorf("verifyInheritedFileSDDL(%s): %v", p, sddlErr)
 				}
 
-				if err := ch.close(); err != nil {
-					t.Fatalf("closing handle on %s: %v", p, err)
+				if closeErr := ch.close(); closeErr != nil {
+					t.Fatalf("closing handle on %s: %v", p, closeErr)
 				}
-				if out, err := runInstallScript(t, r, root); err != nil {
-					t.Fatalf("install.ps1 after handle close failed: %v\n%s", err, out)
+				// Under both POSIX delete and legacy DELETE_PENDING semantics,
+				// the moved-aside old file must already be gone once ch closes.
+				if tmpFiles, repairFiles := repairArtifacts(t, dir); len(tmpFiles) != 0 || len(repairFiles) != 0 {
+					t.Errorf("after closing handle on %s, repair artifacts in %s = (tmp=%q, repair=%q), want none", p, dir, tmpFiles, repairFiles)
+				}
+				if rerunOut, rerunErr := runInstallScript(t, r, root); rerunErr != nil {
+					t.Fatalf("install.ps1 after handle close failed: %v\n%s", rerunErr, rerunOut)
 				}
 				if data, readErr := os.ReadFile(p); readErr != nil || string(data) != tc.content {
 					t.Errorf("ReadFile(%s) after rerun = (%q, %v), want (%q, nil)", p, string(data), readErr, tc.content)
+				}
+				if sddlErr := verifyInheritedFileSDDL(ownerAndDACL(t, p)); sddlErr != nil {
+					t.Errorf("verifyInheritedFileSDDL(%s) after rerun: %v", p, sddlErr)
 				}
 			})
 		}
@@ -5257,8 +5320,9 @@ func TestInstallScriptOpenWriteHandleWithShareDelete(t *testing.T) {
 }
 
 // TestInstallScriptOpenWriteHandleCacheWithShareDelete checks that an untrusted
-// cache file held open with FILE_SHARE_DELETE fails post-repair verification
-// while DELETE_PENDING without running icacls, and disappears once closed.
+// cache file held open with FILE_SHARE_DELETE is removed without running
+// icacls, either unlinking immediately (under NTFS POSIX delete semantics) or
+// failing closed while DELETE_PENDING until the handle closes.
 func TestInstallScriptOpenWriteHandleCacheWithShareDelete(t *testing.T) {
 	requireElevated(t)
 	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
@@ -5273,23 +5337,66 @@ func TestInstallScriptOpenWriteHandleCacheWithShareDelete(t *testing.T) {
 		env := guardMachineEnvironment(t)
 
 		out, steps, err := replayRootPermissions(t, r, root, replayOptions{setEnvironment: env.mayUpdate})
-		if err == nil {
-			t.Fatalf("Set-GooGetRootPermissions succeeded while DELETE_PENDING handle remained open on %s\n%s", p, out)
-		}
 		checkNoLanguageError(t, out)
+		checkOutputContains(t, p, out, "Removing untrusted cache file "+p+" (")
 		if len(steps) != 0 {
 			t.Errorf("Set-GooGetRootPermissions(%q) steps for %s = %v, want none", root, p, steps)
 		}
-		env.unchanged(t)
-
-		if err := ch.close(); err != nil {
-			t.Fatalf("closing handle on %s: %v", p, err)
+		if err == nil {
+			if _, statErr := os.Lstat(p); !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("Lstat(%s) after Set-GooGetRootPermissions(%q) succeeded = %v, want not exist", p, root, statErr)
+			}
+			env.installedFor(t, root)
+		} else {
+			t.Logf("Set-GooGetRootPermissions(%q) failed while handle open: %v\n%s", root, err, out)
+			dirEntries, readErr := os.ReadDir(filepath.Dir(p))
+			if readErr != nil {
+				t.Fatalf("os.ReadDir(%q) failed: %v", filepath.Dir(p), readErr)
+			}
+			var entryNames []string
+			for _, de := range dirEntries {
+				entryNames = append(entryNames, de.Name())
+			}
+			if !slices.ContainsFunc(entryNames, func(name string) bool { return strings.EqualFold(name, filepath.Base(p)) }) {
+				t.Fatalf("Set-GooGetRootPermissions(%q) failed with entries %q in %s (err: %v), want DELETE_PENDING entry %q\n%s", root, entryNames, filepath.Dir(p), err, filepath.Base(p), out)
+			}
+			wantRefuse := "Refusing to use " + p
+			wantPerms := "Permissions on " + p
+			normalized := strings.Join(strings.Fields(out), " ")
+			if !strings.Contains(normalized, wantRefuse) && !strings.Contains(normalized, wantPerms) {
+				t.Errorf("Set-GooGetRootPermissions(%q) output =\n%s\nwant substring %q or %q", root, out, wantRefuse, wantPerms)
+			}
+			env.unchanged(t)
 		}
-		if out, err := runInstallScript(t, r, root); err != nil {
-			t.Fatalf("install.ps1 after handle close failed: %v\n%s", err, out)
+
+		// Writes through the pre-existing handle target the unlinked or
+		// DELETE_PENDING file and must not recreate the deleted cache entry.
+		if _, seekErr := windows.SetFilePointer(ch.h, 0, nil, windows.FILE_BEGIN); seekErr != nil {
+			t.Fatalf("SetFilePointer(%s): %v", p, seekErr)
+		}
+		var written uint32
+		if writeErr := windows.WriteFile(ch.h, []byte("attacker-tampered"), &written, nil); writeErr != nil {
+			t.Fatalf("WriteFile(%s) via pre-existing handle: %v", p, writeErr)
+		}
+		if err == nil {
+			if _, statErr := os.Lstat(p); !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("Lstat(%s) after write via unlinked handle = %v, want not exist", p, statErr)
+			}
+		}
+
+		if closeErr := ch.close(); closeErr != nil {
+			t.Fatalf("closing handle on %s: %v", p, closeErr)
+		}
+		// Under both POSIX delete and legacy DELETE_PENDING semantics, p must
+		// already be gone once ch closes (before rerunning install.ps1).
+		if _, statErr := os.Lstat(p); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("Lstat(%s) after closing handle (before rerun) = %v, want not exist", p, statErr)
+		}
+		if rerunOut, rerunErr := runInstallScript(t, r, root); rerunErr != nil {
+			t.Fatalf("install.ps1 after handle close failed: %v\n%s", rerunErr, rerunOut)
 		}
 		if _, statErr := os.Lstat(p); !errors.Is(statErr, os.ErrNotExist) {
-			t.Errorf("Lstat(%s) after handle close = %v, want not exist", p, statErr)
+			t.Errorf("Lstat(%s) after rerun = %v, want not exist", p, statErr)
 		}
 	})
 }
