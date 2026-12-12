@@ -2192,6 +2192,877 @@ func TestInstallScriptSystemPathResolution(t *testing.T) {
 	checkEvalCases(t, cases)
 }
 
+func TestInstallScriptAncestorDirs(t *testing.T) {
+	var cases []evalCase
+	// Explicitly verify single-element array wrapping for drive-root installs,
+	// because PowerShell unwraps a 1-element return array unless the caller
+	// wraps it with @(...).
+	cases = append(cases, evalCase{
+		name: "DriveRootSingleElementArray",
+		expr: `& { $a = @(Get-GooGetAncestorDirs 'C:\GooGet'); if (($a.Count -eq 1) -and ($a[0] -ceq 'C:\')) { 'OK' } else { 'BAD:' + $a.Count + ':' + $a[0] } }`,
+		want: "OK",
+	})
+	for _, tc := range []struct{ name, input, want string }{
+		{name: "DriveRoot", input: psQuote(`C:\GooGet`), want: `C:\`},
+		{name: "LowerCaseDriveRoot", input: psQuote(`d:\GooGet`), want: `d:\`},
+		{name: "TwoLevels", input: psQuote(`C:\ProgramData\GooGet`), want: `C:\|C:\ProgramData`},
+		{name: "MultiLevel", input: psQuote(`C:\a\b\c\GooGet`), want: `C:\|C:\a|C:\a\b|C:\a\b\c`},
+		{name: "ShortNames", input: psQuote(`C:\PROGRA~3\LONGDI~1\GooGet`), want: `C:\|C:\PROGRA~3|C:\PROGRA~3\LONGDI~1`},
+		{name: "SpacesAndSpecialChars", input: psQuote(`C:\Program Files\Goo [1] Get\Goo'Get$1\GooGet`), want: `C:\|C:\Program Files|C:\Program Files\Goo [1] Get|C:\Program Files\Goo [1] Get\Goo'Get$1`},
+		{name: "Empty", input: psQuote(""), want: "ERROR: non-canonical path"},
+		{name: "Whitespace", input: psQuote("   "), want: "ERROR: non-canonical path"},
+		{name: "VolumeRootOnly", input: psQuote(`C:\`), want: "ERROR: non-canonical path"},
+		{name: "TrailingBackslash", input: psQuote(`C:\ProgramData\GooGet\`), want: "ERROR: non-canonical path"},
+		{name: "LeadingDoubleBackslash", input: psQuote(`C:\\GooGet`), want: "ERROR: non-canonical path"},
+		{name: "InternalDoubleBackslash", input: psQuote(`C:\a\\b\GooGet`), want: "ERROR: non-canonical path"},
+		{name: "ForwardSlash", input: psQuote(`C:/ProgramData/GooGet`), want: "ERROR: non-canonical path"},
+		{name: "UNCPath", input: psQuote(`\\server\share\GooGet`), want: "ERROR: non-canonical path"},
+		{name: "ExtendedDevicePrefix", input: psQuote(`\\?\C:\GooGet`), want: "ERROR: non-canonical path"},
+		{name: "RelativeDot", input: psQuote(`.\GooGet`), want: "ERROR: non-canonical path"},
+		{name: "RelativeName", input: psQuote("GooGet"), want: "ERROR: non-canonical path"},
+		{name: "DriveRelative", input: psQuote(`C:GooGet`), want: "ERROR: non-canonical path"},
+		{name: "ParentTraversal", input: psQuote(`C:\a\..\GooGet`), want: "ERROR: non-canonical path"},
+		{name: "DotSegment", input: psQuote(`C:\.\GooGet`), want: "ERROR: non-canonical path"},
+		{name: "TrailingDotSegment", input: psQuote(`C:\a\GooGet.`), want: "ERROR: non-canonical path"},
+		{name: "ReservedAncestor", input: psQuote(`C:\AUX\GooGet`), want: "ERROR: non-canonical path"},
+		{name: "ReservedLeaf", input: psQuote(`C:\a\NUL`), want: "ERROR: non-canonical path"},
+		{name: "WildcardSegment", input: psQuote(`C:\a\Goo*Get`), want: "ERROR: non-canonical path"},
+		{name: "AlternateDataStream", input: psQuote(`C:\a\GooGet:ads`), want: "ERROR: non-canonical path"},
+		{name: "TrailingNewline", input: psChar(`C:\a\GooGet`, '\n'), want: "ERROR: non-canonical path"},
+	} {
+		expr := fmt.Sprintf("(@(Get-GooGetAncestorDirs %s) -join '|')", tc.input)
+		cases = append(cases, evalCase{name: tc.name, expr: expr, want: tc.want})
+	}
+	// Non-ASCII segments are compared inside PowerShell because console output
+	// encoding can mangle non-ASCII characters.
+	nonASCII := psChar(`C:\G`, 'ö', `o\G`, 'é', `t\GooGet`)
+	nonASCIIParent1 := psChar(`C:\G`, 'ö', `o`)
+	nonASCIIParent2 := psChar(`C:\G`, 'ö', `o\G`, 'é', `t`)
+	cases = append(cases, evalCase{
+		name: "NonASCII",
+		expr: fmt.Sprintf("& { $a = @(Get-GooGetAncestorDirs %s); if (($a.Count -eq 3) -and ($a[0] -ceq 'C:\\') -and ($a[1] -ceq %s) -and ($a[2] -ceq %s)) { 'OK' } else { 'MISMATCH' } }", nonASCII, nonASCIIParent1, nonASCIIParent2),
+		want: "OK",
+	})
+	checkEvalCases(t, cases)
+}
+
+func TestInstallScriptAssertAncestors(t *testing.T) {
+	const harness = `function Invoke-MockedAssertAncestors {
+  param([string]$path, $allowMissing, $items)
+  $script:calls = @()
+  function Get-Item {
+    param([string]$LiteralPath, [switch]$Force, $ErrorAction)
+    $script:calls += "GI:$LiteralPath"
+    return $items[$LiteralPath]
+  }
+  function Get-ExistingItem {
+    param([string]$path)
+    $script:calls += "GEI:$path"
+    return $items[$path]
+  }
+  try {
+    if ($allowMissing) {
+      Assert-GooGetAncestors $path -AllowMissing
+    } else {
+      Assert-GooGetAncestors $path
+    }
+    'OK|' + ($script:calls -join ',')
+  } catch {
+    'ERR:' + $_.Exception.Message + '|' + ($script:calls -join ',')
+  }
+}`
+	cases := []evalCase{
+		{
+			name: "DriveRootExists",
+			expr: `Invoke-MockedAssertAncestors 'C:\GooGet' $false @{ 'C:\' = @{ Attributes = 0x16 } }`,
+			want: `OK|GI:C:\`,
+		},
+		{
+			name: "DriveRootExistsAllowMissing",
+			expr: `Invoke-MockedAssertAncestors 'C:\GooGet' $true @{ 'C:\' = @{ Attributes = 0x16 } }`,
+			want: `OK|GI:C:\`,
+		},
+		{
+			name: "VolumeRootMissingFailsWithoutAllowMissing",
+			expr: `Invoke-MockedAssertAncestors 'Z:\GooGet' $false @{}`,
+			want: `ERR:Refusing to use Z:\GooGet because parent directory Z:\ does not exist.|GI:Z:\`,
+		},
+		{
+			name: "VolumeRootMissingFailsEvenWithAllowMissing",
+			expr: `Invoke-MockedAssertAncestors 'Z:\GooGet' $true @{}`,
+			want: `ERR:Refusing to use Z:\GooGet because parent directory Z:\ does not exist.|GI:Z:\`,
+		},
+		{
+			name: "VolumeRootReparsePointFails",
+			expr: `Invoke-MockedAssertAncestors 'C:\GooGet' $true @{ 'C:\' = @{ Attributes = 0x410 } }`,
+			want: `ERR:Refusing to use C:\GooGet because parent directory C:\ is not a regular directory (attributes: 1040).|GI:C:\`,
+		},
+		{
+			name: "VolumeRootNotDirectoryFails",
+			expr: `Invoke-MockedAssertAncestors 'C:\GooGet' $false @{ 'C:\' = @{ Attributes = 0x20 } }`,
+			want: `ERR:Refusing to use C:\GooGet because parent directory C:\ is not a regular directory (attributes: 32).|GI:C:\`,
+		},
+		{
+			name: "MultiLevelAllRegular",
+			expr: `Invoke-MockedAssertAncestors 'C:\a\b\GooGet' $false @{ 'C:\' = @{ Attributes = 0x10 }; 'C:\a' = @{ Attributes = 0x10 }; 'C:\a\b' = @{ Attributes = 0x10 } }`,
+			want: `OK|GI:C:\,GEI:C:\a,GEI:C:\a\b`,
+		},
+		{
+			name: "MissingIntermediateStopsWithAllowMissing",
+			expr: `Invoke-MockedAssertAncestors 'C:\a\b\c\GooGet' $true @{ 'C:\' = @{ Attributes = 0x10 }; 'C:\a' = @{ Attributes = 0x10 } }`,
+			want: `OK|GI:C:\,GEI:C:\a,GEI:C:\a\b`,
+		},
+		{
+			name: "MissingIntermediateFailsWithoutAllowMissing",
+			expr: `Invoke-MockedAssertAncestors 'C:\a\b\c\GooGet' $false @{ 'C:\' = @{ Attributes = 0x10 }; 'C:\a' = @{ Attributes = 0x10 } }`,
+			want: `ERR:Refusing to use C:\a\b\c\GooGet because parent directory C:\a\b does not exist.|GI:C:\,GEI:C:\a,GEI:C:\a\b`,
+		},
+		{
+			name: "FileAncestorFailsWithoutAllowMissing",
+			expr: `Invoke-MockedAssertAncestors 'C:\a\b\GooGet' $false @{ 'C:\' = @{ Attributes = 0x10 }; 'C:\a' = @{ Attributes = 0x20 } }`,
+			want: `ERR:Refusing to use C:\a\b\GooGet because parent directory C:\a is not a regular directory (attributes: 32).|GI:C:\,GEI:C:\a`,
+		},
+		{
+			name: "FileAncestorFailsWithAllowMissing",
+			expr: `Invoke-MockedAssertAncestors 'C:\a\b\GooGet' $true @{ 'C:\' = @{ Attributes = 0x10 }; 'C:\a' = @{ Attributes = 0x20 } }`,
+			want: `ERR:Refusing to use C:\a\b\GooGet because parent directory C:\a is not a regular directory (attributes: 32).|GI:C:\,GEI:C:\a`,
+		},
+		{
+			name: "ReparsePointAncestorFailsWithoutAllowMissing",
+			expr: `Invoke-MockedAssertAncestors 'C:\a\b\GooGet' $false @{ 'C:\' = @{ Attributes = 0x10 }; 'C:\a' = @{ Attributes = 0x410 }; 'C:\a\b' = @{ Attributes = 0x10 } }`,
+			want: `ERR:Refusing to use C:\a\b\GooGet because parent directory C:\a is not a regular directory (attributes: 1040).|GI:C:\,GEI:C:\a`,
+		},
+		{
+			name: "ReparsePointAncestorFailsWithAllowMissing",
+			expr: `Invoke-MockedAssertAncestors 'C:\a\b\GooGet' $true @{ 'C:\' = @{ Attributes = 0x10 }; 'C:\a' = @{ Attributes = 0x410 } }`,
+			want: `ERR:Refusing to use C:\a\b\GooGet because parent directory C:\a is not a regular directory (attributes: 1040).|GI:C:\,GEI:C:\a`,
+		},
+		{
+			name: "NonCanonicalPathFailsBeforeLookup",
+			expr: `Invoke-MockedAssertAncestors 'C:\a\..\GooGet' $true @{ 'C:\' = @{ Attributes = 0x10 } }`,
+			want: `ERR:Refusing to inspect ancestors of non-canonical path: C:\a\..\GooGet|`,
+		},
+	}
+	checkEvalCasesWithSetup(t, []string{harness}, cases)
+}
+
+func TestInstallScriptRegularSingleLinkFileAndUniqueSibling(t *testing.T) {
+	const harness = `function Invoke-MockedSingleLink {
+  param([string]$path, $item, [int]$links)
+  function Get-ExistingItem { param([string]$path) return $item }
+  function Get-GooGetLinkCount { param([string]$path) return $links }
+  try {
+    $got = Assert-RegularSingleLinkFile $path
+    'OK:' + $got.Name
+  } catch {
+    'ERR:' + $_.Exception.Message
+  }
+}
+function Invoke-MockedUniqueSibling {
+  param([string]$dir, [string]$prefix, $rands, $existing)
+  $script:randIdx = 0
+  $script:checks = 0
+  function Get-Random {
+    $val = $rands[$script:randIdx]
+    $script:randIdx++
+    return $val
+  }
+  function Get-ExistingItem {
+    param([string]$path)
+    $script:checks++
+    return $existing[$path]
+  }
+  try {
+    $got = New-GooGetUniqueSiblingPath $dir $prefix
+    'OK:' + $got + '|checks=' + $script:checks
+  } catch {
+    'ERR:' + $_.Exception.Message + '|checks=' + $script:checks
+  }
+}`
+	cases := []evalCase{
+		{
+			name: "SingleLinkRegularFile",
+			expr: `Invoke-MockedSingleLink 'C:\GooGet\a.repo' @{ Name = 'a.repo'; Attributes = 0x20 } 1`,
+			want: "OK:a.repo",
+		},
+		{
+			name: "SingleLinkHiddenSystemReadOnlyFile",
+			expr: `Invoke-MockedSingleLink 'C:\GooGet\a.repo' @{ Name = 'a.repo'; Attributes = 0x7 } 1`,
+			want: "OK:a.repo",
+		},
+		{
+			name: "SingleLinkMissing",
+			expr: `Invoke-MockedSingleLink 'C:\GooGet\a.repo' $null 1`,
+			want: `ERR:Refusing to use C:\GooGet\a.repo because it does not exist.`,
+		},
+		{
+			name: "SingleLinkDirectory",
+			expr: `Invoke-MockedSingleLink 'C:\GooGet\repos' @{ Name = 'repos'; Attributes = 0x10 } 1`,
+			want: `ERR:Refusing to use C:\GooGet\repos because it is not a regular file (attributes: 16).`,
+		},
+		{
+			name: "SingleLinkFileReparsePoint",
+			expr: `Invoke-MockedSingleLink 'C:\GooGet\a.repo' @{ Name = 'a.repo'; Attributes = 0x420 } 1`,
+			want: `ERR:Refusing to use C:\GooGet\a.repo because it is not a regular file (attributes: 1056).`,
+		},
+		{
+			name: "SingleLinkMultipleHardLinks",
+			expr: `Invoke-MockedSingleLink 'C:\GooGet\a.repo' @{ Name = 'a.repo'; Attributes = 0x20 } 2`,
+			want: `ERR:Refusing to use C:\GooGet\a.repo because it has 2 hard links. Remove it and run install.ps1 again.`,
+		},
+		{
+			name: "UniqueSiblingFirstTryFree",
+			expr: `Invoke-MockedUniqueSibling 'C:\GooGet' 'a.repo.googet-tmp-' @(100) @{}`,
+			want: `OK:C:\GooGet\a.repo.googet-tmp-100|checks=1`,
+		},
+		{
+			name: "UniqueSiblingCollisionRetry",
+			expr: `Invoke-MockedUniqueSibling 'C:\GooGet' 'a.repo.googet-tmp-' @(100, 101, 102) @{ 'C:\GooGet\a.repo.googet-tmp-100' = @{ Name = 'x' }; 'C:\GooGet\a.repo.googet-tmp-101' = @{ Name = 'y' } }`,
+			want: `OK:C:\GooGet\a.repo.googet-tmp-102|checks=3`,
+		},
+		{
+			name: "UniqueSiblingAll32Collide",
+			expr: `Invoke-MockedUniqueSibling 'C:\GooGet' 'a.repo.googet-tmp-' @(1..32 | ForEach-Object { 7 }) @{ 'C:\GooGet\a.repo.googet-tmp-7' = @{ Name = 'x' } }`,
+			want: `ERR:Could not allocate a unique temporary path in C:\GooGet for prefix a.repo.googet-tmp-.|checks=32`,
+		},
+	}
+	checkEvalCasesWithSetup(t, []string{harness}, cases)
+}
+
+func TestInstallScriptRemoveRootDeny(t *testing.T) {
+	const harness = `function Invoke-MockedRemoveRootDeny {
+  param([switch]$keep, $ancestorFn = {}, $dirFn = {}, $icaclsFn = {})
+  $script:calls = @()
+  $script:logs = @()
+  function Write-Host { param($Object) $script:logs += "$Object" }
+  function Assert-GooGetAncestors {
+    param([string]$path, [switch]$AllowMissing)
+    $script:calls += "ANC:$path"
+    & $ancestorFn
+  }
+  function Assert-RegularDirectory {
+    param([string]$path)
+    $script:calls += "DIR:$path"
+    & $dirFn
+  }
+  function Invoke-GooGetIcacls {
+    param([string]$path, [string[]]$arguments, [string]$target = $path)
+    $script:calls += "ICACLS:${path}:" + ($arguments -join ' ')
+    & $icaclsFn
+  }
+  Remove-GooGetRootDeny 'C:\a\GooGet' ([bool]$keep)
+  'calls=' + ($script:calls -join ';') + '|logs=' + ($script:logs -join '|')
+}`
+	cases := []evalCase{
+		{
+			name: "KeepExistingDeny",
+			expr: `Invoke-MockedRemoveRootDeny -keep`,
+			want: `calls=|logs=Kept the deny entry for Everyone on C:\a\GooGet because its DACL already had a deny entry for Everyone. Run install.ps1 again to finish the repair.`,
+		},
+		{
+			name: "HealthyAncestorsAndRootRemovesDeny",
+			expr: `Invoke-MockedRemoveRootDeny`,
+			want: `calls=ANC:C:\a\GooGet;DIR:C:\a\GooGet;ICACLS:C:\a\GooGet:/remove:d *S-1-1-0|logs=`,
+		},
+		{
+			name: "SwappedAncestorRefusesWithoutThrowing",
+			expr: `Invoke-MockedRemoveRootDeny -ancestorFn { throw 'ancestor is junction' }`,
+			want: `calls=ANC:C:\a\GooGet|logs=Could not remove the deny entry for Everyone from C:\a\GooGet: ancestor is junction`,
+		},
+		{
+			name: "SwappedRootRefusesWithoutThrowing",
+			expr: `Invoke-MockedRemoveRootDeny -dirFn { throw 'root is junction' }`,
+			want: `calls=ANC:C:\a\GooGet;DIR:C:\a\GooGet|logs=Could not remove the deny entry for Everyone from C:\a\GooGet: root is junction`,
+		},
+		{
+			name: "IcaclsFailureLoggedWithoutThrowing",
+			expr: `Invoke-MockedRemoveRootDeny -icaclsFn { throw 'icacls exit 5' }`,
+			want: `calls=ANC:C:\a\GooGet;DIR:C:\a\GooGet;ICACLS:C:\a\GooGet:/remove:d *S-1-1-0|logs=Could not remove the deny entry for Everyone from C:\a\GooGet: icacls exit 5`,
+		},
+	}
+	checkEvalCasesWithSetup(t, []string{harness}, cases)
+}
+
+func TestInstallScriptRootPermissionsAncestorGuards(t *testing.T) {
+	const harness = `function Invoke-MockedRootPermsAncestor {
+  param([string]$root, $items, $afterRepairFn)
+  $script:calls = @()
+  $script:items = $items
+  function Write-Host { param($Object) }
+  function Get-Item {
+    param([string]$LiteralPath, [switch]$Force, $ErrorAction)
+    return $script:items[$LiteralPath]
+  }
+  function Get-ExistingItem {
+    param([string]$path)
+    return $script:items[$path]
+  }
+  function New-Item {
+    param([string]$ItemType, [string]$Path)
+    $script:calls += "NEW:$Path"
+    $script:items[$Path] = @{ Attributes = 0x10; FullName = $Path; Parent = @{ FullName = 'C:\a' } }
+  }
+  function Assert-ResolvedPath { param([string]$path) $script:calls += "RES:$path" }
+  function Get-GooGetRootSddl {
+    param([string]$path)
+    return 'O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)'
+  }
+  function Repair-GooGetEntries {
+    param([string]$root)
+    $script:calls += "REPAIR:$root"
+    & $afterRepairFn
+  }
+  try {
+    Set-GooGetRootPermissions $root
+    'OK|' + ($script:calls -join ',')
+  } catch {
+    'ERR:' + $_.Exception.Message + '|' + ($script:calls -join ',')
+  }
+}
+function Invoke-MockedSetRootDaclAncestor {
+  param([string]$root, $swapBeforeRestore)
+  $script:calls = @()
+  $script:swapped = $false
+  $script:programFiles = 'C:\Program Files'
+  $script:aclContent = @()
+  function Write-Host { param($Object) }
+  function Join-Path { param([string]$Path, [string]$ChildPath) return "$Path\$ChildPath" }
+  function Get-Random { return 42 }
+  function New-Item {
+    param([string]$ItemType, [string]$Path)
+    $script:calls += "NEW:$Path"
+  }
+  function Get-Item {
+    param([string]$LiteralPath, [switch]$Force, $ErrorAction)
+    if ($LiteralPath -ceq 'C:\') { return @{ Attributes = 0x10 } }
+    return $null
+  }
+  function Get-ExistingItem {
+    param([string]$path)
+    if ($path -ceq 'C:\a') {
+      if ($script:swapped) { return @{ Attributes = 0x410 } }
+      return @{ Attributes = 0x10 }
+    }
+    if ($path -ceq $root) { return @{ Attributes = 0x10 } }
+    if ($path -ceq 'C:\Program Files\GooGetAcl42') { return @{ Attributes = 0x10 } }
+    if ($path -ceq 'C:\Program Files\GooGetAcl42\acl.txt') { return @{ Attributes = 0x20 } }
+    return $null
+  }
+  function Get-ChildItem { param([string]$LiteralPath, [switch]$Force) return @() }
+  function Get-GooGetRootSddl {
+    param([string]$path)
+    return 'O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)'
+  }
+  function Set-Content {
+    param([string]$LiteralPath, $Value, $Encoding)
+    $script:aclContent = @($Value)
+  }
+  function Get-Content {
+    param([string]$LiteralPath, $Encoding)
+    if ($swapBeforeRestore) { $script:swapped = $true }
+    return $script:aclContent
+  }
+  function Invoke-GooGetIcacls {
+    param([string]$path, [string[]]$arguments, [string]$target = $path)
+    $script:calls += "ICACLS:$($arguments[0]):$target"
+  }
+  function Remove-Item {
+    param([string]$LiteralPath, [switch]$Force)
+    $script:calls += "RM:$LiteralPath"
+  }
+  try {
+    Set-GooGetRootDacl $root @('(A;OICI;FA;;;BA)', '(A;OICI;FA;;;SY)', '(A;OICI;0x1200a9;;;BU)')
+    'OK|' + ($script:calls -join ',')
+  } catch {
+    'ERR:' + $_.Exception.Message + '|' + ($script:calls -join ',')
+  }
+}`
+	cases := []evalCase{
+		{
+			name: "JunctionAncestorRefusedBeforeNewItem",
+			expr: `Invoke-MockedRootPermsAncestor 'C:\a\GooGet' @{ 'C:\' = @{ Attributes = 0x10 }; 'C:\a' = @{ Attributes = 0x410 } } {}`,
+			want: `ERR:Refusing to use C:\a\GooGet because parent directory C:\a is not a regular directory (attributes: 1040).|`,
+		},
+		{
+			name: "AncestorSwappedDuringEntryRepairFailsFinalRecheck",
+			expr: `Invoke-MockedRootPermsAncestor 'C:\a\GooGet' @{ 'C:\' = @{ Attributes = 0x10 }; 'C:\a' = @{ Attributes = 0x10 }; 'C:\a\GooGet' = @{ Attributes = 0x10 } } { $script:items['C:\a'] = @{ Attributes = 0x410 } }`,
+			want: `ERR:Refusing to use C:\a\GooGet because parent directory C:\a is not a regular directory (attributes: 1040).|RES:C:\a\GooGet,REPAIR:C:\a\GooGet`,
+		},
+		{
+			name: "SetRootDaclRefusesSwappedAncestorBeforeRestoreAndCleansUpAclDir",
+			expr: `Invoke-MockedSetRootDaclAncestor 'C:\a\GooGet' $true`,
+			want: `ERR:Refusing to use C:\a\GooGet because parent directory C:\a is not a regular directory (attributes: 1040).|NEW:C:\Program Files\GooGetAcl42,ICACLS:/setowner:C:\Program Files\GooGetAcl42,ICACLS:/inheritance:r:C:\Program Files\GooGetAcl42,RM:C:\Program Files\GooGetAcl42\acl.txt,RM:C:\Program Files\GooGetAcl42`,
+		},
+		{
+			name: "SetRootDaclSucceedsWithHealthyAncestors",
+			expr: `Invoke-MockedSetRootDaclAncestor 'C:\a\GooGet' $false`,
+			want: `OK|NEW:C:\Program Files\GooGetAcl42,ICACLS:/setowner:C:\Program Files\GooGetAcl42,ICACLS:/inheritance:r:C:\Program Files\GooGetAcl42,ICACLS:/restore:C:\a\GooGet,RM:C:\Program Files\GooGetAcl42\acl.txt,RM:C:\Program Files\GooGetAcl42`,
+		},
+	}
+	checkEvalCasesWithSetup(t, []string{harness}, cases)
+}
+
+func TestInstallScriptRepairRegularFile(t *testing.T) {
+	const harness = `function Invoke-MockedRepairRegularFile {
+  param(
+    $problems,
+    $renameErr = '',
+    $copyFn = $null,
+    $tmpSddls = @(),
+    [switch]$reappear,
+    $rmOldErr = '',
+    $rmTmpErr = '',
+    $getExistingTmpErr = '',
+    [int]$fileAttrs = 0x20
+  )
+  $script:ops = @()
+  $script:logs = @()
+  $script:files = @{ 'C:\GooGet\repos\a.repo' = @{ Name = 'a.repo'; Attributes = $fileAttrs } }
+  $script:randSeq = @(11, 22)
+  $script:randIdx = 0
+  $script:tmpSddlIdx = 0
+  $script:copyCalled = $false
+  function Write-Host { param($Object) $script:logs += "$Object" }
+  function Get-Random {
+    $v = $script:randSeq[$script:randIdx]
+    $script:randIdx++
+    return $v
+  }
+  function Get-ExistingItem {
+    param([string]$path)
+    if ($script:copyCalled -and $getExistingTmpErr -and ($path -like '*.googet-tmp-*')) {
+      throw $getExistingTmpErr
+    }
+    $entry = $script:files[$path]
+    if ($null -eq $entry) { return $null }
+    return @{ Name = $entry.Name; Attributes = $entry.Attributes }
+  }
+  function Get-GooGetLinkCount { param([string]$path) return 1 }
+  function Get-GooGetRootSddl {
+    param([string]$path)
+    $s = $tmpSddls[$script:tmpSddlIdx]
+    $script:tmpSddlIdx++
+    return $s
+  }
+  function Rename-Item {
+    param([string]$LiteralPath, [string]$NewName, [switch]$Force, $ErrorAction)
+    $script:ops += "REN:${LiteralPath}->${NewName}:F=$Force"
+    if ($renameErr) { throw $renameErr }
+    $parent = (Split-GooGetPath $LiteralPath).Parent
+    $dest = "$parent\$NewName"
+    if ($null -ne $script:files[$dest]) { throw "destination already exists: $dest" }
+    $script:files[$dest] = @{ Name = $NewName; Attributes = $script:files[$LiteralPath].Attributes }
+    $script:files[$LiteralPath] = $null
+  }
+  function Copy-Item {
+    param([string]$LiteralPath, [string]$Destination, [switch]$Force, $ErrorAction)
+    $script:copyCalled = $true
+    $script:ops += "CP:${LiteralPath}->${Destination}:F=$Force"
+    if ($null -ne $copyFn) { & $copyFn $LiteralPath $Destination }
+    $script:files[$Destination] = @{ Name = (Split-GooGetPath $Destination).Leaf; Attributes = $script:files[$LiteralPath].Attributes }
+    if ($reappear) {
+      $script:files['C:\GooGet\repos\a.repo'] = @{ Name = 'a.repo'; Attributes = 0x20 }
+    }
+  }
+  function Invoke-GooGetIcacls {
+    param([string]$path, [string[]]$arguments, [string]$target = $path)
+    $script:ops += "ICACLS:${path}:" + ($arguments -join ' ')
+  }
+  function Remove-Item {
+    param([string]$LiteralPath, [switch]$Force, $ErrorAction)
+    $script:ops += "RM:${LiteralPath}:F=$Force"
+    if ($rmOldErr -and ($LiteralPath -like '*.googet-repair-*')) { throw $rmOldErr }
+    if ($rmTmpErr -and ($LiteralPath -like '*.googet-tmp-*')) { throw $rmTmpErr }
+    $script:files[$LiteralPath] = $null
+  }
+  $inherited = @('(A;;FA;;;BA)', '(A;;FA;;;SY)', '(A;;0x1200a9;;;BU)')
+  try {
+    Repair-GooGetRegularFile 'C:\GooGet\repos\a.repo' $problems $inherited
+    $present = @($script:files.Keys | Where-Object { $null -ne $script:files[$_] } | Sort-Object) -join ','
+    'OK|ops=' + ($script:ops -join ';') + '|files=' + $present + '|logs=' + ($script:logs -join '|')
+  } catch {
+    $present = @($script:files.Keys | Where-Object { $null -ne $script:files[$_] } | Sort-Object) -join ','
+    'ERR:' + $_.Exception.Message + '|ops=' + ($script:ops -join ';') + '|files=' + $present + '|logs=' + ($script:logs -join '|')
+  }
+}`
+	const (
+		trustedSDDL        = `O:BAD:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1200a9;;;BU)`
+		untrustedOwnerSDDL = `O:S-1-5-21-1-2-3-1001D:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1200a9;;;BU)`
+		untrustedDACLSDDL  = `O:S-1-5-21-1-2-3-1001D:AI(A;;FA;;;S-1-5-21-1-2-3-1001)(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1200a9;;;BU)`
+	)
+	cases := []evalCase{
+		{
+			name: "HappyPathDaclProblemEmitsWarningAndNoIcacls",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = ''; Dacl = 'write'; Sddl = 'O:BAD:AI(A;;0x1301bf;;;BU)(A;ID;FA;;;BA)' } -tmpSddls @('%s')`, trustedSDDL),
+			want: `OK|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;REN:C:\GooGet\repos\a.repo.googet-tmp-22->a.repo:F=True;RM:C:\GooGet\repos\a.repo.googet-repair-11:F=False|files=C:\GooGet\repos\a.repo|logs=Warning: removing the access entry (A;;0x1301bf;;;BU) for BU from C:\GooGet\repos\a.repo. Explicit entries are replaced with permissions inherited from the parent directory.`,
+		},
+		{
+			name: "HappyPathOwnerOnlySkipsWarning",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = 'O:BUD:AI(A;ID;FA;;;BA)' } -tmpSddls @('%s')`, trustedSDDL),
+			want: `OK|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;REN:C:\GooGet\repos\a.repo.googet-tmp-22->a.repo:F=True;RM:C:\GooGet\repos\a.repo.googet-repair-11:F=False|files=C:\GooGet\repos\a.repo|logs=`,
+		},
+		{
+			name: "HiddenSystemReadOnlyUsesForceOnRemove",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = 'O:BUD:AI(A;ID;FA;;;BA)' } -tmpSddls @('%s') -fileAttrs 0x27`, trustedSDDL),
+			want: `OK|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;REN:C:\GooGet\repos\a.repo.googet-tmp-22->a.repo:F=True;RM:C:\GooGet\repos\a.repo.googet-repair-11:F=True|files=C:\GooGet\repos\a.repo|logs=`,
+		},
+		{
+			name: "HiddenSystemReadOnlyTmpCleanupInFinallyUsesForce",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s') -reappear -fileAttrs 0x27`, trustedSDDL),
+			want: `ERR:Refusing to replace C:\GooGet\repos\a.repo because an entry reappeared during repair.|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=True|files=C:\GooGet\repos\a.repo,C:\GooGet\repos\a.repo.googet-repair-11|logs=`,
+		},
+		{
+			name: "OldMarkedHiddenDuringCopyRefreshesAttributesBeforeRemove",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s') -copyFn { param($s, $d) $script:files[$s].Attributes = 0x22 }`, trustedSDDL),
+			want: `OK|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;REN:C:\GooGet\repos\a.repo.googet-tmp-22->a.repo:F=True;RM:C:\GooGet\repos\a.repo.googet-repair-11:F=True|files=C:\GooGet\repos\a.repo|logs=`,
+		},
+		{
+			name: "TmpUntrustedOwnerRepairedInIsolation",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s', '%s')`, untrustedOwnerSDDL, trustedSDDL),
+			want: `OK|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/setowner *S-1-5-32-544;REN:C:\GooGet\repos\a.repo.googet-tmp-22->a.repo:F=True;RM:C:\GooGet\repos\a.repo.googet-repair-11:F=False|files=C:\GooGet\repos\a.repo|logs=`,
+		},
+		{
+			name: "TmpUntrustedDaclRepairedWithSetOwnerAndReset",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s', '%s')`, untrustedDACLSDDL, trustedSDDL),
+			want: `OK|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/reset;REN:C:\GooGet\repos\a.repo.googet-tmp-22->a.repo:F=True;RM:C:\GooGet\repos\a.repo.googet-repair-11:F=False|files=C:\GooGet\repos\a.repo|logs=`,
+		},
+		{
+			name: "TmpRemainsUntrustedFailsClosedBeforePromotionAndCleansUpTmp",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s', '%s')`, untrustedDACLSDDL, untrustedDACLSDDL),
+			want: `ERR:Permissions on C:\GooGet\repos\a.repo.googet-tmp-22 were not applied (owner is S-1-5-21-1-2-3-1001).|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/reset;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=False|files=C:\GooGet\repos\a.repo.googet-repair-11|logs=`,
+		},
+		{
+			name: "TmpRemainsUntrustedDaclOnlyFailsClosedBeforePromotion",
+			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('O:BAD:AI(A;;FA;;;BU)(A;ID;FA;;;BA)', 'O:BAD:AI(A;;FA;;;BU)(A;ID;FA;;;BA)')`,
+			want: `ERR:Permissions on C:\GooGet\repos\a.repo.googet-tmp-22 were not applied (entry for BU allows more than reading: (A;;FA;;;BU)).|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/reset;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=False|files=C:\GooGet\repos\a.repo.googet-repair-11|logs=`,
+		},
+		{
+			name: "TargetReappearsBeforePromotionFailsClosedAndCleansUpTmp",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s') -reappear`, trustedSDDL),
+			want: `ERR:Refusing to replace C:\GooGet\repos\a.repo because an entry reappeared during repair.|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=False|files=C:\GooGet\repos\a.repo,C:\GooGet\repos\a.repo.googet-repair-11|logs=`,
+		},
+		{
+			name: "RenameFailureFailsClosedWithoutBlessing",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -renameErr 'sharing violation' -tmpSddls @('%s')`, trustedSDDL),
+			want: `ERR:sharing violation|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True|files=C:\GooGet\repos\a.repo|logs=`,
+		},
+		{
+			name: "CopyFailureCleansPartialTmpAndPreservesOld",
+			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -copyFn { param($s, $d) $script:files[$d] = @{ Name = (Split-GooGetPath $d).Leaf; Attributes = 0x20 }; throw 'read denied' }`,
+			want: `ERR:read denied|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=False|files=C:\GooGet\repos\a.repo.googet-repair-11|logs=`,
+		},
+		{
+			name: "FinallyCleanupFailureDoesNotMaskPrimaryError",
+			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -copyFn { param($s, $d) $script:files[$d] = @{ Name = (Split-GooGetPath $d).Leaf; Attributes = 0x20 }; throw 'primary copy error' } -rmTmpErr 'tmp locked'`,
+			want: `ERR:primary copy error|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=False|files=C:\GooGet\repos\a.repo.googet-repair-11,C:\GooGet\repos\a.repo.googet-tmp-22|logs=Could not remove temporary file C:\GooGet\repos\a.repo.googet-tmp-22: tmp locked`,
+		},
+		{
+			name: "FinallyLookupFailureDoesNotMaskPrimaryError",
+			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -copyFn { param($s, $d) throw 'primary copy error' } -getExistingTmpErr 'directory inaccessible'`,
+			want: `ERR:primary copy error|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True|files=C:\GooGet\repos\a.repo.googet-repair-11|logs=Could not remove temporary file C:\GooGet\repos\a.repo.googet-tmp-22: directory inaccessible`,
+		},
+		{
+			name: "FinallyRefusesToRemoveReparsePointTmpWithoutMaskingPrimaryError",
+			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -copyFn { param($s, $d) $script:files[$d] = @{ Name = (Split-GooGetPath $d).Leaf; Attributes = 0x420 }; throw 'primary copy error' }`,
+			want: `ERR:primary copy error|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True|files=C:\GooGet\repos\a.repo.googet-repair-11,C:\GooGet\repos\a.repo.googet-tmp-22|logs=Could not remove temporary file C:\GooGet\repos\a.repo.googet-tmp-22: Refusing to use C:\GooGet\repos\a.repo.googet-tmp-22 because it is not a regular file (attributes: 1056).`,
+		},
+		{
+			name: "RemoveOldFailureAfterPromotionSkipsTmpCleanup",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s') -rmOldErr 'old still open' -rmTmpErr 'should not run'`, trustedSDDL),
+			want: `ERR:old still open|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;REN:C:\GooGet\repos\a.repo.googet-tmp-22->a.repo:F=True;RM:C:\GooGet\repos\a.repo.googet-repair-11:F=False|files=C:\GooGet\repos\a.repo,C:\GooGet\repos\a.repo.googet-repair-11|logs=`,
+		},
+	}
+	checkEvalCasesWithSetup(t, []string{harness}, cases)
+}
+
+func TestInstallScriptRemoveRegularFile(t *testing.T) {
+	const harness = `function Invoke-MockedRemoveRegularFile {
+  param($item)
+  $script:ops = @()
+  function Remove-Item {
+    param([string]$LiteralPath, [switch]$Force, $ErrorAction)
+    $script:ops += "RM:${LiteralPath}:F=$Force"
+  }
+  try {
+    Remove-GooGetRegularFile 'C:\GooGet\cache\pkg.goo' $item
+    'OK|ops=' + ($script:ops -join ';')
+  } catch {
+    'ERR:' + $_.Exception.Message + '|ops=' + ($script:ops -join ';')
+  }
+}`
+	cases := []evalCase{
+		{
+			name: "ZeroAttributesOmitsForce",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'pkg.goo'; Attributes = 0x0 }`,
+			want: `OK|ops=RM:C:\GooGet\cache\pkg.goo:F=False`,
+		},
+		{
+			name: "ArchiveOnlyOmitsForce",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'pkg.goo'; Attributes = 0x20 }`,
+			want: `OK|ops=RM:C:\GooGet\cache\pkg.goo:F=False`,
+		},
+		{
+			name: "NormalAndNotContentIndexedOmitsForce",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'pkg.goo'; Attributes = 0x2080 }`,
+			want: `OK|ops=RM:C:\GooGet\cache\pkg.goo:F=False`,
+		},
+		{
+			name: "ReadOnlyUsesForce",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'pkg.goo'; Attributes = 0x1 }`,
+			want: `OK|ops=RM:C:\GooGet\cache\pkg.goo:F=True`,
+		},
+		{
+			name: "HiddenUsesForce",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'pkg.goo'; Attributes = 0x2 }`,
+			want: `OK|ops=RM:C:\GooGet\cache\pkg.goo:F=True`,
+		},
+		{
+			name: "SystemUsesForce",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'pkg.goo'; Attributes = 0x4 }`,
+			want: `OK|ops=RM:C:\GooGet\cache\pkg.goo:F=True`,
+		},
+		{
+			name: "CombinedProtectedAttributesUsesForce",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'pkg.goo'; Attributes = 0x27 }`,
+			want: `OK|ops=RM:C:\GooGet\cache\pkg.goo:F=True`,
+		},
+		{
+			name: "MissingItemRejectedBeforeRemove",
+			expr: `Invoke-MockedRemoveRegularFile $null`,
+			want: `ERR:Refusing to remove C:\GooGet\cache\pkg.goo because its directory item is missing.|ops=`,
+		},
+		{
+			name: "DirectoryRejectedBeforeRemove",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'pkg.goo'; Attributes = 0x10 }`,
+			want: `ERR:Refusing to use C:\GooGet\cache\pkg.goo because it is not a regular file (attributes: 16).|ops=`,
+		},
+		{
+			name: "ReparsePointRejectedBeforeRemove",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'pkg.goo'; Attributes = 0x420 }`,
+			want: `ERR:Refusing to use C:\GooGet\cache\pkg.goo because it is not a regular file (attributes: 1056).|ops=`,
+		},
+	}
+	checkEvalCasesWithSetup(t, []string{harness}, cases)
+}
+
+func TestInstallScriptEntryCheckPolicy(t *testing.T) {
+	const harness = `function Invoke-MockedEntryCheck {
+  param($repair, $tree, $sddls, $existingItems, $linkCounts = @{})
+  $script:ops = @()
+  function Write-Host { param($Object) }
+  function Get-ChildItem {
+    param([string]$LiteralPath, [switch]$Force)
+    if ($null -eq $tree[$LiteralPath]) { return @() }
+    return @($tree[$LiteralPath])
+  }
+  function Get-ExistingItem {
+    param([string]$path)
+    return $existingItems[$path]
+  }
+  function Get-GooGetLinkCount {
+    param([string]$path)
+    if ($null -ne $linkCounts[$path]) { return $linkCounts[$path] }
+    return 1
+  }
+  function Get-GooGetRootSddl {
+    param([string]$path)
+    if ($null -ne $sddls[$path]) { return $sddls[$path] }
+    return 'O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)'
+  }
+  function Repair-GooGetInPlaceEntry {
+    param([string]$path, $problems, $inheritedKept)
+    $script:ops += "INPLACE:$path"
+  }
+  function Repair-GooGetRegularFile {
+    param([string]$path, $problems, $fileInherited)
+    $script:ops += "REPLACE:$path"
+  }
+  function Invoke-GooGetIcacls {
+    param([string]$path, [string[]]$arguments, [string]$target = $path)
+    $script:ops += "ICACLS:${path}:" + ($arguments -join ' ')
+  }
+  function Remove-Item {
+    param([string]$LiteralPath, [switch]$Force, $ErrorAction)
+    $script:ops += "REMOVE:${LiteralPath}:F=$Force"
+  }
+  try {
+    $changed = Invoke-GooGetEntryCheck 'C:\GooGet' $repair
+    "OK:changed=$changed|ops=" + ($script:ops -join ';')
+  } catch {
+    'ERR:' + $_.Exception.Message + '|ops=' + ($script:ops -join ';')
+  }
+}`
+	const (
+		trustedFile   = `O:BAD:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;0x1200a9;;;BU)`
+		trustedDir    = `O:BAD:AI(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)(A;OICIID;0x1200a9;;;BU)`
+		untrustedFile = `O:BUD:AI(A;;0x1301bf;;;BU)(A;ID;FA;;;BA)`
+		untrustedDir  = `O:BUD:AI(A;OICI;0x1301bf;;;BU)(A;OICIID;FA;;;BA)`
+	)
+	cases := []evalCase{
+		{
+			name: "PolicyDispatchAcrossRootReposAndCache",
+			expr: fmt.Sprintf(`Invoke-MockedEntryCheck $true @{
+  'C:\GooGet' = @(
+    @{ Name = 'googet.db'; Attributes = 0x20 },
+    @{ Name = 'googet.exe.googet-bak123'; Attributes = 0x20 },
+    @{ Name = 'repos'; Attributes = 0x10 },
+    @{ Name = 'cache'; Attributes = 0x10 }
+  )
+  'C:\GooGet\repos' = @(
+    @{ Name = 'a.repo'; Attributes = 0x20 },
+    @{ Name = 'foo.googet-bak123'; Attributes = 0x20 },
+    @{ Name = 'sub'; Attributes = 0x10 }
+  )
+  'C:\GooGet\cache' = @(
+    @{ Name = 'pkg.goo'; Attributes = 0x20 },
+    @{ Name = 'bar.googet-bak123'; Attributes = 0x20 },
+    @{ Name = 'sub'; Attributes = 0x10 }
+  )
+} @{
+  'C:\GooGet\googet.db' = '%s'
+  'C:\GooGet\googet.exe.googet-bak123' = '%s'
+  'C:\GooGet\repos' = '%s'
+  'C:\GooGet\cache' = '%s'
+  'C:\GooGet\repos\a.repo' = '%s'
+  'C:\GooGet\repos\foo.googet-bak123' = '%s'
+  'C:\GooGet\repos\sub' = '%s'
+  'C:\GooGet\cache\pkg.goo' = '%s'
+  'C:\GooGet\cache\bar.googet-bak123' = '%s'
+  'C:\GooGet\cache\sub' = '%s'
+} @{}`, untrustedFile, untrustedFile, untrustedDir, trustedDir, untrustedFile, untrustedFile, untrustedDir, untrustedFile, untrustedFile, untrustedDir),
+			want: `OK:changed=True|ops=REPLACE:C:\GooGet\googet.db;INPLACE:C:\GooGet\googet.exe.googet-bak123;INPLACE:C:\GooGet\repos;REPLACE:C:\GooGet\repos\a.repo;REPLACE:C:\GooGet\repos\foo.googet-bak123;INPLACE:C:\GooGet\repos\sub;REMOVE:C:\GooGet\cache\pkg.goo:F=False;REMOVE:C:\GooGet\cache\bar.googet-bak123:F=False;INPLACE:C:\GooGet\cache\sub`,
+		},
+		{
+			name: "CacheDeleteAloneSetsChangedTrue",
+			expr: fmt.Sprintf(`Invoke-MockedEntryCheck $true @{
+  'C:\GooGet' = @(@{ Name = 'cache'; Attributes = 0x10 })
+  'C:\GooGet\cache' = @(@{ Name = 'pkg.goo'; Attributes = 0x20 })
+} @{
+  'C:\GooGet\cache' = '%s'
+  'C:\GooGet\cache\pkg.goo' = '%s'
+} @{}`, trustedDir, untrustedFile),
+			want: `OK:changed=True|ops=REMOVE:C:\GooGet\cache\pkg.goo:F=False`,
+		},
+		{
+			name: "ProtectedCacheAndStaleArtifactsUseForceOnRemove",
+			expr: fmt.Sprintf(`Invoke-MockedEntryCheck $true @{
+  'C:\GooGet' = @(
+    @{ Name = 'googet.db'; Attributes = 0x20 },
+    @{ Name = 'googet.db.googet-tmp-123'; Attributes = 0x21 },
+    @{ Name = 'googet.db.googet-repair-456'; Attributes = 0x22 },
+    @{ Name = 'cache'; Attributes = 0x10 }
+  )
+  'C:\GooGet\cache' = @(@{ Name = 'pkg.goo'; Attributes = 0x24 })
+} @{
+  'C:\GooGet\googet.db' = '%s'
+  'C:\GooGet\googet.db.googet-tmp-123' = '%s'
+  'C:\GooGet\googet.db.googet-repair-456' = '%s'
+  'C:\GooGet\cache' = '%s'
+  'C:\GooGet\cache\pkg.goo' = '%s'
+} @{ 'C:\GooGet\googet.db' = @{ Name = 'googet.db'; Attributes = 0x20 } }`, trustedFile, trustedFile, untrustedFile, trustedDir, untrustedFile),
+			want: `OK:changed=True|ops=REMOVE:C:\GooGet\googet.db.googet-tmp-123:F=True;REMOVE:C:\GooGet\googet.db.googet-repair-456:F=True;REMOVE:C:\GooGet\cache\pkg.goo:F=True`,
+		},
+		{
+			name: "StaleTmpDeletedInRepairMode",
+			expr: fmt.Sprintf(`Invoke-MockedEntryCheck $true @{
+  'C:\GooGet' = @(@{ Name = 'googet.db.googet-tmp-123'; Attributes = 0x20 })
+} @{ 'C:\GooGet\googet.db.googet-tmp-123' = '%s' } @{}`, trustedFile),
+			want: `OK:changed=True|ops=REMOVE:C:\GooGet\googet.db.googet-tmp-123:F=False`,
+		},
+		{
+			name: "StaleTmpRejectedInVerifyMode",
+			expr: fmt.Sprintf(`Invoke-MockedEntryCheck $false @{
+  'C:\GooGet' = @(@{ Name = 'googet.db.googet-tmp-123'; Attributes = 0x20 })
+} @{ 'C:\GooGet\googet.db.googet-tmp-123' = '%s' } @{}`, trustedFile),
+			want: `ERR:Refusing to use C:\GooGet\googet.db.googet-tmp-123 because a temporary repair file remains after repair.|ops=`,
+		},
+		{
+			name: "StaleTmpReparsePointRejectedBeforeRemove",
+			expr: `Invoke-MockedEntryCheck $true @{
+  'C:\GooGet' = @(@{ Name = 'googet.db.googet-tmp-123'; Attributes = 0x420 })
+} @{} @{}`,
+			want: `ERR:Refusing to use C:\GooGet\googet.db.googet-tmp-123 because it is not a regular file or directory (attributes: 1056). Remove it and run install.ps1 again.|ops=`,
+		},
+		{
+			name: "StaleRepairMultiHardLinkRejectedBeforeRemove",
+			expr: fmt.Sprintf(`Invoke-MockedEntryCheck $true @{
+  'C:\GooGet' = @(@{ Name = 'a.repo'; Attributes = 0x20 }, @{ Name = 'a.repo.googet-repair-123'; Attributes = 0x20 })
+} @{
+  'C:\GooGet\a.repo' = '%s'
+  'C:\GooGet\a.repo.googet-repair-123' = '%s'
+} @{ 'C:\GooGet\a.repo' = @{ Name = 'a.repo'; Attributes = 0x20 } } @{ 'C:\GooGet\a.repo.googet-repair-123' = 2 }`, trustedFile, untrustedFile),
+			want: `ERR:Refusing to use C:\GooGet\a.repo.googet-repair-123 because it has 2 hard links. Remove it and run install.ps1 again.|ops=`,
+		},
+		{
+			name: "StaleRepairDeletedWhenRegularLiveBaseExists",
+			expr: fmt.Sprintf(`Invoke-MockedEntryCheck $true @{
+  'C:\GooGet' = @(@{ Name = 'repos'; Attributes = 0x10 })
+  'C:\GooGet\repos' = @(@{ Name = 'a.repo'; Attributes = 0x20 }, @{ Name = 'a.repo.googet-repair-123'; Attributes = 0x20 })
+} @{
+  'C:\GooGet\repos' = '%s'
+  'C:\GooGet\repos\a.repo' = '%s'
+  'C:\GooGet\repos\a.repo.googet-repair-123' = '%s'
+} @{ 'C:\GooGet\repos\a.repo' = @{ Name = 'a.repo'; Attributes = 0x20 } }`, trustedDir, trustedFile, untrustedFile),
+			want: `OK:changed=True|ops=REMOVE:C:\GooGet\repos\a.repo.googet-repair-123:F=False`,
+		},
+		{
+			name: "StaleRepairOrphanedRejectedInRepairMode",
+			expr: fmt.Sprintf(`Invoke-MockedEntryCheck $true @{
+  'C:\GooGet' = @(@{ Name = 'repos'; Attributes = 0x10 })
+  'C:\GooGet\repos' = @(@{ Name = 'a.repo.googet-repair-123'; Attributes = 0x20 })
+} @{
+  'C:\GooGet\repos' = '%s'
+  'C:\GooGet\repos\a.repo.googet-repair-123' = '%s'
+} @{}`, trustedDir, untrustedFile),
+			want: `ERR:Refusing to continue because orphaned repair file C:\GooGet\repos\a.repo.googet-repair-123 exists without C:\GooGet\repos\a.repo. Inspect or restore it and run install.ps1 again.|ops=`,
+		},
+		{
+			name: "StaleRepairWithDirectoryLiveBaseRejected",
+			expr: fmt.Sprintf(`Invoke-MockedEntryCheck $true @{
+  'C:\GooGet' = @(@{ Name = 'a.repo.googet-repair-123'; Attributes = 0x20 })
+} @{ 'C:\GooGet\a.repo.googet-repair-123' = '%s' } @{ 'C:\GooGet\a.repo' = @{ Name = 'a.repo'; Attributes = 0x10 } }`, untrustedFile),
+			want: `ERR:Refusing to continue because orphaned repair file C:\GooGet\a.repo.googet-repair-123 exists without C:\GooGet\a.repo. Inspect or restore it and run install.ps1 again.|ops=`,
+		},
+		{
+			name: "StaleRepairWithReparsePointLiveBaseRejected",
+			expr: fmt.Sprintf(`Invoke-MockedEntryCheck $true @{
+  'C:\GooGet' = @(@{ Name = 'a.repo.googet-repair-123'; Attributes = 0x20 })
+} @{ 'C:\GooGet\a.repo.googet-repair-123' = '%s' } @{ 'C:\GooGet\a.repo' = @{ Name = 'a.repo'; Attributes = 0x420 } }`, untrustedFile),
+			want: `ERR:Refusing to continue because orphaned repair file C:\GooGet\a.repo.googet-repair-123 exists without C:\GooGet\a.repo. Inspect or restore it and run install.ps1 again.|ops=`,
+		},
+		{
+			name: "StaleRepairWithEmptyBaseNameRejected",
+			expr: fmt.Sprintf(`Invoke-MockedEntryCheck $true @{
+  'C:\GooGet' = @(@{ Name = '.googet-repair-123'; Attributes = 0x20 })
+} @{ 'C:\GooGet\.googet-repair-123' = '%s' } @{}`, untrustedFile),
+			want: `ERR:Refusing to continue because orphaned repair file C:\GooGet\.googet-repair-123 has no valid live file. Inspect or remove it and run install.ps1 again.|ops=`,
+		},
+		{
+			name: "StaleRepairRejectedInVerifyMode",
+			expr: fmt.Sprintf(`Invoke-MockedEntryCheck $false @{
+  'C:\GooGet' = @(@{ Name = 'a.repo.googet-repair-123'; Attributes = 0x20 })
+} @{ 'C:\GooGet\a.repo.googet-repair-123' = '%s' } @{ 'C:\GooGet\a.repo' = @{ Name = 'a.repo'; Attributes = 0x20 } }`, trustedFile),
+			want: `ERR:Refusing to use C:\GooGet\a.repo.googet-repair-123 because a moved-aside repair file remains after repair.|ops=`,
+		},
+		{
+			name: "TrustedEntriesNoChanges",
+			expr: fmt.Sprintf(`Invoke-MockedEntryCheck $true @{
+  'C:\GooGet' = @(@{ Name = 'googet.db'; Attributes = 0x20 }, @{ Name = 'repos'; Attributes = 0x10 }, @{ Name = 'cache'; Attributes = 0x10 })
+  'C:\GooGet\repos' = @(@{ Name = 'a.repo'; Attributes = 0x20 })
+  'C:\GooGet\cache' = @(@{ Name = 'pkg.goo'; Attributes = 0x20 })
+} @{
+  'C:\GooGet\googet.db' = '%s'
+  'C:\GooGet\repos' = '%s'
+  'C:\GooGet\cache' = '%s'
+  'C:\GooGet\repos\a.repo' = '%s'
+  'C:\GooGet\cache\pkg.goo' = '%s'
+} @{}`, trustedFile, trustedDir, trustedDir, trustedFile, trustedFile),
+			want: `OK:changed=False|ops=`,
+		},
+	}
+	checkEvalCasesWithSetup(t, []string{harness}, cases)
+}
+
 // simulateHostCommandMode makes hostCommandMode report mode for every host
 // until the test ends.
 func simulateHostCommandMode(t *testing.T, mode string) {
