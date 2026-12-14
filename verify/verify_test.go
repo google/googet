@@ -548,6 +548,30 @@ func TestExtractVerifyLegacyTypeRegA(t *testing.T) {
 	}
 }
 
+// TestExtractVerifySkipsPAXGlobalHeader checks that a PAX global header, even
+// one named like the verify command, is skipped rather than refused.
+func TestExtractVerifySkipsPAXGlobalHeader(t *testing.T) {
+	const body = "script"
+	rawTar := testutil.BuildTar(t, func(t *testing.T, tw *tar.Writer) {
+		if err := tw.WriteHeader(&tar.Header{Name: "verify.sh", Typeflag: tar.TypeXGlobalHeader, Format: tar.FormatPAX, PAXRecords: map[string]string{"comment": "global"}}); err != nil {
+			t.Fatalf("WriteHeader(global) failed: %v", err)
+		}
+		if err := tw.WriteHeader(&tar.Header{Name: "verify.sh", Typeflag: tar.TypeReg, Mode: 0755, Size: int64(len(body))}); err != nil {
+			t.Fatalf("WriteHeader(reg) failed: %v", err)
+		}
+		if _, err := tw.Write([]byte(body)); err != nil {
+			t.Fatalf("Write(reg) failed: %v", err)
+		}
+	})
+	dir := filepath.Join(t.TempDir(), "verify")
+	if err := extractVerify(bytes.NewReader(gzipBytes(t, rawTar)), "verify.sh", dir); err != nil {
+		t.Fatalf("extractVerify() with PAX global header = %v, want nil", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "verify.sh")); err != nil || string(got) != body {
+		t.Errorf("extracted verify.sh = %q, %v; want %q, nil", got, err, body)
+	}
+}
+
 func TestExtractVerifyRefusesExistingSymlink(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "outside.txt")
@@ -643,10 +667,48 @@ func TestExtractVerifyRejectsNonRegular(t *testing.T) {
 	}
 }
 
-func TestExtractVerifyFromMissingPath(t *testing.T) {
+func TestExtractVerifiedCommandMissingPath(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing.goo")
-	if err := extractVerifyFromPath(missing, "verify.sh", t.TempDir()); !os.IsNotExist(err) {
-		t.Errorf("extractVerifyFromPath(%q) = %v, want IsNotExist error", missing, err)
+	ps := newTestPackageState(missing, "", "", "verify.sh")
+	if err := extractVerifiedCommand(ps, t.TempDir()); !os.IsNotExist(err) {
+		t.Errorf("extractVerifiedCommand(%q) = %v, want IsNotExist error", missing, err)
+	}
+}
+
+// TestExtractVerifiedCommandChecksum checks that the verify command is
+// extracted only when the package it is read from matches ps.Checksum.
+func TestExtractVerifiedCommandChecksum(t *testing.T) {
+	gooPath := filepath.Join(t.TempDir(), "foo.noarch.1.0.0@1.goo")
+	writeVerifyGoo(t, gooPath, "#!/bin/sh\nexit 0\n")
+	f, err := os.Open(gooPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := goolib.Checksum(f)
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		checksum string
+		wantErr  bool
+	}{
+		{name: "matching", checksum: sum},
+		{name: "no_saved_checksum"},
+		{name: "mismatch", checksum: strings.Repeat("0", len(sum)), wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ps := newTestPackageState(gooPath, "", tc.checksum, "verify.sh")
+			err := extractVerifiedCommand(ps, dir)
+			if gotErr := errors.Is(err, errPackageChanged); gotErr != tc.wantErr || (!tc.wantErr && err != nil) {
+				t.Fatalf("extractVerifiedCommand(checksum %q) = %v, want errPackageChanged %t", tc.checksum, err, tc.wantErr)
+			}
+			_, statErr := os.Lstat(filepath.Join(dir, "verify.sh"))
+			if extracted := statErr == nil; extracted == tc.wantErr {
+				t.Errorf("extractVerifiedCommand(checksum %q) extracted verify.sh = %t (Lstat err = %v), want %t", tc.checksum, extracted, statErr, !tc.wantErr)
+			}
+		})
 	}
 }
 

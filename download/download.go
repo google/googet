@@ -410,13 +410,14 @@ func ExtractDir(src string) string {
 
 // ExtractRegularFile writes a regular file from r to path with owner read and
 // write permissions guaranteed (mode.Perm() | 0600). Empty paths, directory-like
-// paths (ending in a path separator or with base "." or ".."), and existing
-// non-regular targets (such as symlinks or directories) are refused with an
-// error wrapping ErrNonRegularFile before creating directories, opening, or
-// changing permissions. Existing regular files are cleared of read-only
-// attributes on Windows and unlinked before exclusive recreation on Unix so
-// retry extractions succeed while honoring process umask and dropping stale
-// special bits.
+// paths (ending in a path separator or with base "." or ".."), and an existing
+// non-regular final path component (such as a symlink or directory) are
+// refused with an error wrapping ErrNonRegularFile before creating directories,
+// opening, or changing permissions. Only the final path component is checked;
+// existing parent directories are used as they are. Existing regular files are
+// cleared of read-only attributes on Windows and unlinked before exclusive
+// recreation on Unix so retry extractions succeed while honoring process umask
+// and dropping stale special bits.
 func ExtractRegularFile(path string, mode os.FileMode, r io.Reader) error {
 	base := filepath.Base(path)
 	if path == "" || os.IsPathSeparator(path[len(path)-1]) || base == "." || base == ".." {
@@ -467,9 +468,10 @@ func ExtractRegularFile(path string, mode os.FileMode, r io.Reader) error {
 }
 
 // ExtractPkg extracts the package at src to a directory based on the package
-// name and returns the path to the extracted directory. Disallowed tar entry
-// types fail with an error wrapping ErrUnsupportedTarEntry, and non-regular
-// extraction targets fail with an error wrapping ErrNonRegularFile.
+// name and returns the path to the extracted directory. PAX global headers,
+// which hold metadata rather than files, are skipped. Other disallowed tar
+// entry types fail with an error wrapping ErrUnsupportedTarEntry, and
+// non-regular extraction targets fail with an error wrapping ErrNonRegularFile.
 func ExtractPkg(src string) (dst string, err error) {
 	dst = ExtractDir(src)
 	if src == "" || dst == "" {
@@ -500,6 +502,9 @@ func ExtractPkg(src string) (dst string, err error) {
 		}
 		if err != nil {
 			return "", fmt.Errorf("error opening file: %v", err)
+		}
+		if header.Typeflag == tar.TypeXGlobalHeader {
+			continue
 		}
 
 		path, err := goolib.JoinWithin(dst, header.Name)

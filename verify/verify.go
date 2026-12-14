@@ -35,6 +35,7 @@ var (
 	errCommandNotRegular  = errors.New("verify command is not a regular file")
 	errMissingDownloadURL = errors.New("DownloadURL not saved")
 	errMissingChecksum    = errors.New("checksum not saved")
+	errPackageChanged     = errors.New("package changed after it was verified")
 )
 
 // Files compares the checksum of all files that got installed from the package,
@@ -93,7 +94,7 @@ func Command(ctx context.Context, ps client.PackageState, downloader *client.Dow
 	}
 
 	dir := download.ExtractDir(ps.LocalPath)
-	if err := extractVerifyFromPath(ps.LocalPath, ps.PackageSpec.Verify.Path, dir); err != nil {
+	if err := extractVerifiedCommand(ps, dir); err != nil {
 		return false, err
 	}
 
@@ -168,15 +169,27 @@ func cachedPackageMatches(ps client.PackageState, pkg string) (bool, error) {
 	return true, nil
 }
 
-// extractVerifyFromPath opens localPath, extracts verifyPath into dir, and
-// closes the archive handle before returning.
-func extractVerifyFromPath(localPath, verifyPath, dir string) error {
-	f, err := oswrap.Open(localPath)
+// extractVerifiedCommand extracts ps.PackageSpec.Verify.Path from the package
+// at ps.LocalPath into dir. ensureVerifiedPackage only decides whether to
+// redownload; this function checks ps.Checksum, if set, again and extracts from
+// the same open handle, so the bytes it extracts are the bytes it checked. Do
+// not drop the second check. The handle is closed before returning so Windows
+// never keeps ps.LocalPath locked while the command runs.
+func extractVerifiedCommand(ps client.PackageState, dir string) error {
+	f, err := oswrap.Open(ps.LocalPath)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	return extractVerify(f, verifyPath, dir)
+	if ps.Checksum != "" {
+		if got := goolib.Checksum(f); got != ps.Checksum {
+			return fmt.Errorf("%w: %s has checksum %s, want %s", errPackageChanged, ps.LocalPath, got, ps.Checksum)
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+	}
+	return extractVerify(f, ps.PackageSpec.Verify.Path, dir)
 }
 
 func extractVerify(r io.Reader, verify, dir string) error {
@@ -200,6 +213,10 @@ func extractVerify(r io.Reader, verify, dir string) error {
 		}
 		if err != nil {
 			return err
+		}
+		// PAX global headers hold metadata, not files; ExtractPkg skips them too.
+		if header.Typeflag == tar.TypeXGlobalHeader {
+			continue
 		}
 		if filepath.Clean(header.Name) != filepath.Clean(verify) {
 			continue

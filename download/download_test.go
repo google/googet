@@ -2001,11 +2001,6 @@ func TestExtractPkgRejectsDisallowedTypes(t *testing.T) {
 			wantEntry: "badblock",
 		},
 		{
-			name:      "pax_global_header",
-			hdr:       tar.Header{Name: "GlobalHead.0.0", Typeflag: tar.TypeXGlobalHeader, Format: tar.FormatPAX, PAXRecords: map[string]string{"comment": "global"}},
-			wantEntry: "GlobalHead.0.0",
-		},
-		{
 			name:      "unknown_typeflag",
 			hdr:       tar.Header{Name: "badunknown", Typeflag: tar.TypeReg, Mode: 0644, Size: 0},
 			patchFlag: 'Z',
@@ -2033,6 +2028,32 @@ func TestExtractPkgRejectsDisallowedTypes(t *testing.T) {
 				t.Errorf("ExtractPkg(%s) created disallowed entry %q (Lstat err = %v)", tc.name, tc.wantEntry, statErr)
 			}
 		})
+	}
+}
+
+func TestExtractPkgSkipsPAXGlobalHeader(t *testing.T) {
+	const body = "payload"
+	rawTar := testutil.BuildTar(t, func(t *testing.T, tw *tar.Writer) {
+		if err := tw.WriteHeader(&tar.Header{Name: "GlobalHead.0.0", Typeflag: tar.TypeXGlobalHeader, Format: tar.FormatPAX, PAXRecords: map[string]string{"comment": "global"}}); err != nil {
+			t.Fatalf("WriteHeader(global) failed: %v", err)
+		}
+		if err := tw.WriteHeader(&tar.Header{Name: "file.txt", Typeflag: tar.TypeReg, Mode: 0644, Size: int64(len(body))}); err != nil {
+			t.Fatalf("WriteHeader(reg) failed: %v", err)
+		}
+		if _, err := tw.Write([]byte(body)); err != nil {
+			t.Fatalf("Write(reg) failed: %v", err)
+		}
+	})
+	src := writeTarPkg(t, goolib.CompressionGzip, rawTar)
+	dst, err := ExtractPkg(src)
+	if err != nil {
+		t.Fatalf("ExtractPkg() with PAX global header = %v, want nil", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dst, "file.txt")); err != nil || string(got) != body {
+		t.Errorf("ExtractPkg() file.txt = %q, %v; want %q, nil", got, err, body)
+	}
+	if _, statErr := os.Lstat(filepath.Join(dst, "GlobalHead.0.0")); !os.IsNotExist(statErr) {
+		t.Errorf("ExtractPkg() created an entry for the PAX global header (Lstat err = %v)", statErr)
 	}
 }
 

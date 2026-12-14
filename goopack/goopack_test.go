@@ -591,6 +591,9 @@ func TestGoopackToVerifyCommandEndToEnd(t *testing.T) {
 				},
 			}
 			outDir := t.TempDir()
+			// Use an explicit file map rather than globbing an absolute Root,
+			// which goopack mishandles on Windows; that is a separate issue
+			// from what this test covers.
 			if err := packageFiles(fileMap{"scripts": []string{scriptSrc, helperSrc}}, gs, outDir, format); err != nil {
 				t.Fatalf("packageFiles(%s) failed: %v", format, err)
 			}
