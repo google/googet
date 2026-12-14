@@ -616,8 +616,18 @@ func TestInstallSatisfiedDepsAcrossModes(t *testing.T) {
 						t.Fatalf("installFromRepo(%q) unexpected error: %v", "A", runErr)
 					}
 					if m.wantList {
-						if !strings.Contains(out, "The following packages will be installed:\n  A.noarch.1.0.0\n") {
-							t.Errorf("installFromRepo(%q) stdout = %q, want listing containing only A.noarch.1.0.0", "A", out)
+						const header = "The following packages will be installed:\n"
+						_, listing, found := strings.Cut(out, header)
+						var listed []string
+						for _, line := range strings.Split(listing, "\n") {
+							pkg, ok := strings.CutPrefix(line, "  ")
+							if !ok {
+								break
+							}
+							listed = append(listed, pkg)
+						}
+						if want := []string{"A.noarch.1.0.0"}; !found || !slices.Equal(listed, want) {
+							t.Errorf("installFromRepo(%q) listed packages = %q (listing found: %t), want %q:\n%s", "A", listed, found, want, out)
 						}
 						for _, omit := range tc.omittedOutput {
 							if strings.Contains(out, omit) {

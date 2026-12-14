@@ -875,11 +875,13 @@ func installPkgInner(pkg string, ps *goolib.PkgSpec, dbOnly, force bool, db *goo
 }
 
 // listDeps adds pi and, transitively, its unsatisfied dependencies to dl for
-// the install prompt and dry run, depth first and in name order. Dependencies
-// already satisfied by an installed package or provider in db are skipped,
-// matching installDeps. It lists each package once and doesn't report a
-// dependency cycle, which fromRepo then refuses to install, so the preview of
-// a cyclic install succeeds while the install fails.
+// the install prompt and dry run, depth first and in name order. A dependency
+// is skipped if isSatisfied reports it met by db, as installDeps checks it, but
+// against the database as it is before the install: unlike installDeps, the
+// preview doesn't account for an earlier dependency upgrading or replacing the
+// installed package that meets a later one. It lists each package once and
+// doesn't report a dependency cycle, which fromRepo then refuses to install,
+// so the preview of a cyclic install succeeds while the install fails.
 func listDeps(pi goolib.PackageInfo, rm client.RepoMap, repo string, dl []goolib.PackageInfo, archs []string, db *googetdb.GooDB) ([]goolib.PackageInfo, error) {
 	if slices.ContainsFunc(dl, func(d goolib.PackageInfo) bool { return d.Name == pi.Name && d.Arch == pi.Arch }) {
 		return dl, nil
@@ -929,9 +931,9 @@ func listDeps(pi goolib.PackageInfo, rm client.RepoMap, repo string, dl []goolib
 }
 
 // ListDeps returns pi followed by its unsatisfied dependencies and
-// subdependencies resolved from rm. Dependencies already satisfied by an
-// installed package or provider in the non-nil db are skipped, matching
-// FromRepo.
+// subdependencies resolved from rm. Dependencies that db already meets before
+// the install are skipped; see listDeps for how this can differ from FromRepo.
+// db must not be nil.
 func ListDeps(pi goolib.PackageInfo, rm client.RepoMap, repo string, archs []string, db *googetdb.GooDB) ([]goolib.PackageInfo, error) {
 	logger.Infof("Building dependency list for %s.%s.%s", pi.Name, pi.Arch, pi.Ver)
 	return listDeps(pi, rm, repo, nil, archs, db)
