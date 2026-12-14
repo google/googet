@@ -932,8 +932,10 @@ func listDeps(pi goolib.PackageInfo, rm client.RepoMap, repo string, dl []goolib
 
 // ListDeps returns pi followed by its unsatisfied dependencies and
 // subdependencies resolved from rm. Dependencies that db already meets before
-// the install are skipped; see listDeps for how this can differ from FromRepo.
-// db must not be nil.
+// the install are skipped. Unlike FromRepo, ListDeps evaluates each dependency
+// against the pre-install state of db (so it does not account for an earlier
+// dependency upgrading or replacing a package that satisfies a later one) and
+// does not report dependency cycles. db must not be nil.
 func ListDeps(pi goolib.PackageInfo, rm client.RepoMap, repo string, archs []string, db *googetdb.GooDB) ([]goolib.PackageInfo, error) {
 	logger.Infof("Building dependency list for %s.%s.%s", pi.Name, pi.Arch, pi.Ver)
 	return listDeps(pi, rm, repo, nil, archs, db)
