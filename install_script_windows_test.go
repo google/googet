@@ -380,6 +380,82 @@ func resetSecurityOnCleanup(t *testing.T, path string) {
 	})
 }
 
+// resetDirEntriesOnCleanup resets the security descriptor and file attributes
+// of every entry in dir during test cleanup so temporary directories can be
+// removed even when a test leaves restricted or read-only artifacts behind.
+func resetDirEntriesOnCleanup(t *testing.T, dir string) {
+	t.Helper()
+	t.Cleanup(func() {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, de := range entries {
+			entryPath := filepath.Join(dir, de.Name())
+			dacl := "D:NO_ACCESS_CONTROL"
+			if de.IsDir() {
+				dacl = "D:P(A;OICI;FA;;;WD)"
+			}
+			setSecurity(t, entryPath, "BA", dacl)
+			if p16, err := windows.UTF16PtrFromString(entryPath); err != nil {
+				t.Errorf("UTF16PtrFromString(%q): %v", entryPath, err)
+			} else if err := windows.SetFileAttributes(p16, windows.FILE_ATTRIBUTE_NORMAL); err != nil {
+				t.Errorf("restoring attributes on %q: %v", entryPath, err)
+			}
+		}
+	})
+}
+
+// isRepairSibling reports whether path is a direct child of dir whose base name
+// starts with prefix (matched case-insensitively).
+func isRepairSibling(path, dir, prefix string) bool {
+	return strings.EqualFold(filepath.Dir(path), dir) &&
+		strings.HasPrefix(strings.ToLower(filepath.Base(path)), strings.ToLower(prefix))
+}
+
+// verifyIsolatedResetSteps verifies that steps ran successful /setowner
+// followed by /reset on the same moved-aside repair artifact matching
+// artifactPrefix in livePath's directory and never targeted livePath in place.
+// It returns the matched artifact path.
+func verifyIsolatedResetSteps(steps []permissionStep, livePath, artifactPrefix string) (string, error) {
+	dir := filepath.Dir(livePath)
+	var setOwnerPath, resetPath string
+	setOwnerIdx, resetIdx := -1, -1
+	for i, s := range steps {
+		if s.Label != "icacls" || len(s.Args) < 2 {
+			continue
+		}
+		target := s.Args[0]
+		if strings.EqualFold(target, livePath) {
+			return "", fmt.Errorf("icacls ran in place on live path %s: %v", livePath, s)
+		}
+		if !isRepairSibling(target, dir, artifactPrefix) {
+			continue
+		}
+		if s.Exit != 0 {
+			return "", fmt.Errorf("icacls failed on %s: %v", target, s)
+		}
+		switch s.Args[1] {
+		case "/setowner":
+			if setOwnerIdx >= 0 {
+				return "", fmt.Errorf("unexpected duplicate /setowner on %s in steps %v", target, steps)
+			}
+			setOwnerPath, setOwnerIdx = target, i
+		case "/reset":
+			if resetIdx >= 0 {
+				return "", fmt.Errorf("unexpected duplicate /reset on %s in steps %v", target, steps)
+			}
+			resetPath, resetIdx = target, i
+		default:
+			return "", fmt.Errorf("unexpected icacls action %q on %s in steps %v", s.Args[1], target, steps)
+		}
+	}
+	if setOwnerIdx < 0 || resetIdx < 0 || setOwnerIdx >= resetIdx || !strings.EqualFold(setOwnerPath, resetPath) {
+		return "", fmt.Errorf("steps = %v, want /setowner then /reset on the same %s* sibling in %s", steps, artifactPrefix, dir)
+	}
+	return setOwnerPath, nil
+}
+
 // newRoot creates a directory named GooGet in a new temporary directory,
 // sets its owner and DACL with setSecurity, and gives it back to
 // Administrators when the test ends.
@@ -3513,6 +3589,38 @@ func ownerAndDACLWithBackupPrivilege(t *testing.T, path string) string {
 	return sddl
 }
 
+// readFileWithBackupPrivilege returns the bytes of path using
+// SeBackupPrivilege so files whose DACL denies FILE_READ_DATA to
+// Administrators can still be verified.
+func readFileWithBackupPrivilege(t *testing.T, path string) string {
+	t.Helper()
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	withPrivilege(t, "SeBackupPrivilege", func() {
+		h, err := windows.CreateFile(p, windows.FILE_READ_DATA, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
+			windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		if err != nil {
+			t.Fatalf("CreateFile(%q): %v", path, err)
+		}
+		defer windows.CloseHandle(h)
+		buf := make([]byte, 4096)
+		for {
+			var n uint32
+			if err := windows.ReadFile(h, buf, &n, nil); err != nil {
+				t.Fatalf("ReadFile(%q): %v", path, err)
+			}
+			if n == 0 {
+				break
+			}
+			out.Write(buf[:n])
+		}
+	})
+	return out.String()
+}
+
 func TestInstallScriptRepairsRootUnderDriveRoot(t *testing.T) {
 	requireElevated(t)
 	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
@@ -3867,12 +3975,14 @@ func TestInstallScriptDenyCleanupEdgeCases(t *testing.T) {
 type entryFixture struct {
 	// path is relative to the root. A trailing backslash makes a directory.
 	path, owner, dacl string
+	// attrs, if non-zero, sets Win32 file attributes before applying security.
+	attrs uint32
 	// content is written when creating a file entry.
 	content string
 }
 
-// makeEntries creates entries in root in order and sets their owner and,
-// if set, their DACL. It returns their paths.
+// makeEntries creates entries in root in order and sets their attributes,
+// owner and, if set, DACL. It returns their paths.
 func makeEntries(t *testing.T, root string, entries []entryFixture) []string {
 	t.Helper()
 	var paths []string
@@ -3890,8 +4000,13 @@ func makeEntries(t *testing.T, root string, entries []entryFixture) []string {
 		paths = append(paths, p)
 	}
 	// Descriptors are set after all entries exist, deepest first, so that
-	// setting one does not change the inherited entries of another.
+	// setting one does not change the inherited entries of another. Attributes
+	// are applied before security so LIFO cleanup restores FILE_WRITE_ATTRIBUTES
+	// before clearing attributes.
 	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].attrs != 0 {
+			setFileAttrs(t, paths[i], entries[i].attrs)
+		}
 		resetSecurityOnCleanup(t, paths[i])
 		setSecurity(t, paths[i], entries[i].owner, entries[i].dacl)
 	}
@@ -4218,29 +4333,28 @@ func TestInstallScriptGetACLFailsReposFileReplaced(t *testing.T) {
 }
 
 // TestInstallScriptUnreadableReposFileDataFailsClosed checks that a repos file
-// whose descriptor and data cannot be read fails closed after moving aside,
-// naming the moved-aside file and without running in-place icacls.
+// denying READ_CONTROL and FILE_READ_DATA to Administrators fails closed when
+// icacls /setowner on the moved-aside copy is denied, restores the untouched
+// original at its live path without running icacls on the live path, and
+// leaves no repair artifacts behind.
 func TestInstallScriptUnreadableReposFileDataFailsClosed(t *testing.T) {
 	requireElevated(t)
 	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
 		// Use the long path so movedPath matches the expanded path reported by
-		// PowerShell Copy-Item errors when TEMP contains an 8.3 short segment.
+		// PowerShell errors when TEMP contains an 8.3 short segment.
 		root := newRootIn(t, longPath(t, t.TempDir()), "BA", canonicalRootDACL)
 		reposDir := filepath.Join(root, "repos")
-		t.Cleanup(func() {
-			dirEntries, _ := os.ReadDir(reposDir)
-			for _, de := range dirEntries {
-				setSecurity(t, filepath.Join(reposDir, de.Name()), "BA", "D:NO_ACCESS_CONTROL")
-			}
-		})
+		resetDirEntriesOnCleanup(t, reposDir)
 		// Deny READ_CONTROL (0x20000) and FILE_READ_DATA (0x1) while still
 		// permitting FILE_READ_ATTRIBUTES so fsutil succeeds, Rename-Item
-		// moves the file aside, and Copy-Item fails closed naming $old.
+		// moves the file aside, Copy-Item fails, icacls /setowner on the
+		// moved-aside path exits 5, and rollback restores the original.
 		paths := makeEntries(t, root, []entryFixture{
 			{path: `repos\`, owner: "BA"},
 			{path: `repos\locked.repo`, owner: "S-1-5-21-1-2-3-1001", dacl: "D:P(D;;0x20001;;;BA)(A;;FA;;;BA)", content: "secret"},
 		})
 		p := paths[1]
+		before := ownerAndDACLWithBackupPrivilege(t, p)
 		env := guardMachineEnvironment(t)
 
 		out, steps, err := replayRootPermissions(t, r, root, replayOptions{setEnvironment: env.mayUpdate})
@@ -4248,30 +4362,286 @@ func TestInstallScriptUnreadableReposFileDataFailsClosed(t *testing.T) {
 			t.Fatalf("Set-GooGetRootPermissions succeeded on unreadable %s, want failure\n%s", p, out)
 		}
 		checkNoLanguageError(t, out)
-		if len(steps) != 0 {
-			t.Errorf("Set-GooGetRootPermissions(%q) steps for %s = %v, want none", root, p, steps)
+		checkIcaclsArguments(t, root, steps)
+		if len(steps) != 1 || steps[0].Label != "icacls" || len(steps[0].Args) < 2 || steps[0].Args[1] != "/setowner" || steps[0].Exit != 5 {
+			t.Fatalf("Set-GooGetRootPermissions(%q) steps for %s = %v, want one failed /setowner step with exit 5", root, p, steps)
+		}
+		movedPath := steps[0].Args[0]
+		if !isRepairSibling(movedPath, reposDir, "locked.repo.googet-repair-") {
+			t.Errorf("failed /setowner targeted %s, want a locked.repo.googet-repair-* sibling in %s", movedPath, reposDir)
+		}
+		if _, statErr := os.Lstat(p); statErr != nil {
+			t.Errorf("Lstat(%s) = %v, want original restored after failed /setowner", p, statErr)
+		}
+		if data := readFileWithBackupPrivilege(t, p); data != "secret" {
+			t.Errorf("readFileWithBackupPrivilege(%s) = %q, want %q", p, data, "secret")
+		}
+		if after := ownerAndDACLWithBackupPrivilege(t, p); after != before {
+			t.Errorf("untrusted ACL of restored %s changed:\nbefore: %s\nafter:  %s", p, before, after)
+		}
+		if tmpFiles, repairFiles := repairArtifacts(t, reposDir); len(tmpFiles) != 0 || len(repairFiles) != 0 {
+			t.Errorf("leftover repair artifacts in %s = (tmp=%q, repair=%q), want none", reposDir, tmpFiles, repairFiles)
+		}
+		checkOutputContains(t, p, out, "Could not copy "+movedPath)
+		checkOutputContains(t, p, out, "Permissions on "+movedPath+" were not applied: icacls /setowner "+administratorsArg+" exited with code 5.")
+		env.unchanged(t)
+	})
+}
+
+// TestInstallScriptReposFileNormalizedAndReplaced checks that untrusted repos
+// files that need Reset-GooGetIsolatedFile during copy retry (FILE_READ_DATA
+// denied with READ_CONTROL allowed) or post-promotion deletion (ReadOnly+Hidden
+// with FILE_WRITE_ATTRIBUTES denied) are replaced by copy with identical
+// content, a trusted inherited DACL, no leftover artifacts, and a no-op second
+// run.
+func TestInstallScriptReposFileNormalizedAndReplaced(t *testing.T) {
+	requireElevated(t)
+	const rh = windows.FILE_ATTRIBUTE_READONLY | windows.FILE_ATTRIBUTE_HIDDEN
+	cases := []struct {
+		name          string
+		base          string
+		owner         string
+		dacl          string
+		attrs         uint32
+		content       string
+		wantCopyRetry bool
+	}{
+		{
+			name:          "UnreadableDataCopyRetry",
+			base:          "a.repo",
+			owner:         "S-1-5-21-1-2-3-1001",
+			dacl:          "D:P(D;;0x1;;;BA)(A;;FA;;;BA)",
+			content:       "repo-secret",
+			wantCopyRetry: true,
+		},
+		{
+			name:          "ProtectedDenyWriteAttributesDeleteRetry",
+			base:          "protected.repo",
+			owner:         "BU",
+			dacl:          "D:P(D;;0x100;;;BA)(A;;FA;;;BA)",
+			attrs:         rh,
+			content:       "repo-protected",
+			wantCopyRetry: false,
+		},
+	}
+	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				root := newRoot(t, "BA", canonicalRootDACL)
+				reposDir := filepath.Join(root, "repos")
+				resetDirEntriesOnCleanup(t, reposDir)
+				paths := makeEntries(t, root, []entryFixture{
+					{path: `repos\`, owner: "BA"},
+					{path: `repos\` + tc.base, owner: tc.owner, dacl: tc.dacl, attrs: tc.attrs, content: tc.content},
+				})
+				p := paths[1]
+
+				out, steps, err := replayRootPermissions(t, r, root, replayOptions{})
+				if err != nil {
+					t.Fatalf("Set-GooGetRootPermissions(%q) failed for %s: %v\n%s", root, p, err, out)
+				}
+				checkNoLanguageError(t, out)
+				checkIcaclsArguments(t, root, steps)
+				if _, stepErr := verifyIsolatedResetSteps(steps, p, tc.base+".googet-repair-"); stepErr != nil {
+					t.Error(stepErr)
+				}
+				if tc.wantCopyRetry {
+					checkOutputContains(t, p, out, "Could not copy ")
+				} else if strings.Contains(out, "Could not copy ") {
+					t.Errorf("unexpected copy retry on readable protected file %s:\n%s", p, out)
+				}
+				if data, readErr := os.ReadFile(p); readErr != nil || string(data) != tc.content {
+					t.Errorf("ReadFile(%s) = (%q, %v), want (%q, nil)", p, string(data), readErr, tc.content)
+				}
+				if sddlErr := verifyInheritedFileSDDL(ownerAndDACL(t, p)); sddlErr != nil {
+					t.Errorf("verifyInheritedFileSDDL(%s): %v", p, sddlErr)
+				}
+				if tmpFiles, repairFiles := repairArtifacts(t, reposDir); len(tmpFiles) != 0 || len(repairFiles) != 0 {
+					t.Errorf("leftover repair artifacts in %s = (tmp=%q, repair=%q), want none", reposDir, tmpFiles, repairFiles)
+				}
+				if out2, steps2, err2 := replayRootPermissions(t, r, root, replayOptions{}); err2 != nil {
+					t.Errorf("second Set-GooGetRootPermissions(%q) failed: %v\n%s", root, err2, out2)
+				} else if len(steps2) != 0 {
+					t.Errorf("second Set-GooGetRootPermissions(%q) ran steps %v, want none", root, steps2)
+				}
+			})
+		}
+	})
+}
+
+// TestInstallScriptOpenHandleBlocksCopyAfterNormalizeNoRollback checks that
+// when an untrusted repos file is held open with FILE_SHARE_DELETE only (no
+// FILE_SHARE_READ), the rename and normalization succeed while both copies
+// fail, and the normalized moved-aside file is left orphaned rather than
+// rolled back to the live path so a subsequent run fails closed.
+func TestInstallScriptOpenHandleBlocksCopyAfterNormalizeNoRollback(t *testing.T) {
+	requireElevated(t)
+	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
+		root := newRootIn(t, longPath(t, t.TempDir()), "BA", canonicalRootDACL)
+		reposDir := filepath.Join(root, "repos")
+		resetDirEntriesOnCleanup(t, reposDir)
+		paths := makeEntries(t, root, []entryFixture{
+			{path: `repos\`, owner: "BA"},
+			{path: `repos\a.repo`, owner: "BU", dacl: "D:P(A;;FA;;;BU)(A;;FA;;;BA)", content: "original"},
+		})
+		p := paths[1]
+		_ = openFileHandle(t, p, windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_DELETE)
+		env := guardMachineEnvironment(t)
+
+		out, steps, err := replayRootPermissions(t, r, root, replayOptions{setEnvironment: env.mayUpdate})
+		if err == nil {
+			t.Fatalf("Set-GooGetRootPermissions succeeded with unshared-read handle on %s, want failure\n%s", p, out)
+		}
+		checkNoLanguageError(t, out)
+		checkIcaclsArguments(t, root, steps)
+		if len(steps) != 2 {
+			t.Fatalf("steps = %v, want only /setowner and /reset on the moved-aside file", steps)
+		}
+		movedPath, stepErr := verifyIsolatedResetSteps(steps, p, "a.repo.googet-repair-")
+		if stepErr != nil {
+			t.Fatal(stepErr)
 		}
 		if _, statErr := os.Lstat(p); !errors.Is(statErr, os.ErrNotExist) {
-			t.Errorf("Lstat(%s) = %v, want moved aside rather than blessed in place", p, statErr)
+			t.Errorf("Lstat(%s) = %v, want absent (normalized $old must not be rolled back)", p, statErr)
 		}
-		dirEntries, err := os.ReadDir(reposDir)
+		tmpFiles, repairFiles := repairArtifacts(t, reposDir)
+		if len(tmpFiles) != 0 || len(repairFiles) != 1 || !strings.EqualFold(filepath.Join(reposDir, repairFiles[0]), movedPath) {
+			t.Errorf("repairArtifacts(%s) = (tmp=%q, repair=%q), want only %s", reposDir, tmpFiles, repairFiles, filepath.Base(movedPath))
+		}
+		checkOutputContains(t, p, out, "Left "+movedPath+" in place because its permissions were reset during the failed repair.")
+		env.unchanged(t)
+
+		// A follow-up run must fail closed on the orphaned repair file rather
+		// than accepting a normalized file at the live path.
+		out2, steps2, err2 := replayRootPermissions(t, r, root, replayOptions{setEnvironment: env.mayUpdate})
+		if err2 == nil {
+			t.Fatalf("follow-up Set-GooGetRootPermissions succeeded with orphaned %s, want failure\n%s", movedPath, out2)
+		}
+		checkNoLanguageError(t, out2)
+		if len(steps2) != 0 {
+			t.Errorf("follow-up steps = %v, want none", steps2)
+		}
+		checkOutputContains(t, movedPath, out2, "orphaned repair file "+movedPath+" exists without "+p)
+		env.unchanged(t)
+	})
+}
+
+// TestInstallScriptHiddenSystemReposFileRollbackPreservesAttributes checks
+// that rolling back a Hidden+System repos file after a copy and /setowner
+// failure uses -Force and preserves its attributes, content and descriptor.
+func TestInstallScriptHiddenSystemReposFileRollbackPreservesAttributes(t *testing.T) {
+	requireElevated(t)
+	const hs = windows.FILE_ATTRIBUTE_HIDDEN | windows.FILE_ATTRIBUTE_SYSTEM
+	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
+		root := newRootIn(t, longPath(t, t.TempDir()), "BA", canonicalRootDACL)
+		reposDir := filepath.Join(root, "repos")
+		resetDirEntriesOnCleanup(t, reposDir)
+		paths := makeEntries(t, root, []entryFixture{
+			{path: `repos\`, owner: "BA"},
+			{path: `repos\hs.repo`, owner: "S-1-5-21-1-2-3-1001", dacl: "D:P(D;;0x20001;;;BA)(A;;FA;;;BA)", attrs: hs, content: "hidden-system-secret"},
+		})
+		p := paths[1]
+		before := ownerAndDACLWithBackupPrivilege(t, p)
+		env := guardMachineEnvironment(t)
+
+		out, steps, err := replayRootPermissions(t, r, root, replayOptions{setEnvironment: env.mayUpdate})
+		if err == nil {
+			t.Fatalf("Set-GooGetRootPermissions succeeded on unreadable Hidden+System %s, want failure\n%s", p, out)
+		}
+		checkNoLanguageError(t, out)
+		checkIcaclsArguments(t, root, steps)
+		if len(steps) != 1 || steps[0].Label != "icacls" || len(steps[0].Args) < 2 || steps[0].Args[1] != "/setowner" || steps[0].Exit != 5 || !isRepairSibling(steps[0].Args[0], reposDir, "hs.repo.googet-repair-") {
+			t.Fatalf("steps = %v, want one failed /setowner step on an hs.repo.googet-repair-* sibling in %s", steps, reposDir)
+		}
+		p16, err := windows.UTF16PtrFromString(p)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var movedPath string
-		for _, de := range dirEntries {
-			if strings.HasPrefix(de.Name(), "locked.repo.googet-repair-") {
-				movedPath = filepath.Join(reposDir, de.Name())
-			}
-			if strings.Contains(de.Name(), ".googet-tmp-") {
-				t.Errorf("leftover staging file %s in %s", de.Name(), reposDir)
-			}
+		attrs, attrErr := windows.GetFileAttributes(p16)
+		if attrErr != nil {
+			t.Fatalf("GetFileAttributes(%s) = %v, want original restored", p, attrErr)
 		}
-		if movedPath == "" {
-			t.Fatalf("no moved-aside locked.repo.googet-repair-* file in %s", reposDir)
+		if attrs&hs != hs {
+			t.Errorf("GetFileAttributes(%s) = %#x, want Hidden|System (%#x) preserved", p, attrs, hs)
 		}
-		checkOutputContains(t, p, out, movedPath)
+		if data := readFileWithBackupPrivilege(t, p); data != "hidden-system-secret" {
+			t.Errorf("readFileWithBackupPrivilege(%s) = %q, want %q", p, data, "hidden-system-secret")
+		}
+		if after := ownerAndDACLWithBackupPrivilege(t, p); after != before {
+			t.Errorf("untrusted ACL of restored %s changed:\nbefore: %s\nafter:  %s", p, before, after)
+		}
+		if tmpFiles, repairFiles := repairArtifacts(t, reposDir); len(tmpFiles) != 0 || len(repairFiles) != 0 {
+			t.Errorf("leftover repair artifacts in %s = (tmp=%q, repair=%q), want none", reposDir, tmpFiles, repairFiles)
+		}
 		env.unchanged(t)
+	})
+}
+
+// TestInstallScriptProtectedCacheFileFailsClosedWithoutIcacls checks that a
+// ReadOnly+Hidden untrusted cache file whose delete fails (due to a
+// FILE_WRITE_ATTRIBUTES deny or an open handle without FILE_SHARE_DELETE, even
+// if its name resembles a repair artifact) fails closed without running icacls
+// so its descriptor stays untrusted.
+func TestInstallScriptProtectedCacheFileFailsClosedWithoutIcacls(t *testing.T) {
+	requireElevated(t)
+	const rh = windows.FILE_ATTRIBUTE_READONLY | windows.FILE_ATTRIBUTE_HIDDEN
+	cases := []struct {
+		name               string
+		rel                string
+		denyWriteAttribute bool
+	}{
+		{name: "DenyWriteAttributes", rel: `cache\protected.goo`, denyWriteAttribute: true},
+		{name: "OpenHandleRegularName", rel: `cache\pkg.goo`},
+		{name: "OpenHandleSpoofedArtifactName", rel: `cache\pkg.goo.googet-repair-11`},
+	}
+	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				root := newRoot(t, "BA", canonicalRootDACL)
+				cacheDir := filepath.Join(root, "cache")
+				resetDirEntriesOnCleanup(t, cacheDir)
+				fixture := entryFixture{path: tc.rel, owner: "BU", dacl: "D:P(A;;FA;;;BU)(A;;FA;;;BA)", content: "cached"}
+				if tc.denyWriteAttribute {
+					fixture.dacl = "D:P(D;;0x100;;;BA)(A;;FA;;;BA)"
+					fixture.attrs = rh
+				}
+				paths := makeEntries(t, root, []entryFixture{
+					{path: `cache\`, owner: "BA"},
+					fixture,
+				})
+				p := paths[1]
+				if !tc.denyWriteAttribute {
+					// Open the writable handle before setting ReadOnly.
+					ch := openFileHandle(t, p, windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE)
+					setFileAttrs(t, p, rh)
+					// Ensure the handle closes before attribute/security cleanup.
+					t.Cleanup(func() {
+						if err := ch.close(); err != nil {
+							t.Errorf("CloseHandle(%q): %v", p, err)
+						}
+					})
+				}
+				before := ownerAndDACL(t, p)
+				env := guardMachineEnvironment(t)
+
+				out, steps, err := replayRootPermissions(t, r, root, replayOptions{setEnvironment: env.mayUpdate})
+				if err == nil {
+					t.Fatalf("Set-GooGetRootPermissions succeeded on protected cache file %s, want failure\n%s", p, out)
+				}
+				checkOutputContains(t, p, out, "Removing untrusted cache file "+p)
+				checkNoLanguageError(t, out)
+				if len(steps) != 0 {
+					t.Errorf("steps for protected live cache file %s = %v, want none", p, steps)
+				}
+				if _, statErr := os.Lstat(p); statErr != nil {
+					t.Errorf("Lstat(%s) = %v, want live cache file left intact on failed delete", p, statErr)
+				}
+				if after := ownerAndDACL(t, p); after != before {
+					t.Errorf("untrusted ACL of live cache file %s changed:\nbefore: %s\nafter:  %s", p, before, after)
+				}
+				env.unchanged(t)
+			})
+		}
 	})
 }
 
@@ -5499,8 +5869,8 @@ func TestInstallScriptCreatorOwnerReposRepairsUntrustedTmpInIsolation(t *testing
 
 // TestInstallScriptUntrustedTmpFailsClosedBeforePromotion checks that if a
 // staging file remains untrusted after isolated repair, install.ps1 fails
-// closed without promoting it or deleting the moved-aside original, and cleans
-// up the staging file in finally.
+// closed without promoting it, removes the staging file, and restores the
+// untouched moved-aside original in finally.
 func TestInstallScriptUntrustedTmpFailsClosedBeforePromotion(t *testing.T) {
 	requireElevated(t)
 	icaclsExe := filepath.Join(os.Getenv("SystemRoot"), "System32", "icacls.exe")
@@ -5512,6 +5882,7 @@ func TestInstallScriptUntrustedTmpFailsClosedBeforePromotion(t *testing.T) {
 			{path: `repos\a.repo`, owner: "BU", dacl: "D:P(A;;FA;;;BU)(A;;FA;;;BA)", content: "repo-untrusted-tmp"},
 		})
 		p := paths[1]
+		before := ownerAndDACL(t, p)
 
 		// Normalize $tmp's owner to Administrators and replace its DACL with
 		// Administrators + Everyone full control while stubbing
@@ -5534,28 +5905,14 @@ func TestInstallScriptUntrustedTmpFailsClosedBeforePromotion(t *testing.T) {
 		}
 		checkOutputContains(t, p, out, "were not applied (entry for WD allows more than reading")
 		checkNoLanguageError(t, out)
-		if _, statErr := os.Lstat(p); !errors.Is(statErr, os.ErrNotExist) {
-			t.Errorf("Lstat(%s) = %v, want not exist ($tmp must not be promoted)", p, statErr)
+		if data, readErr := os.ReadFile(p); readErr != nil || string(data) != "repo-untrusted-tmp" {
+			t.Errorf("ReadFile(%s) = (%q, %v), want original restored (%q, nil)", p, string(data), readErr, "repo-untrusted-tmp")
 		}
-		dirEntries, err := os.ReadDir(reposDir)
-		if err != nil {
-			t.Fatal(err)
+		if after := ownerAndDACL(t, p); after != before {
+			t.Errorf("ACL of restored %s changed ($tmp must not be promoted):\nbefore: %s\nafter:  %s", p, before, after)
 		}
-		var oldFound bool
-		for _, de := range dirEntries {
-			if strings.HasPrefix(de.Name(), "a.repo.googet-repair-") {
-				oldFound = true
-				movedPath := filepath.Join(reposDir, de.Name())
-				if data, readErr := os.ReadFile(movedPath); readErr != nil || string(data) != "repo-untrusted-tmp" {
-					t.Errorf("ReadFile(%s) = (%q, %v), want (%q, nil)", movedPath, string(data), readErr, "repo-untrusted-tmp")
-				}
-			}
-			if strings.Contains(de.Name(), ".googet-tmp-") {
-				t.Errorf("leftover staging file %s was not removed in finally", de.Name())
-			}
-		}
-		if !oldFound {
-			t.Errorf("no moved-aside a.repo.googet-repair-* file left in %s after failed $tmp validation", reposDir)
+		if tmpFiles, repairFiles := repairArtifacts(t, reposDir); len(tmpFiles) != 0 || len(repairFiles) != 0 {
+			t.Errorf("leftover repair artifacts in %s = (tmp=%q, repair=%q), want none", reposDir, tmpFiles, repairFiles)
 		}
 	})
 }

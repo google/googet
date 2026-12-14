@@ -2606,38 +2606,54 @@ func TestInstallScriptRepairRegularFile(t *testing.T) {
 	const harness = `function Invoke-MockedRepairRegularFile {
   param(
     $problems,
-    $renameErr = '',
+    $renameFn = $null,
     $copyFn = $null,
+    $icaclsFn = $null,
+    $removeFn = $null,
+    $linkCountFn = $null,
+    $getExistingFn = $null,
     $tmpSddls = @(),
     [switch]$reappear,
-    $rmOldErr = '',
-    $rmTmpErr = '',
-    $getExistingTmpErr = '',
-    [int]$fileAttrs = 0x20
+    [int]$fileAttrs = 0x20,
+    $randSeq = @(11, 22),
+    $extraFiles = @{}
   )
   $script:ops = @()
   $script:logs = @()
   $script:files = @{ 'C:\GooGet\repos\a.repo' = @{ Name = 'a.repo'; Attributes = $fileAttrs } }
-  $script:randSeq = @(11, 22)
+  foreach ($k in $extraFiles.Keys) {
+    $script:files[$k] = @{ Name = $extraFiles[$k].Name; Attributes = $extraFiles[$k].Attributes }
+  }
   $script:randIdx = 0
   $script:tmpSddlIdx = 0
-  $script:copyCalled = $false
+  $script:renameCalls = 0
+  $script:copyCalls = 0
+  $script:icaclsCalls = 0
+  $script:removeCalls = 0
+  $script:linkCalls = 0
+  $script:getExistingCalls = 0
+  $script:links = 1
   function Write-Host { param($Object) $script:logs += "$Object" }
   function Get-Random {
-    $v = $script:randSeq[$script:randIdx]
+    $idx = $script:randIdx
     $script:randIdx++
-    return $v
+    if ($idx -lt $randSeq.Count) { return $randSeq[$idx] }
+    return $randSeq[$randSeq.Count - 1]
   }
   function Get-ExistingItem {
     param([string]$path)
-    if ($script:copyCalled -and $getExistingTmpErr -and ($path -like '*.googet-tmp-*')) {
-      throw $getExistingTmpErr
-    }
+    $script:getExistingCalls++
+    if ($null -ne $getExistingFn) { & $getExistingFn $path $script:getExistingCalls }
     $entry = $script:files[$path]
     if ($null -eq $entry) { return $null }
     return @{ Name = $entry.Name; Attributes = $entry.Attributes }
   }
-  function Get-GooGetLinkCount { param([string]$path) return 1 }
+  function Get-GooGetLinkCount {
+    param([string]$path)
+    $script:linkCalls++
+    if ($null -ne $linkCountFn) { return & $linkCountFn $path $script:linkCalls }
+    return $script:links
+  }
   function Get-GooGetRootSddl {
     param([string]$path)
     $s = $tmpSddls[$script:tmpSddlIdx]
@@ -2646,8 +2662,9 @@ func TestInstallScriptRepairRegularFile(t *testing.T) {
   }
   function Rename-Item {
     param([string]$LiteralPath, [string]$NewName, [switch]$Force, $ErrorAction)
+    $script:renameCalls++
     $script:ops += "REN:${LiteralPath}->${NewName}:F=$Force"
-    if ($renameErr) { throw $renameErr }
+    if ($null -ne $renameFn) { & $renameFn $LiteralPath $NewName $Force $script:renameCalls }
     $parent = (Split-GooGetPath $LiteralPath).Parent
     $dest = "$parent\$NewName"
     if ($null -ne $script:files[$dest]) { throw "destination already exists: $dest" }
@@ -2656,9 +2673,9 @@ func TestInstallScriptRepairRegularFile(t *testing.T) {
   }
   function Copy-Item {
     param([string]$LiteralPath, [string]$Destination, [switch]$Force, $ErrorAction)
-    $script:copyCalled = $true
+    $script:copyCalls++
     $script:ops += "CP:${LiteralPath}->${Destination}:F=$Force"
-    if ($null -ne $copyFn) { & $copyFn $LiteralPath $Destination }
+    if ($null -ne $copyFn) { & $copyFn $LiteralPath $Destination $script:copyCalls }
     $script:files[$Destination] = @{ Name = (Split-GooGetPath $Destination).Leaf; Attributes = $script:files[$LiteralPath].Attributes }
     if ($reappear) {
       $script:files['C:\GooGet\repos\a.repo'] = @{ Name = 'a.repo'; Attributes = 0x20 }
@@ -2666,23 +2683,28 @@ func TestInstallScriptRepairRegularFile(t *testing.T) {
   }
   function Invoke-GooGetIcacls {
     param([string]$path, [string[]]$arguments, [string]$target = $path)
+    $script:icaclsCalls++
     $script:ops += "ICACLS:${path}:" + ($arguments -join ' ')
+    if ($null -ne $icaclsFn) { & $icaclsFn $path $arguments $script:icaclsCalls }
   }
   function Remove-Item {
     param([string]$LiteralPath, [switch]$Force, $ErrorAction)
+    $script:removeCalls++
     $script:ops += "RM:${LiteralPath}:F=$Force"
-    if ($rmOldErr -and ($LiteralPath -like '*.googet-repair-*')) { throw $rmOldErr }
-    if ($rmTmpErr -and ($LiteralPath -like '*.googet-tmp-*')) { throw $rmTmpErr }
+    if ($null -ne $removeFn) { & $removeFn $LiteralPath $Force $script:removeCalls }
     $script:files[$LiteralPath] = $null
   }
   $inherited = @('(A;;FA;;;BA)', '(A;;FA;;;SY)', '(A;;0x1200a9;;;BU)')
+  $formatOut = {
+    param([string]$status)
+    $presentKeys = @($script:files.Keys | Where-Object { $null -ne $script:files[$_] } | Sort-Object)
+    return $status + '|ops=' + ($script:ops -join ';') + '|files=' + ($presentKeys -join ',') + '|logs=' + ($script:logs -join '|')
+  }
   try {
     Repair-GooGetRegularFile 'C:\GooGet\repos\a.repo' $problems $inherited
-    $present = @($script:files.Keys | Where-Object { $null -ne $script:files[$_] } | Sort-Object) -join ','
-    'OK|ops=' + ($script:ops -join ';') + '|files=' + $present + '|logs=' + ($script:logs -join '|')
+    & $formatOut 'OK'
   } catch {
-    $present = @($script:files.Keys | Where-Object { $null -ne $script:files[$_] } | Sort-Object) -join ','
-    'ERR:' + $_.Exception.Message + '|ops=' + ($script:ops -join ';') + '|files=' + $present + '|logs=' + ($script:logs -join '|')
+    & $formatOut ('ERR:' + $_.Exception.Message)
   }
 }`
 	const (
@@ -2713,7 +2735,7 @@ func TestInstallScriptRepairRegularFile(t *testing.T) {
 		},
 		{
 			name: "OldMarkedHiddenDuringCopyRefreshesAttributesBeforeRemove",
-			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s') -copyFn { param($s, $d) $script:files[$s].Attributes = 0x22 }`, trustedSDDL),
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s') -copyFn { param($s, $d, $n) $script:files[$s].Attributes = 0x22 }`, trustedSDDL),
 			want: `OK|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;REN:C:\GooGet\repos\a.repo.googet-tmp-22->a.repo:F=True;RM:C:\GooGet\repos\a.repo.googet-repair-11:F=True|files=C:\GooGet\repos\a.repo|logs=`,
 		},
 		{
@@ -2727,49 +2749,203 @@ func TestInstallScriptRepairRegularFile(t *testing.T) {
 			want: `OK|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/reset;REN:C:\GooGet\repos\a.repo.googet-tmp-22->a.repo:F=True;RM:C:\GooGet\repos\a.repo.googet-repair-11:F=False|files=C:\GooGet\repos\a.repo|logs=`,
 		},
 		{
-			name: "TmpRemainsUntrustedFailsClosedBeforePromotionAndCleansUpTmp",
+			name: "CopyFailsOnceNormalizesOldAndRetriesSuccessfully",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s') -copyFn { param($s, $d, $n) if ($n -eq 1) { throw 'read denied' } }`, trustedSDDL),
+			want: `OK|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/reset;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;REN:C:\GooGet\repos\a.repo.googet-tmp-22->a.repo:F=True;RM:C:\GooGet\repos\a.repo.googet-repair-11:F=False|files=C:\GooGet\repos\a.repo|logs=Could not copy C:\GooGet\repos\a.repo.googet-repair-11: read denied Resetting its permissions and copying it again.`,
+		},
+		{
+			name: "CopyRetrySucceedsThenStagingFailsLeavesOldOrphaned",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s', '%s') -copyFn { param($s, $d, $n) if ($n -eq 1) { throw 'read denied' } }`, untrustedDACLSDDL, untrustedDACLSDDL),
+			want: `ERR:Permissions on C:\GooGet\repos\a.repo.googet-tmp-22 were not applied (owner is S-1-5-21-1-2-3-1001).|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/reset;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/reset;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=False|files=C:\GooGet\repos\a.repo.googet-repair-11|logs=Could not copy C:\GooGet\repos\a.repo.googet-repair-11: read denied Resetting its permissions and copying it again.|Left C:\GooGet\repos\a.repo.googet-repair-11 in place because its permissions were reset during the failed repair. Close any program that has it open, rename it back to C:\GooGet\repos\a.repo and run install.ps1 again.`,
+		},
+		{
+			name: "CopyFailsTwiceAfterNormalizeCleansPartialTmpAndLeavesOldOrphaned",
+			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -copyFn { param($s, $d, $n) $script:files[$d] = @{ Name = (Split-GooGetPath $d).Leaf; Attributes = 0x20 }; throw 'sharing violation' }`,
+			want: `ERR:sharing violation|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/reset;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=False|files=C:\GooGet\repos\a.repo.googet-repair-11|logs=Could not copy C:\GooGet\repos\a.repo.googet-repair-11: sharing violation Resetting its permissions and copying it again.|Left C:\GooGet\repos\a.repo.googet-repair-11 in place because its permissions were reset during the failed repair. Close any program that has it open, rename it back to C:\GooGet\repos\a.repo and run install.ps1 again.`,
+		},
+		{
+			name: "CopyFailsAndSetOwnerFailsCleansPartialTmpAndRestoresOld",
+			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -copyFn { param($s, $d, $n) $script:files[$d] = @{ Name = (Split-GooGetPath $d).Leaf; Attributes = 0x20 }; throw 'read denied' } -icaclsFn { param($p, $a, $n) throw 'setowner exit 5' }`,
+			want: `ERR:setowner exit 5|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/setowner *S-1-5-32-544;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=False;REN:C:\GooGet\repos\a.repo.googet-repair-11->a.repo:F=True|files=C:\GooGet\repos\a.repo|logs=Could not copy C:\GooGet\repos\a.repo.googet-repair-11: read denied Resetting its permissions and copying it again.`,
+		},
+		{
+			name: "CopyFailsSetOwnerSucceedsAndResetFailsLeavesOldOrphaned",
+			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -copyFn { param($s, $d, $n) throw 'read denied' } -icaclsFn { param($p, $a, $n) if ($a[0] -ceq '/reset') { throw 'reset exit 5' } }`,
+			want: `ERR:reset exit 5|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/reset|files=C:\GooGet\repos\a.repo.googet-repair-11|logs=Could not copy C:\GooGet\repos\a.repo.googet-repair-11: read denied Resetting its permissions and copying it again.|Left C:\GooGet\repos\a.repo.googet-repair-11 in place because its permissions were reset during the failed repair. Close any program that has it open, rename it back to C:\GooGet\repos\a.repo and run install.ps1 again.`,
+		},
+		{
+			name: "CopyFailsAndPostIcaclsMultiLinkLeavesOldOrphanedWithoutRetry",
+			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -copyFn { param($s, $d, $n) throw 'read denied' } -icaclsFn { param($p, $a, $n) if ($a[0] -ceq '/reset') { $script:links = 2 } }`,
+			want: `ERR:Refusing to use C:\GooGet\repos\a.repo.googet-repair-11 because it has 2 hard links. Remove it and run install.ps1 again.|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/reset|files=C:\GooGet\repos\a.repo.googet-repair-11|logs=Could not copy C:\GooGet\repos\a.repo.googet-repair-11: read denied Resetting its permissions and copying it again.|Left C:\GooGet\repos\a.repo.googet-repair-11 in place because its permissions were reset during the failed repair. Close any program that has it open, rename it back to C:\GooGet\repos\a.repo and run install.ps1 again.`,
+		},
+		{
+			name: "CopyFailsAndPreIcaclsMultiLinkRestoresOldWithoutIcacls",
+			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -copyFn { param($s, $d, $n) $script:links = 2; throw 'read denied' }`,
+			want: `ERR:Refusing to use C:\GooGet\repos\a.repo.googet-repair-11 because it has 2 hard links. Remove it and run install.ps1 again.|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;REN:C:\GooGet\repos\a.repo.googet-repair-11->a.repo:F=True|files=C:\GooGet\repos\a.repo|logs=Could not copy C:\GooGet\repos\a.repo.googet-repair-11: read denied Resetting its permissions and copying it again.`,
+		},
+		{
+			name: "PostRenameOldAssertFailureRestoresOldWithoutTmp",
+			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -linkCountFn { param($p, $n) throw 'fsutil failed' }`,
+			want: `ERR:fsutil failed|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;REN:C:\GooGet\repos\a.repo.googet-repair-11->a.repo:F=True|files=C:\GooGet\repos\a.repo|logs=`,
+		},
+		{
+			name: "TmpAllocationFailureRestoresOld",
+			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -randSeq @(11, 7) -extraFiles @{ 'C:\GooGet\repos\a.repo.googet-tmp-7' = @{ Name = 'a.repo.googet-tmp-7'; Attributes = 0x20 } }`,
+			want: `ERR:Could not allocate a unique temporary path in C:\GooGet\repos for prefix a.repo.googet-tmp-.|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;REN:C:\GooGet\repos\a.repo.googet-repair-11->a.repo:F=True|files=C:\GooGet\repos\a.repo,C:\GooGet\repos\a.repo.googet-tmp-7|logs=`,
+		},
+		{
+			name: "TmpRemainsUntrustedFailsClosedBeforePromotionAndRestoresOld",
 			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s', '%s')`, untrustedDACLSDDL, untrustedDACLSDDL),
-			want: `ERR:Permissions on C:\GooGet\repos\a.repo.googet-tmp-22 were not applied (owner is S-1-5-21-1-2-3-1001).|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/reset;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=False|files=C:\GooGet\repos\a.repo.googet-repair-11|logs=`,
+			want: `ERR:Permissions on C:\GooGet\repos\a.repo.googet-tmp-22 were not applied (owner is S-1-5-21-1-2-3-1001).|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/reset;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=False;REN:C:\GooGet\repos\a.repo.googet-repair-11->a.repo:F=True|files=C:\GooGet\repos\a.repo|logs=`,
 		},
 		{
-			name: "TmpRemainsUntrustedDaclOnlyFailsClosedBeforePromotion",
+			name: "TmpRemainsUntrustedDaclOnlyFailsClosedBeforePromotionAndRestoresOld",
 			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('O:BAD:AI(A;;FA;;;BU)(A;ID;FA;;;BA)', 'O:BAD:AI(A;;FA;;;BU)(A;ID;FA;;;BA)')`,
-			want: `ERR:Permissions on C:\GooGet\repos\a.repo.googet-tmp-22 were not applied (entry for BU allows more than reading: (A;;FA;;;BU)).|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/reset;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=False|files=C:\GooGet\repos\a.repo.googet-repair-11|logs=`,
+			want: `ERR:Permissions on C:\GooGet\repos\a.repo.googet-tmp-22 were not applied (entry for BU allows more than reading: (A;;FA;;;BU)).|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/reset;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=False;REN:C:\GooGet\repos\a.repo.googet-repair-11->a.repo:F=True|files=C:\GooGet\repos\a.repo|logs=`,
 		},
 		{
-			name: "TargetReappearsBeforePromotionFailsClosedAndCleansUpTmp",
+			name: "PromotionRenameFailureCleansTmpAndRestoresOld",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s') -renameFn { param($p, $to, $f, $n) if ($n -eq 2) { throw 'promotion denied' } }`, trustedSDDL),
+			want: `ERR:promotion denied|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;REN:C:\GooGet\repos\a.repo.googet-tmp-22->a.repo:F=True;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=False;REN:C:\GooGet\repos\a.repo.googet-repair-11->a.repo:F=True|files=C:\GooGet\repos\a.repo|logs=`,
+		},
+		{
+			name: "TargetReappearsBeforePromotionFailsClosedWithoutRollback",
 			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s') -reappear`, trustedSDDL),
 			want: `ERR:Refusing to replace C:\GooGet\repos\a.repo because an entry reappeared during repair.|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=False|files=C:\GooGet\repos\a.repo,C:\GooGet\repos\a.repo.googet-repair-11|logs=`,
 		},
 		{
-			name: "RenameFailureFailsClosedWithoutBlessing",
-			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -renameErr 'sharing violation' -tmpSddls @('%s')`, trustedSDDL),
+			name: "TargetReappearsDuringFailingCopyDoesNotRollbackOrOverwrite",
+			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -copyFn { param($s, $d, $n) $script:files['C:\GooGet\repos\a.repo'] = @{ Name = 'a.repo'; Attributes = 0x20 }; throw 'read denied' } -icaclsFn { param($p, $a, $n) throw 'setowner exit 5' }`,
+			want: `ERR:setowner exit 5|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/setowner *S-1-5-32-544|files=C:\GooGet\repos\a.repo,C:\GooGet\repos\a.repo.googet-repair-11|logs=Could not copy C:\GooGet\repos\a.repo.googet-repair-11: read denied Resetting its permissions and copying it again.`,
+		},
+		{
+			name: "ForwardRenameFailureFailsClosedWithoutMoving",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -renameFn { param($p, $to, $f, $n) throw 'sharing violation' } -tmpSddls @('%s')`, trustedSDDL),
 			want: `ERR:sharing violation|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True|files=C:\GooGet\repos\a.repo|logs=`,
 		},
 		{
-			name: "CopyFailureCleansPartialTmpAndPreservesOld",
-			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -copyFn { param($s, $d) $script:files[$d] = @{ Name = (Split-GooGetPath $d).Leaf; Attributes = 0x20 }; throw 'read denied' }`,
-			want: `ERR:read denied|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=False|files=C:\GooGet\repos\a.repo.googet-repair-11|logs=`,
+			name: "RollbackRenameFailureLoggedWithoutMaskingPrimaryError",
+			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -copyFn { param($s, $d, $n) throw 'read denied' } -icaclsFn { param($p, $a, $n) throw 'setowner exit 5' } -renameFn { param($p, $to, $f, $n) if ($n -eq 2) { throw 'rollback locked' } }`,
+			want: `ERR:setowner exit 5|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/setowner *S-1-5-32-544;REN:C:\GooGet\repos\a.repo.googet-repair-11->a.repo:F=True|files=C:\GooGet\repos\a.repo.googet-repair-11|logs=Could not copy C:\GooGet\repos\a.repo.googet-repair-11: read denied Resetting its permissions and copying it again.|Could not restore C:\GooGet\repos\a.repo.googet-repair-11 to C:\GooGet\repos\a.repo: rollback locked Rename it back to C:\GooGet\repos\a.repo and run install.ps1 again.`,
 		},
 		{
-			name: "FinallyCleanupFailureDoesNotMaskPrimaryError",
-			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -copyFn { param($s, $d) $script:files[$d] = @{ Name = (Split-GooGetPath $d).Leaf; Attributes = 0x20 }; throw 'primary copy error' } -rmTmpErr 'tmp locked'`,
-			want: `ERR:primary copy error|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=False|files=C:\GooGet\repos\a.repo.googet-repair-11,C:\GooGet\repos\a.repo.googet-tmp-22|logs=Could not remove temporary file C:\GooGet\repos\a.repo.googet-tmp-22: tmp locked`,
+			name: "RollbackRefusesReparsePointOldWithoutMaskingPrimaryError",
+			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -copyFn { param($s, $d, $n) $script:files[$s].Attributes = 0x420; throw 'read denied' }`,
+			want: `ERR:Refusing to use C:\GooGet\repos\a.repo.googet-repair-11 because it is not a regular file (attributes: 1056).|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True|files=C:\GooGet\repos\a.repo.googet-repair-11|logs=Could not copy C:\GooGet\repos\a.repo.googet-repair-11: read denied Resetting its permissions and copying it again.|Could not restore C:\GooGet\repos\a.repo.googet-repair-11 to C:\GooGet\repos\a.repo: Refusing to use C:\GooGet\repos\a.repo.googet-repair-11 because it is not a regular file (attributes: 1056). Rename it back to C:\GooGet\repos\a.repo and run install.ps1 again.`,
 		},
 		{
-			name: "FinallyLookupFailureDoesNotMaskPrimaryError",
-			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -copyFn { param($s, $d) throw 'primary copy error' } -getExistingTmpErr 'directory inaccessible'`,
-			want: `ERR:primary copy error|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True|files=C:\GooGet\repos\a.repo.googet-repair-11|logs=Could not remove temporary file C:\GooGet\repos\a.repo.googet-tmp-22: directory inaccessible`,
+			name: "FinallyTmpCleanupFailureDoesNotMaskErrorOrSkipRollback",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s', '%s') -removeFn { param($p, $f, $n) throw 'tmp locked' }`, untrustedDACLSDDL, untrustedDACLSDDL),
+			want: `ERR:Permissions on C:\GooGet\repos\a.repo.googet-tmp-22 were not applied (owner is S-1-5-21-1-2-3-1001).|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/reset;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=False;REN:C:\GooGet\repos\a.repo.googet-repair-11->a.repo:F=True|files=C:\GooGet\repos\a.repo,C:\GooGet\repos\a.repo.googet-tmp-22|logs=Could not remove temporary file C:\GooGet\repos\a.repo.googet-tmp-22: tmp locked`,
 		},
 		{
-			name: "FinallyRefusesToRemoveReparsePointTmpWithoutMaskingPrimaryError",
-			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -copyFn { param($s, $d) $script:files[$d] = @{ Name = (Split-GooGetPath $d).Leaf; Attributes = 0x420 }; throw 'primary copy error' }`,
-			want: `ERR:primary copy error|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True|files=C:\GooGet\repos\a.repo.googet-repair-11,C:\GooGet\repos\a.repo.googet-tmp-22|logs=Could not remove temporary file C:\GooGet\repos\a.repo.googet-tmp-22: Refusing to use C:\GooGet\repos\a.repo.googet-tmp-22 because it is not a regular file (attributes: 1056).`,
+			name: "FinallyLookupFailureDoesNotMaskPrimaryErrorAndStillRestoresOld",
+			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -copyFn { param($s, $d, $n) throw 'primary copy error' } -icaclsFn { param($p, $a, $n) throw 'setowner exit 5' } -getExistingFn { param($p, $n) if (($script:copyCalls -gt 0) -and ($p -like '*.googet-tmp-*')) { throw 'directory inaccessible' } }`,
+			want: `ERR:setowner exit 5|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/setowner *S-1-5-32-544;REN:C:\GooGet\repos\a.repo.googet-repair-11->a.repo:F=True|files=C:\GooGet\repos\a.repo|logs=Could not copy C:\GooGet\repos\a.repo.googet-repair-11: primary copy error Resetting its permissions and copying it again.|Could not remove temporary file C:\GooGet\repos\a.repo.googet-tmp-22: directory inaccessible`,
 		},
 		{
-			name: "RemoveOldFailureAfterPromotionSkipsTmpCleanup",
-			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s') -rmOldErr 'old still open' -rmTmpErr 'should not run'`, trustedSDDL),
+			name: "FinallyRefusesToRemoveReparsePointTmpAndStillRestoresOld",
+			expr: `Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -copyFn { param($s, $d, $n) $script:files[$d] = @{ Name = (Split-GooGetPath $d).Leaf; Attributes = 0x420 }; throw 'primary copy error' } -icaclsFn { param($p, $a, $n) throw 'setowner exit 5' }`,
+			want: `ERR:setowner exit 5|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/setowner *S-1-5-32-544;REN:C:\GooGet\repos\a.repo.googet-repair-11->a.repo:F=True|files=C:\GooGet\repos\a.repo,C:\GooGet\repos\a.repo.googet-tmp-22|logs=Could not copy C:\GooGet\repos\a.repo.googet-repair-11: primary copy error Resetting its permissions and copying it again.|Could not remove temporary file C:\GooGet\repos\a.repo.googet-tmp-22: Refusing to use C:\GooGet\repos\a.repo.googet-tmp-22 because it is not a regular file (attributes: 1056).`,
+		},
+		{
+			name: "RollbackReadOnlyOriginalUsesForce",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s') -fileAttrs 0x1 -renameFn { param($p, $to, $f, $n) if ($n -eq 2) { throw 'promotion denied' } }`, trustedSDDL),
+			want: `ERR:promotion denied|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;REN:C:\GooGet\repos\a.repo.googet-tmp-22->a.repo:F=True;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=True;REN:C:\GooGet\repos\a.repo.googet-repair-11->a.repo:F=True|files=C:\GooGet\repos\a.repo|logs=`,
+		},
+		{
+			name: "RollbackHiddenOriginalUsesForce",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s') -fileAttrs 0x2 -renameFn { param($p, $to, $f, $n) if ($n -eq 2) { throw 'promotion denied' } }`, trustedSDDL),
+			want: `ERR:promotion denied|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;REN:C:\GooGet\repos\a.repo.googet-tmp-22->a.repo:F=True;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=True;REN:C:\GooGet\repos\a.repo.googet-repair-11->a.repo:F=True|files=C:\GooGet\repos\a.repo|logs=`,
+		},
+		{
+			name: "RollbackSystemOriginalUsesForce",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s') -fileAttrs 0x4 -renameFn { param($p, $to, $f, $n) if ($n -eq 2) { throw 'promotion denied' } }`, trustedSDDL),
+			want: `ERR:promotion denied|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;REN:C:\GooGet\repos\a.repo.googet-tmp-22->a.repo:F=True;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=True;REN:C:\GooGet\repos\a.repo.googet-repair-11->a.repo:F=True|files=C:\GooGet\repos\a.repo|logs=`,
+		},
+		{
+			name: "RemoveOldFailureAfterPromotionSkipsTmpCleanupAndNoRollback",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s') -removeFn { param($p, $f, $n) if ($p -like '*.googet-repair-*') { throw 'old still open' }; throw 'should not run' }`, trustedSDDL),
 			want: `ERR:old still open|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;REN:C:\GooGet\repos\a.repo.googet-tmp-22->a.repo:F=True;RM:C:\GooGet\repos\a.repo.googet-repair-11:F=False|files=C:\GooGet\repos\a.repo,C:\GooGet\repos\a.repo.googet-repair-11|logs=`,
+		},
+		{
+			name: "RemoveProtectedOldFallbackNormalizesAndSucceedsAfterPromotion",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s') -fileAttrs 0x27 -removeFn { param($p, $f, $n) if ($n -eq 1) { throw 'write attributes denied' } }`, trustedSDDL),
+			want: `OK|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;REN:C:\GooGet\repos\a.repo.googet-tmp-22->a.repo:F=True;RM:C:\GooGet\repos\a.repo.googet-repair-11:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/reset;RM:C:\GooGet\repos\a.repo.googet-repair-11:F=True|files=C:\GooGet\repos\a.repo|logs=`,
+		},
+		{
+			name: "RemoveProtectedOldFallbackFailureAfterPromotionDoesNotRollback",
+			expr: fmt.Sprintf(`Invoke-MockedRepairRegularFile -problems @{ Owner = 'owner is BU'; Dacl = ''; Sddl = '' } -tmpSddls @('%s') -fileAttrs 0x27 -removeFn { param($p, $f, $n) throw 'old still open' }`, trustedSDDL),
+			want: `ERR:old still open|ops=REN:C:\GooGet\repos\a.repo->a.repo.googet-repair-11:F=True;CP:C:\GooGet\repos\a.repo.googet-repair-11->C:\GooGet\repos\a.repo.googet-tmp-22:F=True;REN:C:\GooGet\repos\a.repo.googet-tmp-22->a.repo:F=True;RM:C:\GooGet\repos\a.repo.googet-repair-11:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/reset;RM:C:\GooGet\repos\a.repo.googet-repair-11:F=True|files=C:\GooGet\repos\a.repo,C:\GooGet\repos\a.repo.googet-repair-11|logs=`,
+		},
+	}
+	checkEvalCasesWithSetup(t, []string{harness}, cases)
+}
+
+func TestInstallScriptRepairArtifactName(t *testing.T) {
+	cases := []evalCase{
+		{name: "TmpArtifact", expr: `Test-GooGetRepairArtifactName 'C:\GooGet\repos\a.repo.googet-tmp-22'`, want: "True"},
+		{name: "RepairArtifact", expr: `Test-GooGetRepairArtifactName 'C:\GooGet\repos\a.repo.googet-repair-11'`, want: "True"},
+		{name: "LiveFile", expr: `Test-GooGetRepairArtifactName 'C:\GooGet\repos\a.repo'`, want: "False"},
+		{name: "ArtifactNameInParentDirOnly", expr: `Test-GooGetRepairArtifactName 'C:\GooGet\dir.googet-tmp-1\a.repo'`, want: "False"},
+		{name: "TrailingExtensionAfterSuffix", expr: `Test-GooGetRepairArtifactName 'C:\GooGet\repos\a.repo.googet-tmp-1.bak'`, want: "False"},
+		{name: "NonNumericSuffix", expr: `Test-GooGetRepairArtifactName 'C:\GooGet\repos\a.repo.googet-repair-abc'`, want: "False"},
+		{name: "BareLeafThrows", expr: `Test-GooGetRepairArtifactName 'a.repo.googet-tmp-1'`, want: "ERROR: Cannot find the parent of a.repo.googet-tmp-1."},
+	}
+	checkEvalCases(t, cases)
+}
+
+func TestInstallScriptResetIsolatedFile(t *testing.T) {
+	const harness = `function Invoke-MockedResetIsolatedFile {
+  param(
+    [string]$path,
+    [switch]$withState
+  )
+  $script:ops = @()
+  function Get-ExistingItem {
+    param([string]$p)
+    $script:ops += "STAT:$p"
+    return @{ Name = (Split-GooGetPath $p).Leaf; Attributes = 0x20 }
+  }
+  function Get-GooGetLinkCount {
+    param([string]$p)
+    $script:ops += "LINKS:$p"
+    return 1
+  }
+  function Invoke-GooGetIcacls {
+    param([string]$p, [string[]]$arguments, [string]$target = $p)
+    $script:ops += "ICACLS:${p}:" + ($arguments -join ' ')
+  }
+  $state = if ($withState) { @{ Touched = $false } } else { $null }
+  try {
+    $emitted = @(if ($withState) { Reset-GooGetIsolatedFile $path $state } else { Reset-GooGetIsolatedFile $path })
+    $touched = if ($withState) { $state.Touched } else { 'none' }
+    "OK|out=$($emitted.Count)|touched=$touched|ops=" + ($script:ops -join ';')
+  } catch {
+    $touched = if ($withState) { $state.Touched } else { 'none' }
+    "ERR:$($_.Exception.Message)|touched=$touched|ops=" + ($script:ops -join ';')
+  }
+}`
+	cases := []evalCase{
+		{
+			name: "RefusesLiveReposPathWithoutTouchingFile",
+			expr: `Invoke-MockedResetIsolatedFile 'C:\GooGet\repos\a.repo' -withState`,
+			want: `ERR:Refusing to reset permissions on non-artifact path C:\GooGet\repos\a.repo.|touched=False|ops=`,
+		},
+		{
+			name: "RefusesLiveCachePathWithoutState",
+			expr: `Invoke-MockedResetIsolatedFile 'C:\GooGet\cache\pkg.goo'`,
+			want: `ERR:Refusing to reset permissions on non-artifact path C:\GooGet\cache\pkg.goo.|touched=none|ops=`,
+		},
+		{
+			name: "ArtifactWithoutStateEmitsNoPipelineOutput",
+			expr: `Invoke-MockedResetIsolatedFile 'C:\GooGet\repos\a.repo.googet-tmp-22'`,
+			want: `OK|out=0|touched=none|ops=STAT:C:\GooGet\repos\a.repo.googet-tmp-22;LINKS:C:\GooGet\repos\a.repo.googet-tmp-22;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/reset;STAT:C:\GooGet\repos\a.repo.googet-tmp-22;LINKS:C:\GooGet\repos\a.repo.googet-tmp-22`,
+		},
+		{
+			name: "ArtifactWithStateMarksTouchedAndEmitsNoPipelineOutput",
+			expr: `Invoke-MockedResetIsolatedFile 'C:\GooGet\repos\a.repo.googet-repair-11' -withState`,
+			want: `OK|out=0|touched=True|ops=STAT:C:\GooGet\repos\a.repo.googet-repair-11;LINKS:C:\GooGet\repos\a.repo.googet-repair-11;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/reset;STAT:C:\GooGet\repos\a.repo.googet-repair-11;LINKS:C:\GooGet\repos\a.repo.googet-repair-11`,
 		},
 	}
 	checkEvalCasesWithSetup(t, []string{harness}, cases)
@@ -2777,14 +2953,46 @@ func TestInstallScriptRepairRegularFile(t *testing.T) {
 
 func TestInstallScriptRemoveRegularFile(t *testing.T) {
 	const harness = `function Invoke-MockedRemoveRegularFile {
-  param($item)
+  param(
+    $item,
+    [string]$path = 'C:\GooGet\cache\pkg.goo',
+    [switch]$allowReset,
+    $removeFn = $null,
+    $icaclsFn = $null,
+    $getExistingFn = $null,
+    $linkCountFn = $null
+  )
   $script:ops = @()
+  $script:removeCalls = 0
+  $script:icaclsCalls = 0
+  $script:getExistingCalls = 0
+  $script:linkCalls = 0
+  function Get-ExistingItem {
+    param([string]$p)
+    $script:getExistingCalls++
+    if ($null -ne $getExistingFn) { return & $getExistingFn $p $script:getExistingCalls }
+    return $item
+  }
+  function Get-GooGetLinkCount {
+    param([string]$p)
+    $script:linkCalls++
+    if ($null -ne $linkCountFn) { return & $linkCountFn $p $script:linkCalls }
+    return 1
+  }
+  function Invoke-GooGetIcacls {
+    param([string]$p, [string[]]$arguments, [string]$target = $p)
+    $script:icaclsCalls++
+    $script:ops += "ICACLS:${p}:" + ($arguments -join ' ')
+    if ($null -ne $icaclsFn) { & $icaclsFn $p $arguments $script:icaclsCalls }
+  }
   function Remove-Item {
     param([string]$LiteralPath, [switch]$Force, $ErrorAction)
+    $script:removeCalls++
     $script:ops += "RM:${LiteralPath}:F=$Force"
+    if ($null -ne $removeFn) { & $removeFn $LiteralPath $Force $script:removeCalls }
   }
   try {
-    Remove-GooGetRegularFile 'C:\GooGet\cache\pkg.goo' $item
+    Remove-GooGetRegularFile $path $item -AllowReset:$allowReset
     'OK|ops=' + ($script:ops -join ';')
   } catch {
     'ERR:' + $_.Exception.Message + '|ops=' + ($script:ops -join ';')
@@ -2841,14 +3049,85 @@ func TestInstallScriptRemoveRegularFile(t *testing.T) {
 			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'pkg.goo'; Attributes = 0x420 }`,
 			want: `ERR:Refusing to use C:\GooGet\cache\pkg.goo because it is not a regular file (attributes: 1056).|ops=`,
 		},
+		{
+			name: "ProtectedRepairArtifactFallbackNormalizesAndRetries",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'a.repo.googet-repair-11'; Attributes = 0x21 } -path 'C:\GooGet\repos\a.repo.googet-repair-11' -allowReset -removeFn { param($p, $f, $n) if ($n -eq 1) { throw 'write attributes denied' } }`,
+			want: `OK|ops=RM:C:\GooGet\repos\a.repo.googet-repair-11:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/reset;RM:C:\GooGet\repos\a.repo.googet-repair-11:F=True`,
+		},
+		{
+			name: "ProtectedTmpArtifactFallbackNormalizesAndRetries",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'a.repo.googet-tmp-22'; Attributes = 0x22 } -path 'C:\GooGet\repos\a.repo.googet-tmp-22' -allowReset -removeFn { param($p, $f, $n) if ($n -eq 1) { throw 'write attributes denied' } }`,
+			want: `OK|ops=RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-tmp-22:/reset;RM:C:\GooGet\repos\a.repo.googet-tmp-22:F=True`,
+		},
+		{
+			name: "ProtectedSystemArtifactFallbackNormalizesAndRetries",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'a.repo.googet-repair-11'; Attributes = 0x4 } -path 'C:\GooGet\repos\a.repo.googet-repair-11' -allowReset -removeFn { param($p, $f, $n) if ($n -eq 1) { throw 'write attributes denied' } }`,
+			want: `OK|ops=RM:C:\GooGet\repos\a.repo.googet-repair-11:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/reset;RM:C:\GooGet\repos\a.repo.googet-repair-11:F=True`,
+		},
+		{
+			name: "ProtectedArtifactFallbackRetryFailureRethrows",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'a.repo.googet-repair-11'; Attributes = 0x27 } -path 'C:\GooGet\repos\a.repo.googet-repair-11' -allowReset -removeFn { param($p, $f, $n) if ($n -eq 1) { throw 'first delete error' }; throw 'retry delete error' }`,
+			want: `ERR:retry delete error|ops=RM:C:\GooGet\repos\a.repo.googet-repair-11:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/reset;RM:C:\GooGet\repos\a.repo.googet-repair-11:F=True`,
+		},
+		{
+			name: "ProtectedArtifactFallbackSetOwnerFailureRethrowsWithoutRetry",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'a.repo.googet-repair-11'; Attributes = 0x21 } -path 'C:\GooGet\repos\a.repo.googet-repair-11' -allowReset -removeFn { param($p, $f, $n) throw 'write attributes denied' } -icaclsFn { param($p, $a, $n) throw 'setowner exit 5' }`,
+			want: `ERR:setowner exit 5|ops=RM:C:\GooGet\repos\a.repo.googet-repair-11:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/setowner *S-1-5-32-544`,
+		},
+		{
+			name: "ProtectedArtifactFallbackResetFailureRethrowsWithoutRetry",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'a.repo.googet-repair-11'; Attributes = 0x21 } -path 'C:\GooGet\repos\a.repo.googet-repair-11' -allowReset -removeFn { param($p, $f, $n) throw 'write attributes denied' } -icaclsFn { param($p, $a, $n) if ($a[0] -ceq '/reset') { throw 'reset exit 5' } }`,
+			want: `ERR:reset exit 5|ops=RM:C:\GooGet\repos\a.repo.googet-repair-11:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/reset`,
+		},
+		{
+			name: "ProtectedArtifactFallbackPreIcaclsReparsePointRefusedWithoutIcacls",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'a.repo.googet-repair-11'; Attributes = 0x21 } -path 'C:\GooGet\repos\a.repo.googet-repair-11' -allowReset -removeFn { param($p, $f, $n) throw 'write attributes denied' } -getExistingFn { param($p, $n) return @{ Name = 'a.repo.googet-repair-11'; Attributes = 0x420 } }`,
+			want: `ERR:Refusing to use C:\GooGet\repos\a.repo.googet-repair-11 because it is not a regular file (attributes: 1056).|ops=RM:C:\GooGet\repos\a.repo.googet-repair-11:F=True`,
+		},
+		{
+			name: "ProtectedArtifactFallbackPreIcaclsMultiLinkRefusedWithoutIcacls",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'a.repo.googet-repair-11'; Attributes = 0x21 } -path 'C:\GooGet\repos\a.repo.googet-repair-11' -allowReset -removeFn { param($p, $f, $n) throw 'write attributes denied' } -linkCountFn { param($p, $n) return 2 }`,
+			want: `ERR:Refusing to use C:\GooGet\repos\a.repo.googet-repair-11 because it has 2 hard links. Remove it and run install.ps1 again.|ops=RM:C:\GooGet\repos\a.repo.googet-repair-11:F=True`,
+		},
+		{
+			name: "ProtectedArtifactFallbackPostIcaclsReparsePointRefusedWithoutRetry",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'a.repo.googet-repair-11'; Attributes = 0x21 } -path 'C:\GooGet\repos\a.repo.googet-repair-11' -allowReset -removeFn { param($p, $f, $n) throw 'write attributes denied' } -getExistingFn { param($p, $n) if ($n -eq 1) { return @{ Name = 'a.repo.googet-repair-11'; Attributes = 0x21 } }; return @{ Name = 'a.repo.googet-repair-11'; Attributes = 0x420 } }`,
+			want: `ERR:Refusing to use C:\GooGet\repos\a.repo.googet-repair-11 because it is not a regular file (attributes: 1056).|ops=RM:C:\GooGet\repos\a.repo.googet-repair-11:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/reset`,
+		},
+		{
+			name: "ProtectedArtifactFallbackPostIcaclsMultiLinkRefusedWithoutRetry",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'a.repo.googet-repair-11'; Attributes = 0x21 } -path 'C:\GooGet\repos\a.repo.googet-repair-11' -allowReset -removeFn { param($p, $f, $n) throw 'write attributes denied' } -linkCountFn { param($p, $n) if ($n -eq 1) { return 1 }; return 2 }`,
+			want: `ERR:Refusing to use C:\GooGet\repos\a.repo.googet-repair-11 because it has 2 hard links. Remove it and run install.ps1 again.|ops=RM:C:\GooGet\repos\a.repo.googet-repair-11:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-repair-11:/reset`,
+		},
+		{
+			name: "NonProtectedArtifactFailureRethrowsWithoutIcaclsOrRetry",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'a.repo.googet-repair-11'; Attributes = 0x20 } -path 'C:\GooGet\repos\a.repo.googet-repair-11' -allowReset -removeFn { param($p, $f, $n) throw 'sharing violation' }`,
+			want: `ERR:sharing violation|ops=RM:C:\GooGet\repos\a.repo.googet-repair-11:F=False`,
+		},
+		{
+			name: "ProtectedLiveCacheFileFailureFailsClosedWithoutIcacls",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'pkg.goo'; Attributes = 0x23 } -path 'C:\GooGet\cache\pkg.goo' -removeFn { param($p, $f, $n) throw 'write attributes denied' }`,
+			want: `ERR:write attributes denied|ops=RM:C:\GooGet\cache\pkg.goo:F=True`,
+		},
+		{
+			name: "ProtectedLiveCacheFileWithAllowResetStillRefusesNonArtifactName",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'pkg.goo'; Attributes = 0x23 } -path 'C:\GooGet\cache\pkg.goo' -allowReset -removeFn { param($p, $f, $n) throw 'write attributes denied' }`,
+			want: `ERR:write attributes denied|ops=RM:C:\GooGet\cache\pkg.goo:F=True`,
+		},
+		{
+			name: "ProtectedArtifactNameWithoutAllowResetFailsClosedWithoutIcacls",
+			expr: `Invoke-MockedRemoveRegularFile @{ Name = 'pkg.goo.googet-repair-11'; Attributes = 0x23 } -path 'C:\GooGet\cache\pkg.goo.googet-repair-11' -removeFn { param($p, $f, $n) throw 'sharing violation' }`,
+			want: `ERR:sharing violation|ops=RM:C:\GooGet\cache\pkg.goo.googet-repair-11:F=True`,
+		},
 	}
 	checkEvalCasesWithSetup(t, []string{harness}, cases)
 }
 
 func TestInstallScriptEntryCheckPolicy(t *testing.T) {
 	const harness = `function Invoke-MockedEntryCheck {
-  param($repair, $tree, $sddls, $existingItems, $linkCounts = @{})
+  param($repair, $tree, $sddls, $existingItems, $linkCounts = @{}, $removeFn = $null)
   $script:ops = @()
+  $script:removeCalls = 0
   function Write-Host { param($Object) }
   function Get-ChildItem {
     param([string]$LiteralPath, [switch]$Force)
@@ -2883,7 +3162,9 @@ func TestInstallScriptEntryCheckPolicy(t *testing.T) {
   }
   function Remove-Item {
     param([string]$LiteralPath, [switch]$Force, $ErrorAction)
+    $script:removeCalls++
     $script:ops += "REMOVE:${LiteralPath}:F=$Force"
+    if ($null -ne $removeFn) { & $removeFn $LiteralPath $Force $script:removeCalls }
   }
   try {
     $changed = Invoke-GooGetEntryCheck 'C:\GooGet' $repair
@@ -3043,6 +3324,34 @@ func TestInstallScriptEntryCheckPolicy(t *testing.T) {
   'C:\GooGet' = @(@{ Name = 'a.repo.googet-repair-123'; Attributes = 0x20 })
 } @{ 'C:\GooGet\a.repo.googet-repair-123' = '%s' } @{ 'C:\GooGet\a.repo' = @{ Name = 'a.repo'; Attributes = 0x20 } }`, trustedFile),
 			want: `ERR:Refusing to use C:\GooGet\a.repo.googet-repair-123 because a moved-aside repair file remains after repair.|ops=`,
+		},
+		{
+			name: "ProtectedCacheFileNamedLikeRepairArtifactFailsClosedWithoutIcacls",
+			expr: fmt.Sprintf(`Invoke-MockedEntryCheck $true @{
+  'C:\GooGet' = @(@{ Name = 'cache'; Attributes = 0x10 })
+  'C:\GooGet\cache' = @(@{ Name = 'pkg.goo.googet-repair-123'; Attributes = 0x23 })
+} @{
+  'C:\GooGet\cache' = '%s'
+  'C:\GooGet\cache\pkg.goo.googet-repair-123' = '%s'
+} @{
+  'C:\GooGet\cache\pkg.goo.googet-repair-123' = @{ Name = 'pkg.goo.googet-repair-123'; Attributes = 0x23 }
+} @{} { param($p, $f, $n) throw 'sharing violation' }`, trustedDir, untrustedFile),
+			want: `ERR:sharing violation|ops=REMOVE:C:\GooGet\cache\pkg.goo.googet-repair-123:F=True`,
+		},
+		{
+			name: "ProtectedLeftoverArtifactInReposUsesResetFallback",
+			expr: fmt.Sprintf(`Invoke-MockedEntryCheck $true @{
+  'C:\GooGet' = @(@{ Name = 'repos'; Attributes = 0x10 })
+  'C:\GooGet\repos' = @(@{ Name = 'a.repo'; Attributes = 0x20 }, @{ Name = 'a.repo.googet-repair-123'; Attributes = 0x23 })
+} @{
+  'C:\GooGet\repos' = '%s'
+  'C:\GooGet\repos\a.repo' = '%s'
+  'C:\GooGet\repos\a.repo.googet-repair-123' = '%s'
+} @{
+  'C:\GooGet\repos\a.repo' = @{ Name = 'a.repo'; Attributes = 0x20 }
+  'C:\GooGet\repos\a.repo.googet-repair-123' = @{ Name = 'a.repo.googet-repair-123'; Attributes = 0x23 }
+} @{} { param($p, $f, $n) if ($n -eq 1) { throw 'write attributes denied' } }`, trustedDir, trustedFile, untrustedFile),
+			want: `OK:changed=True|ops=REMOVE:C:\GooGet\repos\a.repo.googet-repair-123:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-123:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-repair-123:/reset;REMOVE:C:\GooGet\repos\a.repo.googet-repair-123:F=True`,
 		},
 		{
 			name: "TrustedEntriesNoChanges",

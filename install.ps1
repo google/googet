@@ -2,7 +2,9 @@
 # machine GooGetRoot and Path environment variables.
 #
 # Every ancestor directory of the root is checked to be a regular, non-reparse
-# directory before creating or modifying the root. The root is trusted if its
+# directory before creating or modifying the root, as system.PrepareRoot does.
+# These are point-in-time path checks: they don't check who owns or can write
+# an ancestor. The root is trusted if its
 # owner is Administrators, SYSTEM or TrustedInstaller and its DACL is
 # protected, holds the entries in $rootAccess (canonicalRootACEs in
 # install_script_test.go) and gives no one else more than read access; see
@@ -12,7 +14,10 @@
 # repos and cache directories are then checked and repaired too (replacing
 # untrusted regular files in the root and repos by copy, removing untrusted
 # regular files in cache, and repairing directories and active self-upgrade
-# backups in place); see Invoke-GooGetEntryCheck. Only well-known SIDs are used
+# backups in place); see Invoke-GooGetEntryCheck. A replace that fails before
+# its copy is promoted puts the original back, unless this run already changed
+# the original's owner or DACL. Directories are repaired in place, so an open
+# handle to a directory keeps the access it had. Only well-known SIDs are used
 # because account names are localized.
 #
 # The script must run under PowerShell Constrained Language Mode, so it uses
@@ -231,7 +236,7 @@ function Assert-RegularDirectory([string]$path) {
   }
 }
 
-# Throws if the existing directory item $item at $path is not a regular,
+# Throws if the directory listing item $item for $path is not a regular,
 # non-reparse file.
 function Assert-RegularFileItem([string]$path, $item) {
   $attrs = [int]$item.Attributes
@@ -1008,21 +1013,88 @@ function Repair-GooGetStagedFile([string]$path) {
   }
 }
 
-# Deletes regular file $path (whose directory item is $item), verifying via
-# $item that $path is a regular, non-reparse file. Callers deleting untrusted
-# files must first verify single-link status. Omits -Force when none of
-# ReadOnly, Hidden or System are set because Remove-Item -Force writes file
+# Reports whether $path (a path with a parent, as accepted by Split-GooGetPath)
+# has a repair-artifact leaf name (*.googet-tmp-N or *.googet-repair-N).
+function Test-GooGetRepairArtifactName([string]$path) {
+  $leaf = (Split-GooGetPath $path).Leaf
+  return ($leaf -match $repairTmpPattern) -or ($leaf -match $repairOldPattern)
+}
+
+# Takes ownership of the file $path and resets its DACL to the inherited
+# entries. Refuses paths that do not have a repair artifact name
+# (*.googet-repair-N or *.googet-tmp-N). $path is checked to be a regular
+# single-link file before and after, because a DACL is shared by every hard
+# link of a file. If $state is provided, $state.Touched is set once the owner
+# has changed, so callers know the file may now look trusted.
+function Reset-GooGetIsolatedFile([string]$path, $state = $null) {
+  if (-not (Test-GooGetRepairArtifactName $path)) {
+    throw "Refusing to reset permissions on non-artifact path $path."
+  }
+  $null = Assert-RegularSingleLinkFile $path
+  Invoke-GooGetIcacls $path @('/setowner', "*$administratorsSid")
+  if ($null -ne $state) {
+    $state.Touched = $true
+  }
+  Invoke-GooGetIcacls $path @('/reset')
+  $null = Assert-RegularSingleLinkFile $path
+}
+
+# Deletes regular file $path (whose directory listing item is $item), verifying
+# via $item that $path is a regular, non-reparse file. Callers deleting
+# untrusted files must first verify single-link status. Omits -Force when none
+# of ReadOnly, Hidden or System are set because Remove-Item -Force writes file
 # attributes before deleting, which fails when Administrators lacks
 # FILE_WRITE_ATTRIBUTES even though parent FILE_DELETE_CHILD allows deletion.
-function Remove-GooGetRegularFile([string]$path, $item) {
+# When those attributes are set, -AllowReset is passed and $path is at a repair
+# artifact name, a failed delete is retried once after Reset-GooGetIsolatedFile
+# gives Administrators that access. A protected live file (for example in
+# cache) whose delete fails is not reset, so the run fails without making it
+# look trusted. Other failures are rethrown unchanged.
+function Remove-GooGetRegularFile([string]$path, $item, [switch]$AllowReset) {
   if ($null -eq $item) {
     throw "Refusing to remove $path because its directory item is missing."
   }
   Assert-RegularFileItem $path $item
   if (([int]$item.Attributes -band $protectedFileAttributes) -eq 0) {
     Remove-Item -LiteralPath $path -ErrorAction Stop
-  } else {
+    return
+  }
+  try {
     Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+  } catch {
+    if ((-not $AllowReset) -or (-not (Test-GooGetRepairArtifactName $path))) {
+      throw
+    }
+    Reset-GooGetIsolatedFile $path
+    Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+  }
+}
+
+# Renames the moved-aside original $old back to $name, the leaf of $path, after
+# a replace that did not promote its copy, so a failed repair leaves the file
+# where it was and the next run retries it. It does nothing if $path
+# reappeared or $old is gone. It never restores a file whose owner this run
+# changed ($touched): that file would look trusted while a handle opened before
+# the repair could still write to it, so it is left at $old, which the next run
+# refuses as an orphan. Failures are reported, not thrown, so the error that
+# stopped the repair is the one reported.
+function Restore-GooGetMovedAsideFile([string]$old, [string]$path, [string]$name, $touched) {
+  try {
+    if ($null -ne (Get-ExistingItem $path)) {
+      return
+    }
+    $oldItem = Get-ExistingItem $old
+    if ($null -eq $oldItem) {
+      return
+    }
+    if ($touched) {
+      Write-Host "Left $old in place because its permissions were reset during the failed repair. Close any program that has it open, rename it back to $path and run install.ps1 again."
+      return
+    }
+    Assert-RegularFileItem $old $oldItem
+    Rename-Item -LiteralPath $old -NewName $name -Force -ErrorAction Stop
+  } catch {
+    Write-Host "Could not restore $old to ${path}: $($_.Exception.Message) Rename it back to $path and run install.ps1 again."
   }
 }
 
@@ -1030,7 +1102,12 @@ function Remove-GooGetRegularFile([string]$path, $item) {
 # copying its bytes into a fresh file, verifying the new file's owner and DACL
 # before promotion, promoting it to $path, and deleting the moved-aside
 # original. Pre-existing writable handles move with the renamed original or
-# block Rename-Item, so no untrusted handle remains on $path.
+# block Rename-Item, so no untrusted handle remains on $path. If the copy
+# fails, the moved-aside original is reset with Reset-GooGetIsolatedFile and
+# copied once more. Any failure after the original is moved aside and before
+# the copy is promoted removes the copy and restores the original with
+# Restore-GooGetMovedAsideFile; a failure after promotion leaves the
+# moved-aside original for the next run to remove.
 function Repair-GooGetRegularFile([string]$path, $problems, $fileInherited) {
   $split = Split-GooGetPath $path
   $directory = $split.Parent
@@ -1041,11 +1118,19 @@ function Repair-GooGetRegularFile([string]$path, $problems, $fileInherited) {
   $old = New-GooGetUniqueSiblingPath $directory "$name$repairOldSuffix"
   $oldLeaf = (Split-GooGetPath $old).Leaf
   Rename-Item -LiteralPath $path -NewName $oldLeaf -Force -ErrorAction Stop
-  $null = Assert-RegularSingleLinkFile $old
-  $tmp = New-GooGetUniqueSiblingPath $directory "$name$repairTmpSuffix"
+  $tmp = $null
   $promoted = $false
+  $oldReset = @{ Touched = $false }
   try {
-    Copy-Item -LiteralPath $old -Destination $tmp -Force -ErrorAction Stop
+    $null = Assert-RegularSingleLinkFile $old
+    $tmp = New-GooGetUniqueSiblingPath $directory "$name$repairTmpSuffix"
+    try {
+      Copy-Item -LiteralPath $old -Destination $tmp -Force -ErrorAction Stop
+    } catch {
+      Write-Host "Could not copy ${old}: $($_.Exception.Message) Resetting its permissions and copying it again."
+      Reset-GooGetIsolatedFile $old $oldReset
+      Copy-Item -LiteralPath $old -Destination $tmp -Force -ErrorAction Stop
+    }
     Repair-GooGetStagedFile $tmp
     if ($null -ne (Get-ExistingItem $path)) {
       throw "Refusing to replace $path because an entry reappeared during repair."
@@ -1054,17 +1139,20 @@ function Repair-GooGetRegularFile([string]$path, $problems, $fileInherited) {
     $promoted = $true
     # Refresh $old's item so attribute changes during copy/staging still select -Force.
     $oldItem = Get-ExistingItem $old
-    Remove-GooGetRegularFile $old $oldItem
+    Remove-GooGetRegularFile $old $oldItem -AllowReset
   } finally {
     if (-not $promoted) {
-      try {
-        $tmpItem = Get-ExistingItem $tmp
-        if ($null -ne $tmpItem) {
-          Remove-GooGetRegularFile $tmp $tmpItem
+      if ($null -ne $tmp) {
+        try {
+          $tmpItem = Get-ExistingItem $tmp
+          if ($null -ne $tmpItem) {
+            Remove-GooGetRegularFile $tmp $tmpItem -AllowReset
+          }
+        } catch {
+          Write-Host "Could not remove temporary file ${tmp}: $($_.Exception.Message)"
         }
-      } catch {
-        Write-Host "Could not remove temporary file ${tmp}: $($_.Exception.Message)"
       }
+      Restore-GooGetMovedAsideFile $old $path $name $oldReset.Touched
     }
   }
 }
@@ -1083,7 +1171,7 @@ function Invoke-GooGetRepairArtifactCheck([string]$directory, $item, $repair) {
       throw "Refusing to use $path because a temporary repair file remains after repair."
     }
     Write-Host "Removing leftover repair file $path."
-    Remove-GooGetRegularFile $path $item
+    Remove-GooGetRegularFile $path $item -AllowReset
     return $true
   }
   if (-not ($name -match $repairOldPattern)) {
@@ -1102,7 +1190,7 @@ function Invoke-GooGetRepairArtifactCheck([string]$directory, $item, $repair) {
     throw "Refusing to continue because orphaned repair file $path exists without $livePath. Inspect or restore it and run install.ps1 again."
   }
   Write-Host "Removing leftover repair file $path."
-  Remove-GooGetRegularFile $path $item
+  Remove-GooGetRegularFile $path $item -AllowReset
   return $true
 }
 
