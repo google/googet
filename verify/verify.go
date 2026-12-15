@@ -171,10 +171,9 @@ func (t *readErrTracker) Read(p []byte) (int, error) {
 // package is streamed once through SHA-256 while only the verify entry is
 // copied to a temporary staging file, which is placed at the destination only
 // after the full-file checksum matches, so the extracted bytes are the exact
-// bytes checked. It returns an error wrapping
-// errLocalPackageMissing or errChecksumMismatch when a caller should redownload
-// the package. The handle is closed before returning so Windows never keeps
-// ps.LocalPath locked.
+// bytes checked. It returns an error wrapping errLocalPackageMissing or
+// errChecksumMismatch when a caller should redownload the package. The handle
+// is closed before returning so Windows never keeps ps.LocalPath locked.
 func extractVerifiedCommand(ps client.PackageState, dir string) error {
 	path, err := verifyTargetPath(dir, ps.PackageSpec.Verify.Path)
 	if err != nil {

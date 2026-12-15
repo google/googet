@@ -812,6 +812,9 @@ func TestExtractVerifiedCommandMissingEntryNoRetry(t *testing.T) {
 	if err == nil || errors.Is(err, errChecksumMismatch) || errors.Is(err, errLocalPackageMissing) {
 		t.Fatalf("extractVerifiedCommand(missing entry) = %v, want a non-retry extraction error", err)
 	}
+	if want := `verify command "missing.sh" not found in package`; !strings.Contains(err.Error(), want) {
+		t.Errorf("extractVerifiedCommand(missing entry) = %v, want error containing %q", err, want)
+	}
 	if _, statErr := os.Lstat(filepath.Join(dir, "missing.sh")); !os.IsNotExist(statErr) {
 		t.Errorf("extractVerifiedCommand(missing entry) created missing.sh (Lstat err = %v), want NotExist", statErr)
 	}
