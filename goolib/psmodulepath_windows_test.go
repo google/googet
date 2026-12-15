@@ -19,7 +19,11 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/windows/registry"
@@ -77,6 +81,62 @@ func TestPowerShellCommandInheritsEnv(t *testing.T) {
 				t.Errorf("PowerShellCommand(%q) Env = %q, want nil", args, cmd.Env)
 			}
 		})
+	}
+}
+
+func TestExecStripsLeakedPSModulePath(t *testing.T) {
+	if _, err := exec.LookPath("powershell"); err != nil {
+		t.Skipf("powershell not available: %v", err)
+	}
+	rawMachine, err := readRegistryModulePath(registry.LOCAL_MACHINE, machineEnvKey)
+	if err != nil {
+		t.Skipf("machine %s unavailable: %v", modulePathVar, err)
+	}
+	machine := normalizePSModulePath(rawMachine)
+	if machine == "" {
+		t.Skipf("machine %s is empty", modulePathVar)
+	}
+
+	dir := t.TempDir()
+	if strings.ContainsAny(dir, " '&();$`") {
+		// Exec passes the script path to powershell -Command unquoted.
+		t.Skipf("temp dir %q contains PowerShell metacharacters", dir)
+	}
+	leakedDir := filepath.Join(dir, "pwsh7", "Modules")
+	if err := os.MkdirAll(leakedDir, 0700); err != nil {
+		t.Fatalf("os.MkdirAll(%q) failed: %v", leakedDir, err)
+	}
+	script := filepath.Join(dir, "print_psmodulepath.ps1")
+	if err := os.WriteFile(script, []byte("Write-Output $env:PSModulePath\n"), 0600); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", script, err)
+	}
+	// Run writes stdout and stderr to the writer from separate goroutines, so
+	// the shared writer must be safe for concurrent use. Capture stdout
+	// separately so any stderr output cannot merge into a PSModulePath entry.
+	var out syncBuffer
+	var execErr error
+	t.Setenv(modulePathVar, leakedDir+";"+machine)
+	stdout, stderr := captureStdio(t, func() {
+		execErr = Exec(script, nil, nil, &out)
+	})
+	if execErr != nil {
+		t.Fatalf("Exec(%q) failed: %v (stderr: %q)", script, execErr, stderr)
+	}
+
+	got := strings.TrimSpace(stdout)
+	entries := strings.Split(got, ";")
+	hasEntry := func(want string) bool {
+		return slices.ContainsFunc(entries, func(s string) bool {
+			return strings.EqualFold(strings.TrimSpace(s), want)
+		})
+	}
+	if hasEntry(leakedDir) {
+		t.Errorf("Exec(%q) PSModulePath = %q, want leaked entry %q removed", script, got, leakedDir)
+	}
+	for _, want := range strings.Split(machine, ";") {
+		if !hasEntry(want) {
+			t.Errorf("Exec(%q) PSModulePath = %q, want machine entry %q preserved", script, got, want)
+		}
 	}
 }
 

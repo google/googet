@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"regexp"
 
+	"github.com/google/logger"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -43,11 +44,15 @@ func PowerShellCommand(args ...string) *exec.Cmd {
 	cmd := exec.Command("powershell", args...)
 	machine, err := readModulePath(registry.LOCAL_MACHINE, machineEnvKey)
 	if err != nil {
+		logger.Warningf("Failed to read machine %s from registry; inheriting process environment: %v", modulePathVar, err)
 		return cmd
 	}
-	if env := sanitizePowerShellEnv(os.Environ(), machine); env != nil {
-		cmd.Env = env
+	env := sanitizePowerShellEnv(os.Environ(), machine)
+	if env == nil {
+		logger.Warningf("Machine %s in registry is empty; inheriting process environment", modulePathVar)
+		return cmd
 	}
+	cmd.Env = env
 	return cmd
 }
 
