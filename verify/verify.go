@@ -17,6 +17,8 @@ package verify
 import (
 	"archive/tar"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -32,10 +34,11 @@ import (
 )
 
 var (
-	errCommandNotRegular  = errors.New("verify command is not a regular file")
-	errMissingDownloadURL = errors.New("DownloadURL not saved")
-	errMissingChecksum    = errors.New("checksum not saved")
-	errPackageChanged     = errors.New("package changed after it was verified")
+	errCommandNotRegular   = errors.New("verify command is not a regular file")
+	errMissingDownloadURL  = errors.New("DownloadURL not saved")
+	errMissingChecksum     = errors.New("checksum not saved")
+	errLocalPackageMissing = errors.New("local package not found")
+	errChecksumMismatch    = errors.New("package checksum mismatch")
 )
 
 // Files compares the checksum of all files that got installed from the package,
@@ -89,12 +92,8 @@ func Command(ctx context.Context, ps client.PackageState, downloader *client.Dow
 	logger.Infof("Running verification command for %s", pkg)
 	fmt.Printf("Running verification command for %s...\n", pkg)
 
-	if err := ensureVerifiedPackage(ctx, ps, pkg, downloader); err != nil {
-		return false, err
-	}
-
 	dir := download.ExtractDir(ps.LocalPath)
-	if err := extractVerifiedCommand(ps, dir); err != nil {
+	if err := ensureAndExtractVerify(ctx, ps, pkg, dir, downloader); err != nil {
 		return false, err
 	}
 
@@ -122,15 +121,18 @@ func Command(ctx context.Context, ps client.PackageState, downloader *client.Dow
 	return true, nil
 }
 
-// ensureVerifiedPackage verifies the cached package at ps.LocalPath or
-// redownloads it with checksum verification via download.Package.
-func ensureVerifiedPackage(ctx context.Context, ps client.PackageState, pkg string, downloader *client.Downloader) error {
-	cached, err := cachedPackageMatches(ps, pkg)
-	if err != nil {
+// ensureAndExtractVerify extracts ps.PackageSpec.Verify.Path from ps.LocalPath
+// into dir. If ps.LocalPath is missing or fails checksum verification, it
+// redownloads the package via download.Package and tries once more.
+func ensureAndExtractVerify(ctx context.Context, ps client.PackageState, pkg, dir string, downloader *client.Downloader) error {
+	err := extractVerifiedCommand(ps, dir)
+	switch {
+	case errors.Is(err, errLocalPackageMissing):
+		logger.Infof("Local package does not exist for %s, pulling from repo...", pkg)
+	case errors.Is(err, errChecksumMismatch):
+		logger.Info("Local package checksum does not match, pulling from repo...")
+	default:
 		return err
-	}
-	if cached {
-		return nil
 	}
 	if ps.DownloadURL == "" {
 		return fmt.Errorf("can not pull package %s from repo: %w", pkg, errMissingDownloadURL)
@@ -144,62 +146,101 @@ func ensureVerifiedPackage(ctx context.Context, ps client.PackageState, pkg stri
 	if err := download.Package(ctx, ps.DownloadURL, ps.LocalPath, ps.Checksum, downloader); err != nil {
 		return fmt.Errorf("redownloading package: %w", err)
 	}
-	return nil
+	return extractVerifiedCommand(ps, dir)
 }
 
-// cachedPackageMatches reports whether ps.LocalPath exists on disk and matches
-// ps.Checksum (or has no saved checksum from a local install). The file handle
-// is closed before returning so Windows never keeps ps.LocalPath locked.
-func cachedPackageMatches(ps client.PackageState, pkg string) (bool, error) {
-	f, err := oswrap.Open(ps.LocalPath)
-	if os.IsNotExist(err) {
-		logger.Infof("Local package does not exist for %s, pulling from repo...", pkg)
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	// Force redownload if checksum does not match. If checksum is empty, this
-	// was a local install so ignore.
-	if ps.Checksum != "" && goolib.Checksum(f) != ps.Checksum {
-		logger.Info("Local package checksum does not match, pulling from repo...")
-		return false, nil
-	}
-	return true, nil
+// readErrTracker records the first non-EOF read error returned by r so callers
+// reading through decoders can distinguish I/O failures from data corruption.
+type readErrTracker struct {
+	r   io.Reader
+	err error
 }
 
-// extractVerifiedCommand extracts ps.PackageSpec.Verify.Path from the package
-// at ps.LocalPath into dir. ensureVerifiedPackage only decides whether to
-// redownload; this function checks ps.Checksum, if set, again and extracts from
-// the same open handle, so the bytes it extracts are the bytes it checked. Do
-// not drop the second check. The handle is closed before returning so Windows
-// never keeps ps.LocalPath locked while the command runs.
+func (t *readErrTracker) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if err != nil && err != io.EOF && t.err == nil {
+		t.err = err
+	}
+	return n, err
+}
+
+// extractVerifiedCommand opens ps.LocalPath once and extracts
+// ps.PackageSpec.Verify.Path into dir. When ps.Checksum is set, the file is
+// read in a single pass through a SHA-256 hash into a temporary staging file
+// and placed at the destination only after the full file checksum matches, so
+// the extracted bytes are the exact bytes checked. It returns an error wrapping
+// errLocalPackageMissing or errChecksumMismatch when a caller should redownload
+// the package. The handle is closed before returning so Windows never keeps
+// ps.LocalPath locked.
 func extractVerifiedCommand(ps client.PackageState, dir string) error {
+	path, err := verifyTargetPath(dir, ps.PackageSpec.Verify.Path)
+	if err != nil {
+		return err
+	}
 	f, err := oswrap.Open(ps.LocalPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: %w", errLocalPackageMissing, err)
+	}
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	if ps.Checksum != "" {
-		if got := goolib.Checksum(f); got != ps.Checksum {
-			return fmt.Errorf("%w: %s has checksum %s, want %s", errPackageChanged, ps.LocalPath, got, ps.Checksum)
-		}
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return err
-		}
+	if ps.Checksum == "" {
+		return withVerifyEntry(f, ps.PackageSpec.Verify.Path, func(mode os.FileMode, body io.Reader) error {
+			return download.ExtractRegularFile(path, mode, body)
+		})
 	}
-	return extractVerify(f, ps.PackageSpec.Verify.Path, dir)
+	// oswrap has no CreateTemp; os handles long absolute Windows paths itself.
+	tmp, err := os.CreateTemp("", "googet-verify-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		tmp.Close()
+		os.Remove(tmpName)
+	}()
+	h := sha256.New()
+	tracked := &readErrTracker{r: f}
+	var mode os.FileMode
+	extractErr := withVerifyEntry(io.TeeReader(tracked, h), ps.PackageSpec.Verify.Path, func(m os.FileMode, body io.Reader) error {
+		mode = m
+		_, err := io.Copy(tmp, body)
+		return err
+	})
+	// Surface underlying read errors before draining, and finish hashing before
+	// checking extractErr so a corrupt or truncated cache triggers a redownload
+	// instead of failing permanently with a decode error.
+	if tracked.err != nil {
+		return tracked.err
+	}
+	if _, err := io.Copy(h, tracked); err != nil {
+		return err
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != ps.Checksum {
+		return fmt.Errorf("%w: %s has checksum %s, want %s", errChecksumMismatch, ps.LocalPath, got, ps.Checksum)
+	}
+	if extractErr != nil {
+		return extractErr
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	return download.ExtractRegularFile(path, mode, tmp)
 }
 
-func extractVerify(r io.Reader, verify, dir string) error {
+func verifyTargetPath(dir, verify string) (string, error) {
 	path, err := goolib.JoinWithin(dir, verify)
 	if err != nil {
-		return fmt.Errorf("invalid verify command: %v", err)
+		return "", fmt.Errorf("invalid verify command: %v", err)
 	}
 	if path == filepath.Clean(dir) {
-		return fmt.Errorf("invalid verify command %q: %w", verify, download.ErrNonRegularFile)
+		return "", fmt.Errorf("invalid verify command %q: %w", verify, download.ErrNonRegularFile)
 	}
+	return path, nil
+}
+
+func withVerifyEntry(r io.Reader, verify string, fn func(os.FileMode, io.Reader) error) error {
 	zr, err := goolib.NewPackageReader(r)
 	if err != nil {
 		return err
@@ -224,8 +265,18 @@ func extractVerify(r io.Reader, verify, dir string) error {
 		if header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeRegA {
 			return fmt.Errorf("%w: %q (type %q)", errCommandNotRegular, verify, header.Typeflag)
 		}
-		return download.ExtractRegularFile(path, header.FileInfo().Mode(), tr)
+		return fn(header.FileInfo().Mode(), tr)
 	}
+}
+
+func extractVerify(r io.Reader, verify, dir string) error {
+	path, err := verifyTargetPath(dir, verify)
+	if err != nil {
+		return err
+	}
+	return withVerifyEntry(r, verify, func(mode os.FileMode, body io.Reader) error {
+		return download.ExtractRegularFile(path, mode, body)
+	})
 }
 
 // retryFromFullPackage reports whether a verify command that failed with err
