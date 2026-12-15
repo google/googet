@@ -686,100 +686,134 @@ func TestExtractVerifiedCommandInvalidPathFailsBeforeOpen(t *testing.T) {
 	}
 }
 
-// TestExtractVerifiedCommandChecksum checks that the verify command is
-// extracted only when the package it is read from matches ps.Checksum,
-// including when incompressible archive entries follow the verify command,
-// when trailing bytes are corrupted, when a corrupt archive mismatches its
-// checksum, and when a valid archive omits the verify command.
-func TestExtractVerifiedCommandChecksum(t *testing.T) {
-	const script = "#!/bin/sh\nexit 0\n"
-	// Use incompressible data so the compressed archive exceeds
-	// bufio.NewReader's 4 KiB buffer and forces the post-extract drain.
+// verifyTestScript is the verify command written by writeTrailingVerifyGoo.
+const verifyTestScript = "#!/bin/sh\nexit 0\n"
+
+// writeTrailingVerifyGoo writes a package compressed with format to path,
+// holding verify.sh followed by 64 KiB of incompressible data, so the
+// compressed file exceeds bufio.NewReader's 4 KiB buffer and extraction must
+// drain bytes after the verify entry. It returns the file's checksum.
+func writeTrailingVerifyGoo(t *testing.T, path, format string) string {
+	t.Helper()
 	trailing := make([]byte, 64*1024)
 	if _, err := rand.New(rand.NewSource(1)).Read(trailing); err != nil {
 		t.Fatalf("generating trailing payload failed: %v", err)
 	}
-	rawTar := testutil.BuildTar(t, func(t *testing.T, tw *tar.Writer) {
-		if err := tw.WriteHeader(&tar.Header{Name: "verify.sh", Typeflag: tar.TypeReg, Mode: 0755, Size: int64(len(script))}); err != nil {
-			t.Fatalf("WriteHeader(verify.sh) failed: %v", err)
-		}
-		if _, err := tw.Write([]byte(script)); err != nil {
-			t.Fatalf("Write(verify.sh) failed: %v", err)
-		}
-		if err := tw.WriteHeader(&tar.Header{Name: "payload.bin", Typeflag: tar.TypeReg, Mode: 0644, Size: int64(len(trailing))}); err != nil {
-			t.Fatalf("WriteHeader(payload.bin) failed: %v", err)
-		}
-		if _, err := tw.Write(trailing); err != nil {
-			t.Fatalf("Write(payload.bin) failed: %v", err)
-		}
+	var buf bytes.Buffer
+	testutil.WritePackage(t, &buf, format, []testutil.File{
+		{Name: "verify.sh", Mode: 0755, Body: []byte(verifyTestScript)},
+		{Name: "payload.bin", Mode: 0644, Body: trailing},
 	})
-	compressed := gzipBytes(t, rawTar)
-	if len(compressed) <= 4096 {
-		t.Fatalf("compressed test archive is %d bytes, want > 4096 to exercise post-extract drain", len(compressed))
+	if buf.Len() <= 4096 {
+		t.Fatalf("%s test archive is %d bytes, want > 4096 to exercise the post-extract drain", format, buf.Len())
 	}
-	tmpDir := t.TempDir()
-	gooPath := filepath.Join(tmpDir, "foo.noarch.1.0.0@1.goo")
-	if err := os.WriteFile(gooPath, compressed, 0644); err != nil {
+	if err := os.WriteFile(path, buf.Bytes(), 0644); err != nil {
 		t.Fatal(err)
 	}
-	f, err := os.Open(gooPath)
+	return goolib.Checksum(bytes.NewReader(buf.Bytes()))
+}
+
+// isolateTempDir points os.TempDir at a new directory for the rest of the test
+// and returns it, so tests can check that no staging files are left behind.
+func isolateTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, k := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(k, dir)
+	}
+	return dir
+}
+
+// checkNoStagingFiles reports any googet-verify-* file left in dir.
+func checkNoStagingFiles(t *testing.T, dir string) {
+	t.Helper()
+	left, err := filepath.Glob(filepath.Join(dir, "googet-verify-*"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	sum := goolib.Checksum(f)
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
+	if len(left) != 0 {
+		t.Errorf("staging files left in %s: %q, want none", dir, left)
 	}
+}
 
-	corruptedTail := append([]byte(nil), compressed...)
-	corruptedTail[len(corruptedTail)-1] ^= 0xff
-	corruptedTailPath := filepath.Join(tmpDir, "tail-corrupt.goo")
-	if err := os.WriteFile(corruptedTailPath, corruptedTail, 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	corruptArchivePath := filepath.Join(tmpDir, "corrupt.goo")
-	if err := os.WriteFile(corruptArchivePath, []byte("not a valid gzip archive"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	for _, tc := range []struct {
-		name       string
-		localPath  string
-		checksum   string
-		verifyPath string
-		wantErr    error
-		wantAnyErr bool
-	}{
-		{name: "matching", localPath: gooPath, checksum: sum, verifyPath: "verify.sh"},
-		{name: "no_saved_checksum", localPath: gooPath, verifyPath: "verify.sh"},
-		{name: "mismatch", localPath: gooPath, checksum: strings.Repeat("0", len(sum)), verifyPath: "verify.sh", wantErr: errChecksumMismatch},
-		{name: "trailing_byte_corrupted", localPath: corruptedTailPath, checksum: sum, verifyPath: "verify.sh", wantErr: errChecksumMismatch},
-		{name: "corrupt_archive_mismatch", localPath: corruptArchivePath, checksum: sum, verifyPath: "verify.sh", wantErr: errChecksumMismatch},
-		{name: "valid_archive_missing_entry", localPath: gooPath, checksum: sum, verifyPath: "missing.sh", wantAnyErr: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			ps := newTestPackageState(tc.localPath, "", tc.checksum, tc.verifyPath)
-			err := extractVerifiedCommand(ps, dir)
-			if tc.wantAnyErr {
-				if err == nil || errors.Is(err, errChecksumMismatch) || errors.Is(err, errLocalPackageMissing) {
-					t.Fatalf("extractVerifiedCommand(%s) = %v, want non-retry extraction error", tc.name, err)
-				}
-			} else if !errors.Is(err, tc.wantErr) {
-				t.Fatalf("extractVerifiedCommand(%s) = %v, want %v", tc.name, err, tc.wantErr)
+// TestExtractVerifiedCommandChecksum checks, for each compression format, that
+// the verify command is extracted only when the whole package matches
+// ps.Checksum, including when incompressible entries follow the verify
+// command, when trailing bytes are corrupted and when the file is not an
+// archive, and that no staging file is left behind.
+func TestExtractVerifiedCommandChecksum(t *testing.T) {
+	for _, format := range goolib.CompressionFormats() {
+		t.Run(format, func(t *testing.T) {
+			srcDir := t.TempDir()
+			gooPath := filepath.Join(srcDir, "foo.noarch.1.0.0@1.goo")
+			sum := writeTrailingVerifyGoo(t, gooPath, format)
+			good, err := os.ReadFile(gooPath)
+			if err != nil {
+				t.Fatal(err)
 			}
-			extracted := filepath.Join(dir, tc.verifyPath)
-			if tc.wantErr != nil || tc.wantAnyErr {
-				if _, statErr := os.Lstat(extracted); !os.IsNotExist(statErr) {
-					t.Errorf("extractVerifiedCommand(%s) created %s (Lstat err = %v), want NotExist", tc.name, tc.verifyPath, statErr)
-				}
-				return
+			corruptedTail := append([]byte(nil), good...)
+			corruptedTail[len(corruptedTail)-1] ^= 0xff
+			corruptedTailPath := filepath.Join(srcDir, "tail-corrupt.goo")
+			if err := os.WriteFile(corruptedTailPath, corruptedTail, 0644); err != nil {
+				t.Fatal(err)
 			}
-			if got, err := os.ReadFile(extracted); err != nil || string(got) != script {
-				t.Errorf("extracted %s = %q, %v; want %q, nil", tc.verifyPath, got, err, script)
+			corruptArchivePath := filepath.Join(srcDir, "corrupt.goo")
+			if err := os.WriteFile(corruptArchivePath, []byte("not a valid package archive"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				name      string
+				localPath string
+				checksum  string
+				wantErr   error
+			}{
+				{name: "matching", localPath: gooPath, checksum: sum},
+				{name: "no_saved_checksum", localPath: gooPath},
+				{name: "mismatch", localPath: gooPath, checksum: strings.Repeat("0", len(sum)), wantErr: errChecksumMismatch},
+				{name: "trailing_byte_corrupted", localPath: corruptedTailPath, checksum: sum, wantErr: errChecksumMismatch},
+				{name: "corrupt_archive_mismatch", localPath: corruptArchivePath, checksum: sum, wantErr: errChecksumMismatch},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					tmp := isolateTempDir(t)
+					dir := t.TempDir()
+					ps := newTestPackageState(tc.localPath, "", tc.checksum, "verify.sh")
+					err := extractVerifiedCommand(ps, dir)
+					checkNoStagingFiles(t, tmp)
+					if !errors.Is(err, tc.wantErr) {
+						t.Fatalf("extractVerifiedCommand(%s) = %v, want %v", tc.name, err, tc.wantErr)
+					}
+					extracted := filepath.Join(dir, "verify.sh")
+					if tc.wantErr != nil {
+						if _, statErr := os.Lstat(extracted); !os.IsNotExist(statErr) {
+							t.Errorf("extractVerifiedCommand(%s) created verify.sh (Lstat err = %v), want NotExist", tc.name, statErr)
+						}
+						return
+					}
+					if got, err := os.ReadFile(extracted); err != nil || string(got) != verifyTestScript {
+						t.Errorf("extracted verify.sh = %q, %v; want %q, nil", got, err, verifyTestScript)
+					}
+				})
 			}
 		})
+	}
+}
+
+// TestExtractVerifiedCommandMissingEntryNoRetry checks that a package matching
+// ps.Checksum but lacking the verify command fails without asking for a
+// redownload, extracts nothing and leaves no staging file.
+func TestExtractVerifiedCommandMissingEntryNoRetry(t *testing.T) {
+	gooPath := filepath.Join(t.TempDir(), "foo.noarch.1.0.0@1.goo")
+	sum := writeTrailingVerifyGoo(t, gooPath, goolib.CompressionGzip)
+	tmp := isolateTempDir(t)
+	dir := t.TempDir()
+	ps := newTestPackageState(gooPath, "", sum, "missing.sh")
+	err := extractVerifiedCommand(ps, dir)
+	checkNoStagingFiles(t, tmp)
+	if err == nil || errors.Is(err, errChecksumMismatch) || errors.Is(err, errLocalPackageMissing) {
+		t.Fatalf("extractVerifiedCommand(missing entry) = %v, want a non-retry extraction error", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(dir, "missing.sh")); !os.IsNotExist(statErr) {
+		t.Errorf("extractVerifiedCommand(missing entry) created missing.sh (Lstat err = %v), want NotExist", statErr)
 	}
 }
 

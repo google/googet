@@ -127,6 +127,8 @@ func Command(ctx context.Context, ps client.PackageState, downloader *client.Dow
 func ensureAndExtractVerify(ctx context.Context, ps client.PackageState, pkg, dir string, downloader *client.Downloader) error {
 	err := extractVerifiedCommand(ps, dir)
 	switch {
+	case err == nil:
+		return nil
 	case errors.Is(err, errLocalPackageMissing):
 		logger.Infof("Local package does not exist for %s, pulling from repo...", pkg)
 	case errors.Is(err, errChecksumMismatch):
@@ -165,10 +167,11 @@ func (t *readErrTracker) Read(p []byte) (int, error) {
 }
 
 // extractVerifiedCommand opens ps.LocalPath once and extracts
-// ps.PackageSpec.Verify.Path into dir. When ps.Checksum is set, the file is
-// read in a single pass through a SHA-256 hash into a temporary staging file
-// and placed at the destination only after the full file checksum matches, so
-// the extracted bytes are the exact bytes checked. It returns an error wrapping
+// ps.PackageSpec.Verify.Path into dir. When ps.Checksum is set, the whole
+// package is streamed once through SHA-256 while only the verify entry is
+// copied to a temporary staging file, which is placed at the destination only
+// after the full-file checksum matches, so the extracted bytes are the exact
+// bytes checked. It returns an error wrapping
 // errLocalPackageMissing or errChecksumMismatch when a caller should redownload
 // the package. The handle is closed before returning so Windows never keeps
 // ps.LocalPath locked.
@@ -186,9 +189,7 @@ func extractVerifiedCommand(ps client.PackageState, dir string) error {
 	}
 	defer f.Close()
 	if ps.Checksum == "" {
-		return withVerifyEntry(f, ps.PackageSpec.Verify.Path, func(mode os.FileMode, body io.Reader) error {
-			return download.ExtractRegularFile(path, mode, body)
-		})
+		return extractVerify(f, ps.PackageSpec.Verify.Path, dir)
 	}
 	// oswrap has no CreateTemp; os handles long absolute Windows paths itself.
 	tmp, err := os.CreateTemp("", "googet-verify-*")
