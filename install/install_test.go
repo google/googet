@@ -2086,9 +2086,14 @@ func TestListDeps_InvalidVersionPropagatesError(t *testing.T) {
 				consumer,
 				{Name: "dep_pkg", Version: "2.0.0", Arch: "noarch"},
 			})
+			const wantCtx = "checking dependency dep_pkg for consumer_pkg.noarch: "
 			got, err := ListDeps(consumerPI, rm, "repo1", []string{"noarch"}, db)
-			if err == nil || err.Error() != wantParseErr.Error() {
-				t.Fatalf("ListDeps(%v) = (%v, %v), want parse error %q", consumerPI, got, err, wantParseErr)
+			wantMsg := wantCtx + wantParseErr.Error()
+			if err == nil || err.Error() != wantMsg {
+				t.Fatalf("ListDeps(%v) = (%v, %v), want error %q", consumerPI, got, err, wantMsg)
+			}
+			if unwrapped := errors.Unwrap(err); unwrapped == nil || unwrapped.Error() != wantParseErr.Error() {
+				t.Fatalf("errors.Unwrap(%v) = %v, want %q", err, unwrapped, wantParseErr.Error())
 			}
 		})
 	}

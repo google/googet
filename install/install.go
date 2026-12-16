@@ -900,7 +900,7 @@ func listDeps(pi goolib.PackageInfo, rm client.RepoMap, repo string, dl []goolib
 		di.Ver = v
 		ok, err := isSatisfied(di, db)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("checking dependency %s for %s.%s: %w", d, pi.Name, pi.Arch, err)
 		}
 		if ok {
 			logger.Infof("Dependency met: %s.%s with version greater than %s installed or provided", di.Name, di.Arch, v)
