@@ -658,8 +658,8 @@ func TestExtractVerifyRejectsNonRegular(t *testing.T) {
 
 			dir := filepath.Join(t.TempDir(), "verify")
 			err := extractVerify(bytes.NewReader(pkgBytes), "verify.sh", dir)
-			if !errors.Is(err, errCommandNotRegular) {
-				t.Fatalf("extractVerify(%s) = %v, want %v", tc.name, err, errCommandNotRegular)
+			if !errors.Is(err, errCommandNotRegular) || !errors.Is(err, download.ErrUnsupportedTarEntry) {
+				t.Fatalf("extractVerify(%s) = %v, want errors wrapping %v and %v", tc.name, err, errCommandNotRegular, download.ErrUnsupportedTarEntry)
 			}
 			if _, statErr := os.Lstat(filepath.Join(dir, "verify.sh")); !os.IsNotExist(statErr) {
 				t.Errorf("extractVerify(%s) created verify.sh (Lstat err = %v)", tc.name, statErr)
@@ -713,15 +713,15 @@ func writeTrailingVerifyGoo(t *testing.T, path, format string) string {
 	return goolib.Checksum(bytes.NewReader(buf.Bytes()))
 }
 
-// isolateTempDir points os.TempDir at a new directory for the rest of the test
-// and returns it, so tests can check that no staging files are left behind.
-func isolateTempDir(t *testing.T) string {
+// pointTempDirToMissing points os.TempDir at a non-existent path for the rest
+// of the test, proving that extractVerifiedCommand stages next to the
+// destination rather than in os.TempDir.
+func pointTempDirToMissing(t *testing.T) {
 	t.Helper()
-	dir := t.TempDir()
+	missing := filepath.Join(t.TempDir(), "missing-tmp")
 	for _, k := range []string{"TMPDIR", "TMP", "TEMP"} {
-		t.Setenv(k, dir)
+		t.Setenv(k, missing)
 	}
-	return dir
 }
 
 // checkNoStagingFiles reports any googet-verify-* file left in dir.
@@ -774,11 +774,11 @@ func TestExtractVerifiedCommandChecksum(t *testing.T) {
 				{name: "corrupt_archive_mismatch", localPath: corruptArchivePath, checksum: sum, wantErr: errChecksumMismatch},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					tmp := isolateTempDir(t)
+					pointTempDirToMissing(t)
 					dir := t.TempDir()
 					ps := newTestPackageState(tc.localPath, "", tc.checksum, "verify.sh")
 					err := extractVerifiedCommand(ps, dir)
-					checkNoStagingFiles(t, tmp)
+					checkNoStagingFiles(t, dir)
 					if !errors.Is(err, tc.wantErr) {
 						t.Fatalf("extractVerifiedCommand(%s) = %v, want %v", tc.name, err, tc.wantErr)
 					}
@@ -804,20 +804,78 @@ func TestExtractVerifiedCommandChecksum(t *testing.T) {
 func TestExtractVerifiedCommandMissingEntryNoRetry(t *testing.T) {
 	gooPath := filepath.Join(t.TempDir(), "foo.noarch.1.0.0@1.goo")
 	sum := writeTrailingVerifyGoo(t, gooPath, goolib.CompressionGzip)
-	tmp := isolateTempDir(t)
-	dir := t.TempDir()
+	pointTempDirToMissing(t)
+	dir := filepath.Join(t.TempDir(), "extract")
 	ps := newTestPackageState(gooPath, "", sum, "missing.sh")
 	err := extractVerifiedCommand(ps, dir)
-	checkNoStagingFiles(t, tmp)
 	if err == nil || errors.Is(err, errChecksumMismatch) || errors.Is(err, errLocalPackageMissing) {
 		t.Fatalf("extractVerifiedCommand(missing entry) = %v, want a non-retry extraction error", err)
 	}
 	if want := `verify command "missing.sh" not found in package`; !strings.Contains(err.Error(), want) {
 		t.Errorf("extractVerifiedCommand(missing entry) = %v, want error containing %q", err, want)
 	}
-	if _, statErr := os.Lstat(filepath.Join(dir, "missing.sh")); !os.IsNotExist(statErr) {
-		t.Errorf("extractVerifiedCommand(missing entry) created missing.sh (Lstat err = %v), want NotExist", statErr)
+	if _, statErr := os.Lstat(dir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("extractVerifiedCommand(missing entry) left extract dir %q (Lstat err = %v), want NotExist", dir, statErr)
 	}
+}
+
+// TestExtractVerifiedCommandNestedMismatchCleansCreatedDirs checks that
+// staging a nested verify command next to the destination removes newly created
+// empty directories on checksum mismatch while preserving a pre-existing dir.
+func TestExtractVerifiedCommandNestedMismatchCleansCreatedDirs(t *testing.T) {
+	gooPath := filepath.Join(t.TempDir(), "nested.noarch.1.0.0@1.goo")
+	var buf bytes.Buffer
+	testutil.WritePackage(t, &buf, goolib.CompressionGzip, []testutil.File{
+		{Name: "scripts/verify.sh", Mode: 0755, Body: []byte(verifyTestScript)},
+	})
+	if err := os.WriteFile(gooPath, buf.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+	badSum := strings.Repeat("0", 64)
+
+	t.Run("removes_newly_created_root_and_sub", func(t *testing.T) {
+		pointTempDirToMissing(t)
+		dir := filepath.Join(t.TempDir(), "extract")
+		ps := newTestPackageState(gooPath, "", badSum, "scripts/verify.sh")
+		if err := extractVerifiedCommand(ps, dir); !errors.Is(err, errChecksumMismatch) {
+			t.Fatalf("extractVerifiedCommand(mismatch) = %v, want %v", err, errChecksumMismatch)
+		}
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("Lstat(%q) = %v, want NotExist", dir, err)
+		}
+	})
+
+	t.Run("preserves_preexisting_root_removes_new_sub", func(t *testing.T) {
+		pointTempDirToMissing(t)
+		dir := t.TempDir()
+		ps := newTestPackageState(gooPath, "", badSum, "scripts/verify.sh")
+		if err := extractVerifiedCommand(ps, dir); !errors.Is(err, errChecksumMismatch) {
+			t.Fatalf("extractVerifiedCommand(mismatch) = %v, want %v", err, errChecksumMismatch)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "scripts")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("Lstat(%q) = %v, want NotExist", filepath.Join(dir, "scripts"), err)
+		}
+		if _, err := os.Lstat(dir); err != nil {
+			t.Errorf("pre-existing dir %q Lstat err = %v, want nil", dir, err)
+		}
+	})
+
+	t.Run("file_blocks_intermediate_dir", func(t *testing.T) {
+		pointTempDirToMissing(t)
+		dir := t.TempDir()
+		blocker := filepath.Join(dir, "file")
+		if err := os.WriteFile(blocker, []byte("keep"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		ps := newTestPackageState(gooPath, "", badSum, "file/sub/verify.sh")
+		if err := extractVerifiedCommand(ps, dir); err == nil {
+			t.Fatal("extractVerifiedCommand(blocked intermediate dir) = nil, want error")
+		}
+		checkNoStagingFiles(t, dir)
+		if got, err := os.ReadFile(blocker); err != nil || string(got) != "keep" {
+			t.Errorf("ReadFile(%q) = (%q, %v), want (%q, nil)", blocker, got, err, "keep")
+		}
+	})
 }
 
 // TestExtractVerifiedCommandReadErrorNotChecksumMismatch checks that an OS

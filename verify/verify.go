@@ -169,12 +169,14 @@ func (t *readErrTracker) Read(p []byte) (int, error) {
 // extractVerifiedCommand opens ps.LocalPath once and extracts
 // ps.PackageSpec.Verify.Path into dir. When ps.Checksum is set, the whole
 // package is streamed once through SHA-256 while only the verify entry is
-// copied to a temporary staging file, which is placed at the destination only
-// after the full-file checksum matches, so the extracted bytes are the exact
-// bytes checked. It returns an error wrapping errLocalPackageMissing or
-// errChecksumMismatch when a caller should redownload the package. The handle
-// is closed before returning so Windows never keeps ps.LocalPath locked.
-func extractVerifiedCommand(ps client.PackageState, dir string) error {
+// copied to a temporary staging file next to the destination (so staging stays
+// in the same directory and on the same volume as the final file), and the
+// command is placed at its destination only after the full-file checksum
+// matches, so the extracted bytes are the exact bytes checked. It returns an
+// error wrapping errLocalPackageMissing or errChecksumMismatch when a caller
+// should redownload the package. The handle is closed before returning so
+// Windows never keeps ps.LocalPath locked.
+func extractVerifiedCommand(ps client.PackageState, dir string) (retErr error) {
 	path, err := verifyTargetPath(dir, ps.PackageSpec.Verify.Path)
 	if err != nil {
 		return err
@@ -190,15 +192,44 @@ func extractVerifiedCommand(ps client.PackageState, dir string) error {
 	if ps.Checksum == "" {
 		return extractVerify(f, ps.PackageSpec.Verify.Path, dir)
 	}
-	// oswrap has no CreateTemp; os handles long absolute Windows paths itself.
-	tmp, err := os.CreateTemp("", "googet-verify-*")
+	targetDir := filepath.Dir(path)
+	cleanDir := filepath.Clean(dir)
+	var createdDirs []string
+	for d := targetDir; ; d = filepath.Dir(d) {
+		if _, statErr := oswrap.Lstat(d); statErr == nil {
+			break
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
+		}
+		createdDirs = append(createdDirs, d)
+		if d == cleanDir || d == filepath.Dir(d) {
+			break
+		}
+	}
+	// Register before MkdirAll so partial creation and CreateTemp failures both
+	// roll back; LIFO ordering closes and removes tmp before these directories.
+	defer func() {
+		if retErr != nil {
+			for _, d := range createdDirs {
+				if fi, sErr := oswrap.Lstat(d); sErr == nil && fi.IsDir() {
+					oswrap.Remove(d)
+				}
+			}
+		}
+	}()
+	if err := oswrap.MkdirAll(targetDir, 0755); err != nil {
+		return err
+	}
+	// Stage next to path instead of os.TempDir; oswrap has no CreateTemp, and
+	// os handles long absolute Windows paths itself.
+	tmp, err := os.CreateTemp(targetDir, "googet-verify-*")
 	if err != nil {
 		return err
 	}
 	tmpName := tmp.Name()
 	defer func() {
 		tmp.Close()
-		os.Remove(tmpName)
+		oswrap.Remove(tmpName)
 	}()
 	h := sha256.New()
 	tracked := &readErrTracker{r: f}
@@ -262,8 +293,10 @@ func withVerifyEntry(r io.Reader, verify string, fn func(os.FileMode, io.Reader)
 		if filepath.Clean(header.Name) != filepath.Clean(verify) {
 			continue
 		}
-		if header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeRegA {
-			return fmt.Errorf("%w: %q (type %q)", errCommandNotRegular, verify, header.Typeflag)
+		// archive/tar's Reader.Next normalizes legacy TypeRegA headers to
+		// TypeReg (or TypeDir for names ending in "/").
+		if header.Typeflag != tar.TypeReg {
+			return fmt.Errorf("%w: %w: %q (type %q)", errCommandNotRegular, download.ErrUnsupportedTarEntry, verify, header.Typeflag)
 		}
 		return fn(header.FileInfo().Mode(), tr)
 	}

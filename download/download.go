@@ -26,7 +26,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -413,11 +412,16 @@ func ExtractDir(src string) string {
 // paths (ending in a path separator or with base "." or ".."), and an existing
 // non-regular final path component (such as a symlink or directory) are
 // refused with an error wrapping ErrNonRegularFile before creating directories,
-// opening, or changing permissions. Only the final path component is checked;
-// existing parent directories are used as they are. Existing regular files are
-// cleared of read-only attributes on Windows and unlinked before exclusive
-// recreation on Unix so retry extractions succeed while honoring process umask
-// and dropping stale special bits.
+// removing existing entries, or opening the target. Only the final path
+// component is checked; existing parent directories are used as they are.
+// Existing regular files are removed before exclusive recreation
+// (O_CREATE|O_EXCL) so retry extractions recover from read-only files (Go's
+// Windows os.Remove clears FILE_ATTRIBUTE_READONLY), enforce creating a new
+// regular file rather than truncating in place (existing ownership, ACLs and
+// hard links are not preserved), honor process umask and drop stale special
+// bits on Unix. On Windows, a file held open with FILE_SHARE_DELETE under
+// legacy delete semantics may remain delete-pending after removal and cause the
+// subsequent exclusive create to fail.
 func ExtractRegularFile(path string, mode os.FileMode, r io.Reader) error {
 	base := filepath.Base(path)
 	if path == "" || os.IsPathSeparator(path[len(path)-1]) || base == "." || base == ".." {
@@ -430,20 +434,8 @@ func ExtractRegularFile(path string, mode os.FileMode, r io.Reader) error {
 		if !fi.Mode().IsRegular() {
 			return fmt.Errorf("refusing to extract over %q: %w", path, ErrNonRegularFile)
 		}
-		if runtime.GOOS == "windows" {
-			if fi.Mode().Perm()&0600 != 0600 {
-				// Clear read-only attributes on pre-existing regular files so
-				// OpenFile succeeds on Windows.
-				if err := oswrap.Chmod(path, perm); err != nil {
-					return err
-				}
-			}
-		} else {
-			// Unlink existing regular files on Unix so OpenFile recreates them
-			// honoring process umask and without stale special bits.
-			if err := oswrap.Remove(path); err != nil {
-				return err
-			}
+		if err := oswrap.Remove(path); err != nil {
+			return err
 		}
 	case errors.Is(err, os.ErrNotExist):
 		if err := oswrap.MkdirAll(filepath.Dir(path), 0755); err != nil {
@@ -452,11 +444,7 @@ func ExtractRegularFile(path string, mode os.FileMode, r io.Reader) error {
 	default:
 		return err
 	}
-	flags := os.O_RDWR | os.O_CREATE | os.O_TRUNC
-	if runtime.GOOS != "windows" {
-		flags = os.O_RDWR | os.O_CREATE | os.O_EXCL
-	}
-	f, err := oswrap.OpenFile(path, flags, perm)
+	f, err := oswrap.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
 		return err
 	}
@@ -516,7 +504,9 @@ func ExtractPkg(src string) (dst string, err error) {
 			if err := oswrap.MkdirAll(path, 0755); err != nil {
 				return "", err
 			}
-		case tar.TypeReg, tar.TypeRegA:
+		// archive/tar's Reader.Next normalizes legacy TypeRegA headers to
+		// TypeReg (or TypeDir for names ending in "/").
+		case tar.TypeReg:
 			if path == filepath.Clean(dst) {
 				return "", fmt.Errorf("unpacking package: entry %q: %w", header.Name, ErrNonRegularFile)
 			}

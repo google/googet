@@ -1515,6 +1515,27 @@ func TestExtractRegularFileOverReadOnly(t *testing.T) {
 	}
 }
 
+func TestExtractRegularFileReplacesHardLink(t *testing.T) {
+	dir := t.TempDir()
+	peer := filepath.Join(dir, "peer.txt")
+	target := filepath.Join(dir, "target.txt")
+	if err := os.WriteFile(peer, []byte("original"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", peer, err)
+	}
+	if err := os.Link(peer, target); err != nil {
+		t.Skipf("os.Link unsupported: %v", err)
+	}
+	if err := ExtractRegularFile(target, 0644, strings.NewReader("replaced")); err != nil {
+		t.Fatalf("ExtractRegularFile(%q) failed: %v", target, err)
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "replaced" {
+		t.Errorf("ReadFile(%q) = (%q, %v), want (%q, nil)", target, got, err, "replaced")
+	}
+	if got, err := os.ReadFile(peer); err != nil || string(got) != "original" {
+		t.Errorf("hard-linked peer %q = (%q, %v), want (%q, nil) (must not truncate in place)", peer, got, err, "original")
+	}
+}
+
 func TestExtractRegularFileConvergesExistingUnixMode(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix permission and special mode bits do not apply on Windows")
@@ -1702,7 +1723,7 @@ func TestExtractRegularFileRefusesDirectory(t *testing.T) {
 			if !fi.IsDir() {
 				t.Errorf("os.Lstat(%q).IsDir() = false, want true", dirPath)
 			}
-			// Verifies Chmod was not called on the non-regular directory.
+			// Verifies the non-regular directory's mode was not changed.
 			if runtime.GOOS != "windows" && fi.Mode().Perm() != tc.dirMode {
 				t.Errorf("directory perm after refused extract = %04o, want unchanged %04o", fi.Mode().Perm(), tc.dirMode)
 			}
