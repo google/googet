@@ -4469,12 +4469,12 @@ func TestInstallScriptReposFileNormalizedAndReplaced(t *testing.T) {
 	})
 }
 
-// TestInstallScriptOpenHandleBlocksCopyAfterNormalizeNoRollback checks that
-// when an untrusted repos file is held open with FILE_SHARE_DELETE only (no
-// FILE_SHARE_READ), the rename and normalization succeed while both copies
-// fail, and the normalized moved-aside file is left orphaned rather than
-// rolled back to the live path so a subsequent run fails closed.
-func TestInstallScriptOpenHandleBlocksCopyAfterNormalizeNoRollback(t *testing.T) {
+// TestInstallScriptOpenHandleSharingViolationRestoresWithoutIcacls checks that
+// when a readable untrusted repos file is held open with FILE_SHARE_DELETE only
+// (no FILE_SHARE_READ), Copy-Item fails with a sharing violation rather than
+// PermissionDenied, so install.ps1 does not reset its permissions and restores
+// the original untouched at the live path.
+func TestInstallScriptOpenHandleSharingViolationRestoresWithoutIcacls(t *testing.T) {
 	requireElevated(t)
 	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
 		root := newRootIn(t, longPath(t, t.TempDir()), "BA", canonicalRootDACL)
@@ -4485,7 +4485,51 @@ func TestInstallScriptOpenHandleBlocksCopyAfterNormalizeNoRollback(t *testing.T)
 			{path: `repos\a.repo`, owner: "BU", dacl: "D:P(A;;FA;;;BU)(A;;FA;;;BA)", content: "original"},
 		})
 		p := paths[1]
+		before := ownerAndDACLWithBackupPrivilege(t, p)
 		_ = openFileHandle(t, p, windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_DELETE)
+		env := guardMachineEnvironment(t)
+
+		out, steps, err := replayRootPermissions(t, r, root, replayOptions{setEnvironment: env.mayUpdate})
+		if err == nil {
+			t.Fatalf("Set-GooGetRootPermissions succeeded with unshared-read handle on %s, want failure\n%s", p, out)
+		}
+		checkNoLanguageError(t, out)
+		if len(steps) != 0 {
+			t.Errorf("steps = %v, want none on non-permission copy failure", steps)
+		}
+		if strings.Contains(out, "Could not copy ") {
+			t.Errorf("unexpected permission-reset retry on sharing violation:\n%s", out)
+		}
+		if after := ownerAndDACLWithBackupPrivilege(t, p); after != before {
+			t.Errorf("untrusted ACL of restored %s changed:\nbefore: %s\nafter:  %s", p, before, after)
+		}
+		if tmpFiles, repairFiles := repairArtifacts(t, reposDir); len(tmpFiles) != 0 || len(repairFiles) != 0 {
+			t.Errorf("leftover repair artifacts in %s = (tmp=%q, repair=%q), want none", reposDir, tmpFiles, repairFiles)
+		}
+		env.unchanged(t)
+	})
+}
+
+// TestInstallScriptOpenHandleBlocksCopyAfterNormalizeNoRollback checks that
+// when an untrusted repos file both denies FILE_READ_DATA to Administrators and
+// is held open with FILE_SHARE_DELETE only (no FILE_SHARE_READ), the first copy
+// fails with PermissionDenied, normalization succeeds, the retry fails with a
+// sharing violation, and the normalized moved-aside file is left orphaned so a
+// follow-up run fails closed both while the live path is missing and if the
+// live path is later recreated with different contents.
+func TestInstallScriptOpenHandleBlocksCopyAfterNormalizeNoRollback(t *testing.T) {
+	requireElevated(t)
+	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
+		root := newRootIn(t, longPath(t, t.TempDir()), "BA", canonicalRootDACL)
+		reposDir := filepath.Join(root, "repos")
+		resetDirEntriesOnCleanup(t, reposDir)
+		paths := makeEntries(t, root, []entryFixture{
+			{path: `repos\`, owner: "BA"},
+			{path: `repos\a.repo`, owner: "S-1-5-21-1-2-3-1001", dacl: "D:P(A;;FA;;;BA)", content: "original"},
+		})
+		p := paths[1]
+		ch := openFileHandle(t, p, windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_DELETE)
+		setSecurity(t, p, "S-1-5-21-1-2-3-1001", "D:P(D;;0x1;;;BA)(A;;FA;;;BA)")
 		env := guardMachineEnvironment(t)
 
 		out, steps, err := replayRootPermissions(t, r, root, replayOptions{setEnvironment: env.mayUpdate})
@@ -4495,7 +4539,7 @@ func TestInstallScriptOpenHandleBlocksCopyAfterNormalizeNoRollback(t *testing.T)
 		checkNoLanguageError(t, out)
 		checkIcaclsArguments(t, root, steps)
 		if len(steps) != 2 {
-			t.Fatalf("steps = %v, want only /setowner and /reset on the moved-aside file", steps)
+			t.Fatalf("steps = %v, want only /setowner and /reset on the moved-aside file\n%s", steps, out)
 		}
 		movedPath, stepErr := verifyIsolatedResetSteps(steps, p, "a.repo.googet-repair-")
 		if stepErr != nil {
@@ -4522,6 +4566,31 @@ func TestInstallScriptOpenHandleBlocksCopyAfterNormalizeNoRollback(t *testing.T)
 			t.Errorf("follow-up steps = %v, want none", steps2)
 		}
 		checkOutputContains(t, movedPath, out2, "orphaned repair file "+movedPath+" exists without "+p)
+		env.unchanged(t)
+
+		// Even if the live path is later recreated with different contents,
+		// install.ps1 must refuse to delete the moved-aside original.
+		if err := ch.close(); err != nil {
+			t.Fatalf("CloseHandle(%s): %v", p, err)
+		}
+		makeEntries(t, root, []entryFixture{
+			{path: `repos\a.repo`, owner: "BA", content: "recreated"},
+		})
+		out3, steps3, err3 := replayRootPermissions(t, r, root, replayOptions{setEnvironment: env.mayUpdate})
+		if err3 == nil {
+			t.Fatalf("follow-up Set-GooGetRootPermissions succeeded after recreating %s with different content, want failure\n%s", p, out3)
+		}
+		checkNoLanguageError(t, out3)
+		if len(steps3) != 0 {
+			t.Errorf("recreated-live steps = %v, want none", steps3)
+		}
+		checkOutputContains(t, movedPath, out3, "contents differ from "+p)
+		if data, readErr := os.ReadFile(movedPath); readErr != nil || string(data) != "original" {
+			t.Errorf("ReadFile(%s) = (%q, %v), want (%q, nil)", movedPath, string(data), readErr, "original")
+		}
+		if data, readErr := os.ReadFile(p); readErr != nil || string(data) != "recreated" {
+			t.Errorf("ReadFile(%s) = (%q, %v), want (%q, nil)", p, string(data), readErr, "recreated")
+		}
 		env.unchanged(t)
 	})
 }
@@ -5984,8 +6053,9 @@ func TestInstallScriptReposBakFileReplacedAndBlockedWhenLocked(t *testing.T) {
 }
 
 // TestInstallScriptStaleRepairArtifactsCleanedUp checks that leftover staging
-// files (*.googet-tmp-*) and moved-aside files (*.googet-repair-*) with a live
-// regular base file are deleted cleanly without altering the live file.
+// files (*.googet-tmp-*) and moved-aside files (*.googet-repair-*) whose
+// contents match a live regular base file are deleted cleanly without altering
+// the live file.
 func TestInstallScriptStaleRepairArtifactsCleanedUp(t *testing.T) {
 	requireElevated(t)
 	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
@@ -5994,7 +6064,7 @@ func TestInstallScriptStaleRepairArtifactsCleanedUp(t *testing.T) {
 			{path: `repos\`, owner: "BA"},
 			{path: `repos\a.repo`, owner: "BA", content: "live-repo"},
 			{path: `repos\a.repo.googet-tmp-111`, owner: "BA", content: "partial"},
-			{path: `repos\a.repo.googet-repair-222`, owner: "BU", dacl: "D:P(A;;FA;;;BU)(A;;FA;;;BA)", content: "old-repo"},
+			{path: `repos\a.repo.googet-repair-222`, owner: "BU", dacl: "D:P(A;;FA;;;BU)(A;;FA;;;BA)", content: "live-repo"},
 		})
 
 		out, err := runInstallScript(t, r, root)
@@ -6014,14 +6084,15 @@ func TestInstallScriptStaleRepairArtifactsCleanedUp(t *testing.T) {
 }
 
 // TestInstallScriptOrphanedRepairArtifactsRefused checks that orphaned
-// *.googet-repair-* files fail closed without running icacls or deleting the
-// orphaned file.
+// *.googet-repair-* files (and those whose contents differ from the live file)
+// fail closed without running icacls or deleting the file.
 func TestInstallScriptOrphanedRepairArtifactsRefused(t *testing.T) {
 	requireElevated(t)
 	cases := []struct {
 		name     string
 		fixtures []entryFixture
 		wantData string
+		wantMsg  string
 	}{
 		{
 			name: "MissingBase",
@@ -6030,6 +6101,7 @@ func TestInstallScriptOrphanedRepairArtifactsRefused(t *testing.T) {
 				{path: `repos\a.repo.googet-repair-333`, owner: "BU", dacl: "D:P(A;;FA;;;BU)(A;;FA;;;BA)", content: "orphan"},
 			},
 			wantData: "orphan",
+			wantMsg:  "exists without",
 		},
 		{
 			name: "DirectoryBase",
@@ -6039,6 +6111,17 @@ func TestInstallScriptOrphanedRepairArtifactsRefused(t *testing.T) {
 				{path: `repos\a.repo.googet-repair-444`, owner: "BU", dacl: "D:P(A;;FA;;;BU)(A;;FA;;;BA)", content: "orphan-dir"},
 			},
 			wantData: "orphan-dir",
+			wantMsg:  "exists without",
+		},
+		{
+			name: "SameLengthDifferentContent",
+			fixtures: []entryFixture{
+				{path: `repos\`, owner: "BA"},
+				{path: `repos\a.repo`, owner: "BA", content: "live-123"},
+				{path: `repos\a.repo.googet-repair-555`, owner: "BU", dacl: "D:P(A;;FA;;;BU)(A;;FA;;;BA)", content: "old!-123"},
+			},
+			wantData: "old!-123",
+			wantMsg:  "contents differ from",
 		},
 	}
 	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
@@ -6053,7 +6136,7 @@ func TestInstallScriptOrphanedRepairArtifactsRefused(t *testing.T) {
 				if err == nil {
 					t.Fatalf("Set-GooGetRootPermissions succeeded with orphaned %s, want failure\n%s", orphan, out)
 				}
-				checkOutputContains(t, orphan, out, "orphaned repair file "+orphan+" exists without "+filepath.Join(root, "repos", "a.repo"))
+				checkOutputContains(t, orphan, out, tc.wantMsg+" "+filepath.Join(root, "repos", "a.repo"))
 				checkNoLanguageError(t, out)
 				if len(steps) != 0 {
 					t.Errorf("Set-GooGetRootPermissions(%q) steps for %s = %v, want none", root, orphan, steps)

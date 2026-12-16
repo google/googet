@@ -35,6 +35,7 @@ $ErrorActionPreference = 'Stop'
 # Imported by path so that a PSModulePath inherited from another PowerShell
 # version cannot select an incompatible copy of the module.
 Import-Module -Name (Join-Path (Join-Path $PSHOME 'Modules') 'Microsoft.PowerShell.Security')
+Import-Module -Name (Join-Path (Join-Path $PSHOME 'Modules') 'Microsoft.PowerShell.Utility')
 
 # Resolved lazily on first use from HKLM (and $PSHOME for CimCmdlets) rather
 # than $env:, so tests can dot-source the script on any host or override these
@@ -1076,8 +1077,9 @@ function Remove-GooGetRegularFile([string]$path, $item, [switch]$AllowReset) {
 # reappeared or $old is gone. It never restores a file whose owner this run
 # changed ($touched): that file would look trusted while a handle opened before
 # the repair could still write to it, so it is left at $old, which the next run
-# refuses as an orphan. Failures are reported, not thrown, so the error that
-# stopped the repair is the one reported.
+# refuses as an orphan (or if a file with different contents is later created at
+# $path). Failures are reported, not thrown, so the error that stopped the
+# repair is the one reported.
 function Restore-GooGetMovedAsideFile([string]$old, [string]$path, [string]$name, $touched) {
   try {
     if ($null -ne (Get-ExistingItem $path)) {
@@ -1102,19 +1104,20 @@ function Restore-GooGetMovedAsideFile([string]$old, [string]$path, [string]$name
 # copying its bytes into a fresh file, verifying the new file's owner and DACL
 # before promotion, promoting it to $path, and deleting the moved-aside
 # original. Pre-existing writable handles move with the renamed original or
-# block Rename-Item, so no untrusted handle remains on $path. If the copy
-# fails, the moved-aside original is reset with Reset-GooGetIsolatedFile and
-# copied once more. Any failure after the original is moved aside and before
-# the copy is promoted removes the copy and restores the original with
+# block Rename-Item, so no untrusted handle remains on $path. If the copy fails
+# with PermissionDenied, the moved-aside original is reset with
+# Reset-GooGetIsolatedFile and copied once more; other copy failures (such as a
+# sharing violation or full disk) are rethrown so the original is restored
+# untouched. Any failure after the original is moved aside and before the copy
+# is promoted removes the copy and restores the original with
 # Restore-GooGetMovedAsideFile; a failure after promotion leaves the
-# moved-aside original for the next run to remove.
+# moved-aside original for the next run to remove once verified to match the
+# live file.
 function Repair-GooGetRegularFile([string]$path, $problems, $fileInherited) {
   $split = Split-GooGetPath $path
   $directory = $split.Parent
   $name = $split.Leaf
-  if ($problems.Dacl) {
-    Write-GooGetRemovedAceWarnings $path $problems.Sddl $fileInherited $entryResetWarningReason
-  }
+  Write-GooGetRemovedAceWarnings $path $problems.Sddl $fileInherited $entryResetWarningReason
   $old = New-GooGetUniqueSiblingPath $directory "$name$repairOldSuffix"
   $oldLeaf = (Split-GooGetPath $old).Leaf
   Rename-Item -LiteralPath $path -NewName $oldLeaf -Force -ErrorAction Stop
@@ -1127,6 +1130,9 @@ function Repair-GooGetRegularFile([string]$path, $problems, $fileInherited) {
     try {
       Copy-Item -LiteralPath $old -Destination $tmp -Force -ErrorAction Stop
     } catch {
+      if ($_.CategoryInfo.Category -ne 'PermissionDenied') {
+        throw
+      }
       Write-Host "Could not copy ${old}: $($_.Exception.Message) Resetting its permissions and copying it again."
       Reset-GooGetIsolatedFile $old $oldReset
       Copy-Item -LiteralPath $old -Destination $tmp -Force -ErrorAction Stop
@@ -1157,12 +1163,27 @@ function Repair-GooGetRegularFile([string]$path, $problems, $fileInherited) {
   }
 }
 
+# Reports whether the regular files at $leftPath and $rightPath (with directory
+# listing items $leftItem and $rightItem) have the same length and SHA-256 hash.
+function Test-GooGetSameFileContent([string]$leftPath, $leftItem, [string]$rightPath, $rightItem) {
+  if (($null -eq $leftItem.Length) -or ($null -eq $rightItem.Length) -or ($leftItem.Length -ne $rightItem.Length)) {
+    return $false
+  }
+  $leftHash = (Get-FileHash -LiteralPath $leftPath -Algorithm SHA256 -ErrorAction Stop).Hash
+  $rightHash = (Get-FileHash -LiteralPath $rightPath -Algorithm SHA256 -ErrorAction Stop).Hash
+  if (($leftHash -isnot [string]) -or ($leftHash -eq '') -or ($rightHash -isnot [string]) -or ($rightHash -eq '')) {
+    throw "Could not compute SHA-256 hash while comparing $leftPath and $rightPath."
+  }
+  return $leftHash -ieq $rightHash
+}
+
 # Handles leftover .googet-tmp-* and .googet-repair-* files in Replace
 # directories. Callers must first verify via Get-GooGetEntryProblems that $item
 # is a regular, non-reparse, single-link file before invoking cleanup. Returns
 # $true if the file was a leftover artifact that was removed, $false if it is
-# not a repair artifact, or throws on verify-mode remnants and orphaned
-# .googet-repair-* files.
+# not a repair artifact, or throws on verify-mode remnants, orphaned
+# .googet-repair-* files, and .googet-repair-* files whose contents differ from
+# the live regular file.
 function Invoke-GooGetRepairArtifactCheck([string]$directory, $item, $repair) {
   $name = $item.Name
   $path = "$directory\$name"
@@ -1189,6 +1210,9 @@ function Invoke-GooGetRepairArtifactCheck([string]$directory, $item, $repair) {
   if (($null -eq $liveItem) -or (([int]$liveItem.Attributes -band ($directoryAttribute -bor $reparsePointAttribute)) -ne 0)) {
     throw "Refusing to continue because orphaned repair file $path exists without $livePath. Inspect or restore it and run install.ps1 again."
   }
+  if (-not (Test-GooGetSameFileContent $path $item $livePath $liveItem)) {
+    throw "Refusing to remove leftover repair file $path because its contents differ from $livePath. Inspect both files, remove or restore $path and run install.ps1 again."
+  }
   Write-Host "Removing leftover repair file $path."
   Remove-GooGetRegularFile $path $item -AllowReset
   return $true
@@ -1199,8 +1223,8 @@ function Invoke-GooGetRepairArtifactCheck([string]$directory, $item, $repair) {
 # $repair is set, untrusted directories and active self-upgrade backups in the
 # root are repaired in place, untrusted regular files in 'Replace' directories
 # ($root and repos) are replaced by copy, untrusted regular files in 'Remove'
-# directories (cache) are deleted, leftover repair staging files are cleaned up
-# or refused if orphaned, and the function returns whether it changed anything;
+# directories (cache) are deleted, leftover repair files are cleaned up or
+# refused if orphaned or differing from the live file, and the function returns whether it changed anything;
 # otherwise any untrusted entry or leftover repair file fails the check. Deeper
 # entries are not checked, and links are refused, never followed.
 function Invoke-GooGetEntryCheck([string]$root, $repair) {
@@ -1231,7 +1255,8 @@ function Invoke-GooGetEntryCheck([string]$root, $repair) {
         throw "Permissions on $path were not applied ($problem)."
       }
       if ($problem) {
-        if ($problems.Dacl -and ($null -eq $parentAces) -and ($isDirectory -or ($policy -cne 'Remove'))) {
+        $replacingFile = (-not $isDirectory) -and ($policy -ceq 'Replace') -and (-not ($isRootDir -and ($item.Name -match $selfUpgradeBackupPattern)))
+        if (($problems.Dacl -or $replacingFile) -and ($null -eq $parentAces) -and ($isDirectory -or ($policy -cne 'Remove'))) {
           $parentParsed = ConvertFrom-GooGetSddl (Get-GooGetRootSddl $directory)
           $parentAces = if ($null -ne $parentParsed) { @($parentParsed.Aces) } else { @() }
           $fileInherited = @(Get-GooGetInheritedAces $parentAces $false)
