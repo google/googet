@@ -26,6 +26,7 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -84,8 +85,39 @@ func TestPowerShellCommandInheritsEnv(t *testing.T) {
 	}
 }
 
+func TestPowerShellCommandUsesSystemDirectory(t *testing.T) {
+	sysDir, err := windows.GetSystemDirectory()
+	if err != nil {
+		t.Fatalf("windows.GetSystemDirectory() failed: %v", err)
+	}
+	fakeDir := t.TempDir()
+	fakeExe := filepath.Join(fakeDir, "powershell.exe")
+	if err := os.WriteFile(fakeExe, nil, 0700); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", fakeExe, err)
+	}
+	t.Setenv("PATH", fakeDir+";"+os.Getenv("PATH"))
+	t.Setenv("SystemRoot", fakeDir)
+	stubRegistryModulePath(t, `C:\Windows\System32\WindowsPowerShell\v1.0\Modules`, nil)
+
+	args := []string{"-NoProfile"}
+	want := filepath.Join(sysDir, "WindowsPowerShell", "v1.0", "powershell.exe")
+	cmd := PowerShellCommand(args...)
+	if cmd.Path != want {
+		t.Errorf("PowerShellCommand(%q) Path = %q, want %q", args, cmd.Path, want)
+	}
+}
+
+func TestPowerShellPathFallback(t *testing.T) {
+	fail := func() (string, error) {
+		return "", errors.New("lookup failed")
+	}
+	if got, want := powerShellPath(fail), "powershell"; got != want {
+		t.Errorf("powerShellPath(fail) = %q, want %q", got, want)
+	}
+}
+
 func TestExecStripsLeakedPSModulePath(t *testing.T) {
-	if _, err := exec.LookPath("powershell"); err != nil {
+	if _, err := exec.LookPath(powerShellPath(windows.GetSystemDirectory)); err != nil {
 		t.Skipf("powershell not available: %v", err)
 	}
 	rawMachine, err := readRegistryModulePath(registry.LOCAL_MACHINE, machineEnvKey)
