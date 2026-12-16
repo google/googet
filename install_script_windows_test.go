@@ -6058,6 +6058,7 @@ func TestInstallScriptReposBakFileReplacedAndBlockedWhenLocked(t *testing.T) {
 // the live file.
 func TestInstallScriptStaleRepairArtifactsCleanedUp(t *testing.T) {
 	requireElevated(t)
+	const hsr = windows.FILE_ATTRIBUTE_HIDDEN | windows.FILE_ATTRIBUTE_SYSTEM | windows.FILE_ATTRIBUTE_READONLY
 	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
 		root := newRoot(t, "BA", canonicalRootDACL)
 		paths := makeEntries(t, root, []entryFixture{
@@ -6065,6 +6066,16 @@ func TestInstallScriptStaleRepairArtifactsCleanedUp(t *testing.T) {
 			{path: `repos\a.repo`, owner: "BA", content: "live-repo"},
 			{path: `repos\a.repo.googet-tmp-111`, owner: "BA", content: "partial"},
 			{path: `repos\a.repo.googet-repair-222`, owner: "BU", dacl: "D:P(A;;FA;;;BU)(A;;FA;;;BA)", content: "live-repo"},
+			{path: `repos\b.repo`, owner: "BA", content: "protected-repo"},
+			{path: `repos\b.repo.googet-repair-333`, owner: "BU", dacl: "D:P(A;;FA;;;BU)(A;;FA;;;BA)", attrs: hsr, content: "protected-repo"},
+			{path: `repos\c.repo`, owner: "BA", content: ""},
+			{path: `repos\c.repo.googet-repair-444`, owner: "BU", dacl: "D:P(A;;FA;;;BU)(A;;FA;;;BA)", content: ""},
+			{path: `repos\my repo [1].repo`, owner: "BA", content: "space-bracket"},
+			{path: `repos\my repo [1].repo.googet-repair-555`, owner: "BU", dacl: "D:P(A;;FA;;;BU)(A;;FA;;;BA)", content: "space-bracket"},
+			{path: `repos\e,;=1[2].repo`, owner: "BA", content: "unquoted-punct"},
+			{path: `repos\e,;=1[2].repo.googet-repair-666`, owner: "BU", dacl: "D:P(A;;FA;;;BU)(A;;FA;;;BA)", content: "unquoted-punct"},
+			{path: "repos\\caf\u00e9.repo", owner: "BA", content: "non-ascii"},
+			{path: "repos\\caf\u00e9.repo.googet-repair-777", owner: "BU", dacl: "D:P(A;;FA;;;BU)(A;;FA;;;BA)", content: "non-ascii"},
 		})
 
 		out, err := runInstallScript(t, r, root)
@@ -6072,10 +6083,22 @@ func TestInstallScriptStaleRepairArtifactsCleanedUp(t *testing.T) {
 			t.Fatalf("install.ps1 failed cleaning stale repair artifacts: %v\n%s", err, out)
 		}
 		checkNoLanguageError(t, out)
-		if data, readErr := os.ReadFile(paths[1]); readErr != nil || string(data) != "live-repo" {
-			t.Errorf("ReadFile(%s) = (%q, %v), want (%q, nil)", paths[1], string(data), readErr, "live-repo")
+		for _, want := range []struct {
+			path string
+			data string
+		}{
+			{paths[1], "live-repo"},
+			{paths[4], "protected-repo"},
+			{paths[6], ""},
+			{paths[8], "space-bracket"},
+			{paths[10], "unquoted-punct"},
+			{paths[12], "non-ascii"},
+		} {
+			if data, readErr := os.ReadFile(want.path); readErr != nil || string(data) != want.data {
+				t.Errorf("ReadFile(%s) = (%q, %v), want (%q, nil)", want.path, string(data), readErr, want.data)
+			}
 		}
-		for _, stale := range []string{paths[2], paths[3]} {
+		for _, stale := range []string{paths[2], paths[3], paths[5], paths[7], paths[9], paths[11], paths[13]} {
 			if _, statErr := os.Lstat(stale); !errors.Is(statErr, os.ErrNotExist) {
 				t.Errorf("Lstat(%s) = %v, want not exist", stale, statErr)
 			}
@@ -6083,16 +6106,17 @@ func TestInstallScriptStaleRepairArtifactsCleanedUp(t *testing.T) {
 	})
 }
 
-// TestInstallScriptOrphanedRepairArtifactsRefused checks that orphaned
-// *.googet-repair-* files (and those whose contents differ from the live file)
-// fail closed without running icacls or deleting the file.
+// TestInstallScriptOrphanedRepairArtifactsRefused checks that orphaned,
+// differing-content, and unreadable same-length *.googet-repair-* files fail
+// closed without running icacls or deleting the file.
 func TestInstallScriptOrphanedRepairArtifactsRefused(t *testing.T) {
 	requireElevated(t)
 	cases := []struct {
 		name     string
 		fixtures []entryFixture
+		denyRead bool
 		wantData string
-		wantMsg  string
+		wantMsg  func(orphan, live string) string
 	}{
 		{
 			name: "MissingBase",
@@ -6101,7 +6125,7 @@ func TestInstallScriptOrphanedRepairArtifactsRefused(t *testing.T) {
 				{path: `repos\a.repo.googet-repair-333`, owner: "BU", dacl: "D:P(A;;FA;;;BU)(A;;FA;;;BA)", content: "orphan"},
 			},
 			wantData: "orphan",
-			wantMsg:  "exists without",
+			wantMsg:  func(_, live string) string { return "exists without " + live },
 		},
 		{
 			name: "DirectoryBase",
@@ -6111,7 +6135,7 @@ func TestInstallScriptOrphanedRepairArtifactsRefused(t *testing.T) {
 				{path: `repos\a.repo.googet-repair-444`, owner: "BU", dacl: "D:P(A;;FA;;;BU)(A;;FA;;;BA)", content: "orphan-dir"},
 			},
 			wantData: "orphan-dir",
-			wantMsg:  "exists without",
+			wantMsg:  func(_, live string) string { return "exists without " + live },
 		},
 		{
 			name: "SameLengthDifferentContent",
@@ -6121,25 +6145,48 @@ func TestInstallScriptOrphanedRepairArtifactsRefused(t *testing.T) {
 				{path: `repos\a.repo.googet-repair-555`, owner: "BU", dacl: "D:P(A;;FA;;;BU)(A;;FA;;;BA)", content: "old!-123"},
 			},
 			wantData: "old!-123",
-			wantMsg:  "contents differ from",
+			wantMsg:  func(_, live string) string { return "contents differ from " + live },
+		},
+		{
+			name: "UnreadableSameLength",
+			fixtures: []entryFixture{
+				{path: `repos\`, owner: "BA"},
+				{path: `repos\a.repo`, owner: "BA", content: "live-123"},
+				{path: `repos\a.repo.googet-repair-666`, owner: "BU", dacl: "D:P(A;;FA;;;BU)(A;;FA;;;BA)", content: "live-123"},
+			},
+			denyRead: true,
+			wantData: "live-123",
+			wantMsg: func(orphan, live string) string {
+				return "Could not compare " + orphan + " and " + live + ": fc.exe exited with code 2."
+			},
 		},
 	}
 	forEachRunner(t, constrainedKinds, func(t *testing.T, r scriptRunner) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				root := newRoot(t, "BA", canonicalRootDACL)
+				if tc.denyRead {
+					resetDirEntriesOnCleanup(t, filepath.Join(root, "repos"))
+				}
 				paths := makeEntries(t, root, tc.fixtures)
 				orphan := paths[len(paths)-1]
+				if tc.denyRead {
+					setSecurity(t, orphan, "BU", "D:P(D;;0x1;;;BA)(A;;FA;;;BU)(A;;FA;;;BA)")
+				}
 				env := guardMachineEnvironment(t)
 
 				out, steps, err := replayRootPermissions(t, r, root, replayOptions{setEnvironment: env.mayUpdate})
 				if err == nil {
 					t.Fatalf("Set-GooGetRootPermissions succeeded with orphaned %s, want failure\n%s", orphan, out)
 				}
-				checkOutputContains(t, orphan, out, tc.wantMsg+" "+filepath.Join(root, "repos", "a.repo"))
+				live := filepath.Join(root, "repos", "a.repo")
+				checkOutputContains(t, orphan, out, tc.wantMsg(orphan, live))
 				checkNoLanguageError(t, out)
 				if len(steps) != 0 {
 					t.Errorf("Set-GooGetRootPermissions(%q) steps for %s = %v, want none", root, orphan, steps)
+				}
+				if tc.denyRead {
+					setSecurity(t, orphan, "BA", "D:P(A;;FA;;;BA)")
 				}
 				if data, readErr := os.ReadFile(orphan); readErr != nil || string(data) != tc.wantData {
 					t.Errorf("ReadFile(%s) = (%q, %v), want (%q, nil)", orphan, string(data), readErr, tc.wantData)

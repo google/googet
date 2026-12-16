@@ -21,9 +21,9 @@
 # because account names are localized.
 #
 # The script must run under PowerShell Constrained Language Mode, so it uses
-# only cmdlets, operators, core types, CimCmdlets, icacls.exe, fsutil.exe and
-# reg.exe. install_script_test.go checks this statically, and the Windows
-# tests run the script in that mode.
+# only cmdlets, operators, core types, CimCmdlets, icacls.exe, fsutil.exe,
+# fc.exe and reg.exe. install_script_test.go checks this statically, and the
+# Windows tests run the script in that mode.
 param(
   [string]$GooGetRoot = "${env:ProgramData}\GooGet",
   # Leaves the machine GooGetRoot and Path variables unchanged.
@@ -35,13 +35,13 @@ $ErrorActionPreference = 'Stop'
 # Imported by path so that a PSModulePath inherited from another PowerShell
 # version cannot select an incompatible copy of the module.
 Import-Module -Name (Join-Path (Join-Path $PSHOME 'Modules') 'Microsoft.PowerShell.Security')
-Import-Module -Name (Join-Path (Join-Path $PSHOME 'Modules') 'Microsoft.PowerShell.Utility')
 
 # Resolved lazily on first use from HKLM (and $PSHOME for CimCmdlets) rather
 # than $env:, so tests can dot-source the script on any host or override these
 # variables.
 $icacls = $null
 $fsutil = $null
+$fc = $null
 $reg = $null
 $programFiles = $null
 $cimImported = $false
@@ -1163,18 +1163,57 @@ function Repair-GooGetRegularFile([string]$path, $problems, $fileInherited) {
   }
 }
 
+# Reports whether $leftPath and $rightPath have identical bytes using fc.exe /B,
+# throwing on any exit code other than 0 (identical) or 1 (different). Uses
+# fc.exe from System32 rather than Get-FileHash (a script function in Windows
+# PowerShell 5.1 that fails under Constrained Language Mode) or bare fc
+# (PowerShell's Format-Custom alias). Output is discarded so large diffs do not
+# flood the host. The inner block sets ErrorActionPreference to Continue
+# (Windows PowerShell 5.1 turns redirected native stderr under Stop into a
+# terminating error) and disables PSNativeCommandUseErrorActionPreference
+# (PowerShell 7.3+ callers with it enabled would otherwise throw on exit code 1
+# or 2). $global:LASTEXITCODE is seeded to -1 rather than 0 so an unupdated exit
+# code fails closed instead of matching identical, and reset to 0 in finally so
+# non-zero results do not leak to the caller.
+function Invoke-GooGetFileCompare([string]$leftPath, [string]$rightPath) {
+  if (-not $fc) {
+    $fc = Get-GooGetSystemTool 'fc.exe'
+    $script:fc = $fc
+  }
+  try {
+    & {
+      $ErrorActionPreference = 'Continue'
+      $PSNativeCommandUseErrorActionPreference = $false
+      $global:LASTEXITCODE = -1
+      & $fc /B $leftPath $rightPath *>$null
+    }
+    $exitCode = $global:LASTEXITCODE
+  } finally {
+    $global:LASTEXITCODE = 0
+  }
+  # Guard with -is [int] because PowerShell coerces $false -eq 0, $true -eq 1
+  # and '0' -eq 0.
+  if ($exitCode -is [int]) {
+    if ($exitCode -eq 0) {
+      return $true
+    }
+    if ($exitCode -eq 1) {
+      return $false
+    }
+  }
+  throw "Could not compare $leftPath and ${rightPath}: fc.exe exited with code $exitCode."
+}
+
 # Reports whether the regular files at $leftPath and $rightPath (with directory
-# listing items $leftItem and $rightItem) have the same length and SHA-256 hash.
+# listing items $leftItem and $rightItem) have the same length and bytes.
+# Returns $false when either length is $null or differs, and throws if fc.exe
+# cannot compare the files. Always invokes Invoke-GooGetFileCompare when lengths
+# match (including 0) so stale cached directory-entry sizes cannot skip reading.
 function Test-GooGetSameFileContent([string]$leftPath, $leftItem, [string]$rightPath, $rightItem) {
   if (($null -eq $leftItem.Length) -or ($null -eq $rightItem.Length) -or ($leftItem.Length -ne $rightItem.Length)) {
     return $false
   }
-  $leftHash = (Get-FileHash -LiteralPath $leftPath -Algorithm SHA256 -ErrorAction Stop).Hash
-  $rightHash = (Get-FileHash -LiteralPath $rightPath -Algorithm SHA256 -ErrorAction Stop).Hash
-  if (($leftHash -isnot [string]) -or ($leftHash -eq '') -or ($rightHash -isnot [string]) -or ($rightHash -eq '')) {
-    throw "Could not compute SHA-256 hash while comparing $leftPath and $rightPath."
-  }
-  return $leftHash -ieq $rightHash
+  return Invoke-GooGetFileCompare $leftPath $rightPath
 }
 
 # Handles leftover .googet-tmp-* and .googet-repair-* files in Replace
@@ -1255,8 +1294,10 @@ function Invoke-GooGetEntryCheck([string]$root, $repair) {
         throw "Permissions on $path were not applied ($problem)."
       }
       if ($problem) {
-        $replacingFile = (-not $isDirectory) -and ($policy -ceq 'Replace') -and (-not ($isRootDir -and ($item.Name -match $selfUpgradeBackupPattern)))
-        if (($problems.Dacl -or $replacingFile) -and ($null -eq $parentAces) -and ($isDirectory -or ($policy -cne 'Remove'))) {
+        $isSelfUpgradeBackup = $isRootDir -and ($item.Name -match $selfUpgradeBackupPattern)
+        $isRemove = $policy -ceq 'Remove'
+        $replacingFile = (-not $isDirectory) -and (-not $isSelfUpgradeBackup) -and (-not $isRemove)
+        if (($problems.Dacl -or $replacingFile) -and ($null -eq $parentAces) -and ($isDirectory -or (-not $isRemove))) {
           $parentParsed = ConvertFrom-GooGetSddl (Get-GooGetRootSddl $directory)
           $parentAces = if ($null -ne $parentParsed) { @($parentParsed.Aces) } else { @() }
           $fileInherited = @(Get-GooGetInheritedAces $parentAces $false)
@@ -1265,10 +1306,10 @@ function Invoke-GooGetEntryCheck([string]$root, $repair) {
         if ($isDirectory) {
           Write-Host "Setting permissions on $path ($problem)."
           Repair-GooGetInPlaceEntry $path $problems $dirInherited
-        } elseif ($isRootDir -and ($item.Name -match $selfUpgradeBackupPattern)) {
+        } elseif ($isSelfUpgradeBackup) {
           Write-Host "Setting permissions on $path ($problem)."
           Repair-GooGetInPlaceEntry $path $problems $fileInherited
-        } elseif ($policy -ceq 'Remove') {
+        } elseif ($isRemove) {
           Write-Host "Removing untrusted cache file $path ($problem)."
           Remove-GooGetRegularFile $path $item
         } else {

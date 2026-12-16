@@ -3139,7 +3139,7 @@ func TestInstallScriptRemoveRegularFile(t *testing.T) {
 
 func TestInstallScriptEntryCheckPolicy(t *testing.T) {
 	const harness = `function Invoke-MockedEntryCheck {
-  param($repair, $tree, $sddls, $existingItems, $linkCounts = @{}, $removeFn = $null, $hashes = @{}, [switch]$showInherited)
+  param($repair, $tree, $sddls, $existingItems, $linkCounts = @{}, $removeFn = $null, $compareResults = @{}, [switch]$showInherited)
   $script:ops = @()
   $script:removeCalls = 0
   function Write-Host { param($Object) }
@@ -3162,11 +3162,13 @@ func TestInstallScriptEntryCheckPolicy(t *testing.T) {
     if ($null -ne $sddls[$path]) { return $sddls[$path] }
     return 'O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)'
   }
-  function Get-FileHash {
-    param([string]$LiteralPath, [string]$Algorithm, $ErrorAction)
-    $script:ops += "HASH:${LiteralPath}:${Algorithm}"
-    if ($hashes[$LiteralPath] -ceq 'ERR') { throw "hash read failed: $LiteralPath" }
-    return @{ Hash = $hashes[$LiteralPath] }
+  function Invoke-GooGetFileCompare {
+    param([string]$leftPath, [string]$rightPath)
+    $key = "${leftPath}|${rightPath}"
+    $script:ops += "CMP:$key"
+    if ($null -eq $compareResults[$key]) { throw "unexpected compare: $key" }
+    if ('ERR' -ceq $compareResults[$key]) { throw "compare failed: $key" }
+    return $compareResults[$key]
   }
   function Repair-GooGetInPlaceEntry {
     param([string]$path, $problems, $inheritedKept)
@@ -3265,11 +3267,10 @@ func TestInstallScriptEntryCheckPolicy(t *testing.T) {
   'C:\GooGet\googet.db.googet-repair-456' = '%s'
   'C:\GooGet\cache' = '%s'
   'C:\GooGet\cache\pkg.goo' = '%s'
-} @{ 'C:\GooGet\googet.db' = @{ Name = 'googet.db'; Attributes = 0x20; Length = 10 } } -hashes @{
-  'C:\GooGet\googet.db' = 'AAAA'
-  'C:\GooGet\googet.db.googet-repair-456' = 'aaaa'
+} @{ 'C:\GooGet\googet.db' = @{ Name = 'googet.db'; Attributes = 0x20; Length = 10 } } -compareResults @{
+  'C:\GooGet\googet.db.googet-repair-456|C:\GooGet\googet.db' = $true
 }`, trustedFile, trustedFile, untrustedFile, trustedDir, untrustedFile),
-			want: `OK:changed=True|ops=REMOVE:C:\GooGet\googet.db.googet-tmp-123:F=True;HASH:C:\GooGet\googet.db.googet-repair-456:SHA256;HASH:C:\GooGet\googet.db:SHA256;REMOVE:C:\GooGet\googet.db.googet-repair-456:F=True;REMOVE:C:\GooGet\cache\pkg.goo:F=True`,
+			want: `OK:changed=True|ops=REMOVE:C:\GooGet\googet.db.googet-tmp-123:F=True;CMP:C:\GooGet\googet.db.googet-repair-456|C:\GooGet\googet.db;REMOVE:C:\GooGet\googet.db.googet-repair-456:F=True;REMOVE:C:\GooGet\cache\pkg.goo:F=True`,
 		},
 		{
 			name: "StaleTmpDeletedInRepairMode",
@@ -3311,11 +3312,10 @@ func TestInstallScriptEntryCheckPolicy(t *testing.T) {
   'C:\GooGet\repos' = '%s'
   'C:\GooGet\repos\a.repo' = '%s'
   'C:\GooGet\repos\a.repo.googet-repair-123' = '%s'
-} @{ 'C:\GooGet\repos\a.repo' = @{ Name = 'a.repo'; Attributes = 0x20; Length = 12 } } -hashes @{
-  'C:\GooGet\repos\a.repo' = 'DEAD'
-  'C:\GooGet\repos\a.repo.googet-repair-123' = 'DEAD'
+} @{ 'C:\GooGet\repos\a.repo' = @{ Name = 'a.repo'; Attributes = 0x20; Length = 12 } } -compareResults @{
+  'C:\GooGet\repos\a.repo.googet-repair-123|C:\GooGet\repos\a.repo' = $true
 }`, trustedDir, trustedFile, untrustedFile),
-			want: `OK:changed=True|ops=HASH:C:\GooGet\repos\a.repo.googet-repair-123:SHA256;HASH:C:\GooGet\repos\a.repo:SHA256;REMOVE:C:\GooGet\repos\a.repo.googet-repair-123:F=False`,
+			want: `OK:changed=True|ops=CMP:C:\GooGet\repos\a.repo.googet-repair-123|C:\GooGet\repos\a.repo;REMOVE:C:\GooGet\repos\a.repo.googet-repair-123:F=False`,
 		},
 		{
 			name: "StaleRepairMatchingEmptyFilesDeleted",
@@ -3324,74 +3324,54 @@ func TestInstallScriptEntryCheckPolicy(t *testing.T) {
 } @{
   'C:\GooGet\a.repo' = '%s'
   'C:\GooGet\a.repo.googet-repair-123' = '%s'
-} @{ 'C:\GooGet\a.repo' = @{ Name = 'a.repo'; Attributes = 0x20; Length = 0 } } -hashes @{
-  'C:\GooGet\a.repo' = 'E3B0'
-  'C:\GooGet\a.repo.googet-repair-123' = 'E3B0'
+} @{ 'C:\GooGet\a.repo' = @{ Name = 'a.repo'; Attributes = 0x20; Length = 0 } } -compareResults @{
+  'C:\GooGet\a.repo.googet-repair-123|C:\GooGet\a.repo' = $true
 }`, trustedFile, untrustedFile),
-			want: `OK:changed=True|ops=HASH:C:\GooGet\a.repo.googet-repair-123:SHA256;HASH:C:\GooGet\a.repo:SHA256;REMOVE:C:\GooGet\a.repo.googet-repair-123:F=False`,
+			want: `OK:changed=True|ops=CMP:C:\GooGet\a.repo.googet-repair-123|C:\GooGet\a.repo;REMOVE:C:\GooGet\a.repo.googet-repair-123:F=False`,
 		},
 		{
-			name: "StaleRepairDifferentLengthRejectedWithoutHashingOrRemove",
+			name: "StaleRepairDifferentLengthRejectedWithoutCompareOrRemove",
 			expr: fmt.Sprintf(`Invoke-MockedEntryCheck $true @{
   'C:\GooGet' = @(@{ Name = 'a.repo'; Attributes = 0x20; Length = 5 }, @{ Name = 'a.repo.googet-repair-123'; Attributes = 0x20; Length = 12 })
 } @{
   'C:\GooGet\a.repo' = '%s'
   'C:\GooGet\a.repo.googet-repair-123' = '%s'
-} @{ 'C:\GooGet\a.repo' = @{ Name = 'a.repo'; Attributes = 0x20; Length = 5 } } -hashes @{
-  'C:\GooGet\a.repo' = 'ERR'
-  'C:\GooGet\a.repo.googet-repair-123' = 'ERR'
-}`, trustedFile, untrustedFile),
+} @{ 'C:\GooGet\a.repo' = @{ Name = 'a.repo'; Attributes = 0x20; Length = 5 } }`, trustedFile, untrustedFile),
 			want: `ERR:Refusing to remove leftover repair file C:\GooGet\a.repo.googet-repair-123 because its contents differ from C:\GooGet\a.repo. Inspect both files, remove or restore C:\GooGet\a.repo.googet-repair-123 and run install.ps1 again.|ops=`,
 		},
 		{
-			name: "StaleRepairSameLengthDifferentHashRejectedWithoutRemove",
+			name: "StaleRepairSameLengthDifferentContentRejectedWithoutRemove",
 			expr: fmt.Sprintf(`Invoke-MockedEntryCheck $true @{
   'C:\GooGet' = @(@{ Name = 'a.repo'; Attributes = 0x20; Length = 12 }, @{ Name = 'a.repo.googet-repair-123'; Attributes = 0x20; Length = 12 })
 } @{
   'C:\GooGet\a.repo' = '%s'
   'C:\GooGet\a.repo.googet-repair-123' = '%s'
-} @{ 'C:\GooGet\a.repo' = @{ Name = 'a.repo'; Attributes = 0x20; Length = 12 } } -hashes @{
-  'C:\GooGet\a.repo' = '1111'
-  'C:\GooGet\a.repo.googet-repair-123' = '2222'
+} @{ 'C:\GooGet\a.repo' = @{ Name = 'a.repo'; Attributes = 0x20; Length = 12 } } -compareResults @{
+  'C:\GooGet\a.repo.googet-repair-123|C:\GooGet\a.repo' = $false
 }`, trustedFile, untrustedFile),
-			want: `ERR:Refusing to remove leftover repair file C:\GooGet\a.repo.googet-repair-123 because its contents differ from C:\GooGet\a.repo. Inspect both files, remove or restore C:\GooGet\a.repo.googet-repair-123 and run install.ps1 again.|ops=HASH:C:\GooGet\a.repo.googet-repair-123:SHA256;HASH:C:\GooGet\a.repo:SHA256`,
+			want: `ERR:Refusing to remove leftover repair file C:\GooGet\a.repo.googet-repair-123 because its contents differ from C:\GooGet\a.repo. Inspect both files, remove or restore C:\GooGet\a.repo.googet-repair-123 and run install.ps1 again.|ops=CMP:C:\GooGet\a.repo.googet-repair-123|C:\GooGet\a.repo`,
 		},
 		{
-			name: "StaleRepairEmptyHashOutputRejectedWithoutRemove",
+			name: "StaleRepairCompareErrorPropagatesWithoutRemove",
 			expr: fmt.Sprintf(`Invoke-MockedEntryCheck $true @{
   'C:\GooGet' = @(@{ Name = 'a.repo'; Attributes = 0x20; Length = 12 }, @{ Name = 'a.repo.googet-repair-123'; Attributes = 0x20; Length = 12 })
 } @{
   'C:\GooGet\a.repo' = '%s'
   'C:\GooGet\a.repo.googet-repair-123' = '%s'
-} @{ 'C:\GooGet\a.repo' = @{ Name = 'a.repo'; Attributes = 0x20; Length = 12 } } -hashes @{
-  'C:\GooGet\a.repo' = ''
-  'C:\GooGet\a.repo.googet-repair-123' = ''
+} @{ 'C:\GooGet\a.repo' = @{ Name = 'a.repo'; Attributes = 0x20; Length = 12 } } -compareResults @{
+  'C:\GooGet\a.repo.googet-repair-123|C:\GooGet\a.repo' = 'ERR'
 }`, trustedFile, untrustedFile),
-			want: `ERR:Could not compute SHA-256 hash while comparing C:\GooGet\a.repo.googet-repair-123 and C:\GooGet\a.repo.|ops=HASH:C:\GooGet\a.repo.googet-repair-123:SHA256;HASH:C:\GooGet\a.repo:SHA256`,
+			want: `ERR:compare failed: C:\GooGet\a.repo.googet-repair-123|C:\GooGet\a.repo|ops=CMP:C:\GooGet\a.repo.googet-repair-123|C:\GooGet\a.repo`,
 		},
 		{
-			name: "StaleRepairHashReadErrorPropagatesWithoutRemove",
-			expr: fmt.Sprintf(`Invoke-MockedEntryCheck $true @{
-  'C:\GooGet' = @(@{ Name = 'a.repo'; Attributes = 0x20; Length = 12 }, @{ Name = 'a.repo.googet-repair-123'; Attributes = 0x20; Length = 12 })
-} @{
-  'C:\GooGet\a.repo' = '%s'
-  'C:\GooGet\a.repo.googet-repair-123' = '%s'
-} @{ 'C:\GooGet\a.repo' = @{ Name = 'a.repo'; Attributes = 0x20; Length = 12 } } -hashes @{
-  'C:\GooGet\a.repo' = '1111'
-  'C:\GooGet\a.repo.googet-repair-123' = 'ERR'
-}`, trustedFile, untrustedFile),
-			want: `ERR:hash read failed: C:\GooGet\a.repo.googet-repair-123|ops=HASH:C:\GooGet\a.repo.googet-repair-123:SHA256`,
-		},
-		{
-			name: "StaleRepairNullLengthRejectedWithoutHashingOrRemove",
+			name: "StaleRepairNullLengthRejectedWithoutCompareOrRemove",
 			expr: fmt.Sprintf(`Invoke-MockedEntryCheck $true @{
   'C:\GooGet' = @(@{ Name = 'a.repo'; Attributes = 0x20; Length = $null }, @{ Name = 'a.repo.googet-repair-123'; Attributes = 0x20; Length = $null })
 } @{
   'C:\GooGet\a.repo' = '%s'
   'C:\GooGet\a.repo.googet-repair-123' = '%s'
-} @{ 'C:\GooGet\a.repo' = @{ Name = 'a.repo'; Attributes = 0x20; Length = $null } } -hashes @{
-  'C:\GooGet\a.repo' = '1111'
-  'C:\GooGet\a.repo.googet-repair-123' = '1111'
+} @{ 'C:\GooGet\a.repo' = @{ Name = 'a.repo'; Attributes = 0x20; Length = $null } } -compareResults @{
+  'C:\GooGet\a.repo.googet-repair-123|C:\GooGet\a.repo' = $true
 }`, trustedFile, untrustedFile),
 			want: `ERR:Refusing to remove leftover repair file C:\GooGet\a.repo.googet-repair-123 because its contents differ from C:\GooGet\a.repo. Inspect both files, remove or restore C:\GooGet\a.repo.googet-repair-123 and run install.ps1 again.|ops=`,
 		},
@@ -3459,11 +3439,10 @@ func TestInstallScriptEntryCheckPolicy(t *testing.T) {
 } @{
   'C:\GooGet\repos\a.repo' = @{ Name = 'a.repo'; Attributes = 0x20; Length = 8 }
   'C:\GooGet\repos\a.repo.googet-repair-123' = @{ Name = 'a.repo.googet-repair-123'; Attributes = 0x23; Length = 8 }
-} @{} { param($p, $f, $n) if ($n -eq 1) { throw 'write attributes denied' } } -hashes @{
-  'C:\GooGet\repos\a.repo' = 'BEEF'
-  'C:\GooGet\repos\a.repo.googet-repair-123' = 'BEEF'
+} @{} { param($p, $f, $n) if ($n -eq 1) { throw 'write attributes denied' } } -compareResults @{
+  'C:\GooGet\repos\a.repo.googet-repair-123|C:\GooGet\repos\a.repo' = $true
 }`, trustedDir, trustedFile, untrustedFile),
-			want: `OK:changed=True|ops=HASH:C:\GooGet\repos\a.repo.googet-repair-123:SHA256;HASH:C:\GooGet\repos\a.repo:SHA256;REMOVE:C:\GooGet\repos\a.repo.googet-repair-123:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-123:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-repair-123:/reset;REMOVE:C:\GooGet\repos\a.repo.googet-repair-123:F=True`,
+			want: `OK:changed=True|ops=CMP:C:\GooGet\repos\a.repo.googet-repair-123|C:\GooGet\repos\a.repo;REMOVE:C:\GooGet\repos\a.repo.googet-repair-123:F=True;ICACLS:C:\GooGet\repos\a.repo.googet-repair-123:/setowner *S-1-5-32-544;ICACLS:C:\GooGet\repos\a.repo.googet-repair-123:/reset;REMOVE:C:\GooGet\repos\a.repo.googet-repair-123:F=True`,
 		},
 		{
 			name: "OwnerOnlyReplaceReceivesNonEmptyFileInherited",
@@ -3492,6 +3471,139 @@ func TestInstallScriptEntryCheckPolicy(t *testing.T) {
 		},
 	}
 	checkEvalCasesWithSetup(t, []string{harness}, cases)
+}
+
+func TestInstallScriptFileCompare(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing-fc")
+	checkEvalCases(t, []evalCase{
+		{
+			name: "LazyToolLookupPreferencesAndExitCodes",
+			expr: `& {
+  $script:fc = $null
+  $script:toolCalls = 0
+  $script:nextCode = 0
+  $ErrorActionPreference = 'Stop'
+  $PSNativeCommandUseErrorActionPreference = $true
+  function Get-GooGetSystemTool([string]$n) {
+    $script:toolCalls++
+    if ($n -cne 'fc.exe') { throw "unexpected tool: $n" }
+    return 'fake-fc'
+  }
+  function fake-fc {
+    if (($args -join '|') -cne '/B|C:\GooGet\a.repo.googet-repair-1|C:\GooGet\a.repo') {
+      throw "unexpected fc args: $($args -join ' ')"
+    }
+    if ($ErrorActionPreference -cne 'Continue') {
+      throw "unexpected ErrorActionPreference inside fc: $ErrorActionPreference"
+    }
+    if ($PSNativeCommandUseErrorActionPreference -ne $false) {
+      throw "unexpected PSNativeCommandUseErrorActionPreference inside fc: $PSNativeCommandUseErrorActionPreference"
+    }
+    if ($global:LASTEXITCODE -ne -1) {
+      throw "unexpected seeded LASTEXITCODE: $global:LASTEXITCODE"
+    }
+    Write-Output 'noisy stdout'
+    Write-Error 'noisy stderr'
+    $global:LASTEXITCODE = $script:nextCode
+  }
+  try {
+    $results = @()
+    foreach ($code in @(0, 1)) {
+      $script:nextCode = $code
+      $got = @(Invoke-GooGetFileCompare 'C:\GooGet\a.repo.googet-repair-1' 'C:\GooGet\a.repo')
+      if ($got.Count -ne 1) { throw "expected 1 output, got $($got.Count)" }
+      $results += "$($got[0]):last=$LASTEXITCODE"
+    }
+    foreach ($code in @(2, -1)) {
+      $script:nextCode = $code
+      $errMsg = 'NONE'
+      try {
+        $null = Invoke-GooGetFileCompare 'C:\GooGet\a.repo.googet-repair-1' 'C:\GooGet\a.repo'
+      } catch {
+        $errMsg = $_.Exception.Message
+      }
+      if ($errMsg -cne "Could not compare C:\GooGet\a.repo.googet-repair-1 and C:\GooGet\a.repo: fc.exe exited with code $code.") {
+        throw "unexpected error for ${code}: $errMsg"
+      }
+      $results += "ERR(${code}):last=$LASTEXITCODE"
+    }
+    if ($ErrorActionPreference -cne 'Stop') { throw "leaked ErrorActionPreference: $ErrorActionPreference" }
+    if ($PSNativeCommandUseErrorActionPreference -ne $true) { throw "leaked PSNativeCommandUseErrorActionPreference: $PSNativeCommandUseErrorActionPreference" }
+    "$($script:toolCalls)|" + ($results -join ';')
+  } finally {
+    $script:fc = $null
+    $global:LASTEXITCODE = 0
+  }
+}`,
+			want: `1|True:last=0;False:last=0;ERR(2):last=0;ERR(-1):last=0`,
+		},
+		{
+			name: "UnchangedExitCodeUsesSentinelAndThrows",
+			expr: `& {
+  $script:fc = 'fake-fc'
+  function fake-fc { }
+  $global:LASTEXITCODE = 0
+  try {
+    Invoke-GooGetFileCompare 'C:\GooGet\left' 'C:\GooGet\right'
+  } finally {
+    $script:fc = $null
+    $global:LASTEXITCODE = 0
+  }
+}`,
+			want: `ERROR: Could not compare C:\GooGet\left and C:\GooGet\right: fc.exe exited with code -1.`,
+		},
+		{
+			name: "MissingExecutableThrowsAndPreservesCallerState",
+			expr: fmt.Sprintf(`& {
+  $script:fc = %s
+  $ErrorActionPreference = 'Stop'
+  $PSNativeCommandUseErrorActionPreference = $true
+  try {
+    try {
+      Invoke-GooGetFileCompare 'C:\GooGet\left' 'C:\GooGet\right'
+    } catch {
+      if ($global:LASTEXITCODE -ne 0) { throw "unexpected LASTEXITCODE=$($global:LASTEXITCODE)" }
+      if ($ErrorActionPreference -cne 'Stop') { throw "leaked ErrorActionPreference: $ErrorActionPreference" }
+      if ($PSNativeCommandUseErrorActionPreference -ne $true) { throw "leaked PSNativeCommandUseErrorActionPreference: $PSNativeCommandUseErrorActionPreference" }
+      throw
+    }
+  } finally {
+    $script:fc = $null
+    $global:LASTEXITCODE = 0
+  }
+}`, psQuote(missing)),
+			want: "ERROR: The term '" + missing + "' is not recognized",
+		},
+		{
+			name: "NonIntExitCodesFailClosed",
+			expr: `& {
+  $script:fc = 'fake-fc'
+  $script:nextCode = $null
+  function fake-fc { $global:LASTEXITCODE = $script:nextCode }
+  try {
+    $checked = 0
+    foreach ($bad in @($false, $true, '0', '1', $null)) {
+      $script:nextCode = $bad
+      $errMsg = 'NONE'
+      try {
+        $null = Invoke-GooGetFileCompare 'C:\GooGet\left' 'C:\GooGet\right'
+      } catch {
+        $errMsg = $_.Exception.Message
+      }
+      if ($errMsg -cne "Could not compare C:\GooGet\left and C:\GooGet\right: fc.exe exited with code $bad.") {
+        throw "unexpected error for '${bad}': $errMsg"
+      }
+      $checked++
+    }
+    "OK:$checked"
+  } finally {
+    $script:fc = $null
+    $global:LASTEXITCODE = 0
+  }
+}`,
+			want: `OK:5`,
+		},
+	})
 }
 
 // simulateHostCommandMode makes hostCommandMode report mode for every host
