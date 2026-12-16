@@ -107,17 +107,41 @@ func TestPowerShellCommandUsesSystemDirectory(t *testing.T) {
 	}
 }
 
-func TestPowerShellPathFallback(t *testing.T) {
-	fail := func() (string, error) {
-		return "", errors.New("lookup failed")
+func TestPowerShellCommandSystemDirectoryError(t *testing.T) {
+	fakeDir := t.TempDir()
+	fakeExe := filepath.Join(fakeDir, "powershell.exe")
+	if err := os.WriteFile(fakeExe, nil, 0700); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", fakeExe, err)
 	}
-	if got, want := powerShellPath(fail), "powershell"; got != want {
-		t.Errorf("powerShellPath(fail) = %q, want %q", got, want)
+	t.Setenv("PATH", fakeDir+";"+os.Getenv("PATH"))
+
+	wantErr := errors.New("lookup failed")
+	fail := func() (string, error) {
+		return "", wantErr
+	}
+	args := []string{"-NoProfile"}
+	cmd := powerShellCommand(fail, args...)
+	if cmd.Path != "" {
+		t.Errorf("powerShellCommand(fail, %q) Path = %q, want %q", args, cmd.Path, "")
+	}
+	if !errors.Is(cmd.Err, wantErr) {
+		t.Errorf("powerShellCommand(fail, %q) Err = %v, want %v", args, cmd.Err, wantErr)
+	}
+	var out syncBuffer
+	if err := Run(cmd, nil, &out); !errors.Is(err, wantErr) {
+		t.Errorf("Run(powerShellCommand(fail, %q)) = %v, want %v", args, err, wantErr)
+	}
+	if cmd.Process != nil {
+		t.Errorf("Run(powerShellCommand(fail, %q)) started process %d, want nil", args, cmd.Process.Pid)
 	}
 }
 
 func TestExecStripsLeakedPSModulePath(t *testing.T) {
-	if _, err := exec.LookPath(powerShellPath(windows.GetSystemDirectory)); err != nil {
+	psPath, err := powerShellPath(windows.GetSystemDirectory)
+	if err != nil {
+		t.Skipf("powershell not available: %v", err)
+	}
+	if _, err := exec.LookPath(psPath); err != nil {
 		t.Skipf("powershell not available: %v", err)
 	}
 	rawMachine, err := readRegistryModulePath(registry.LOCAL_MACHINE, machineEnvKey)

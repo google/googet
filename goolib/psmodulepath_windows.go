@@ -16,6 +16,7 @@ limitations under the License.
 package goolib
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,11 +43,22 @@ var (
 // from leaking incompatible module paths into child Windows PowerShell 5.1
 // processes when invoked through an intermediate binary, and avoids loading
 // user-scoped modules into elevated package installs. If the system directory
-// cannot be resolved, it logs a warning and falls back to a PATH lookup for
-// powershell; if the machine key is missing, empty, or unreadable, the command
-// inherits the current process environment unchanged.
+// cannot be resolved, it returns a Cmd with Err set so starting the command
+// fails closed without searching PATH; if the machine key is missing, empty, or
+// unreadable, the command inherits the current process environment unchanged.
 func PowerShellCommand(args ...string) *exec.Cmd {
-	cmd := exec.Command(powerShellPath(windows.GetSystemDirectory), args...)
+	return powerShellCommand(windows.GetSystemDirectory, args...)
+}
+
+func powerShellCommand(systemDir func() (string, error), args ...string) *exec.Cmd {
+	path, err := powerShellPath(systemDir)
+	if err != nil {
+		return &exec.Cmd{
+			Args: append([]string{"powershell.exe"}, args...),
+			Err:  err,
+		}
+	}
+	cmd := exec.Command(path, args...)
 	machine, err := readModulePath(registry.LOCAL_MACHINE, machineEnvKey)
 	if err != nil {
 		logger.Warningf("Failed to read machine %s from registry; inheriting process environment: %v", modulePathVar, err)
@@ -62,15 +74,13 @@ func PowerShellCommand(args ...string) *exec.Cmd {
 }
 
 // powerShellPath returns the full path to Windows PowerShell 5.1 under the
-// directory returned by systemDir, falling back to "powershell" on PATH if
-// the lookup fails.
-func powerShellPath(systemDir func() (string, error)) string {
+// directory returned by systemDir.
+func powerShellPath(systemDir func() (string, error)) (string, error) {
 	dir, err := systemDir()
 	if err != nil {
-		logger.Warningf("Failed to resolve Windows system directory; falling back to PATH lookup for powershell: %v", err)
-		return "powershell"
+		return "", fmt.Errorf("resolving Windows system directory: %w", err)
 	}
-	return filepath.Join(dir, "WindowsPowerShell", "v1.0", "powershell.exe")
+	return filepath.Join(dir, "WindowsPowerShell", "v1.0", "powershell.exe"), nil
 }
 
 // readRegistryModulePath reads PSModulePath from root\subkey, stripping
