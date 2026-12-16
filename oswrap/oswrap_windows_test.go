@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -55,6 +56,49 @@ func TestNormPath(t *testing.T) {
 		}
 		if got != tc.want {
 			t.Errorf("normPath(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+}
+
+// TestRemoveNormPathError checks that Remove and RemoveAll return the normPath
+// error instead of nil when the path can't be normalized.
+func TestRemoveNormPathError(t *testing.T) {
+	t.Chdir(t.TempDir())
+	// A NUL makes filepath.Abs fail. The path must not start with \\?\ or
+	// \\.\, because normPath returns such paths without calling Abs.
+	const name = "rel\x00path"
+	// The file named by the part before the NUL must survive.
+	if err := os.WriteFile("rel", nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		desc   string
+		remove func(string) error
+	}{
+		{"Remove", Remove},
+		{"RemoveAll", RemoveAll},
+	} {
+		if err := tc.remove(name); !errors.Is(err, syscall.EINVAL) {
+			t.Errorf("%s(%q) = %v, want %v", tc.desc, name, err, syscall.EINVAL)
+		}
+		if _, err := os.Stat("rel"); err != nil {
+			t.Errorf("%s(%q) removed %q: %v", tc.desc, name, "rel", err)
+		}
+	}
+}
+
+// TestRemoveEmptyPathProtected checks that Remove and RemoveAll reject an empty
+// path with the protected-path error before normalizing it.
+func TestRemoveEmptyPathProtected(t *testing.T) {
+	for _, tc := range []struct {
+		desc   string
+		remove func(string) error
+	}{
+		{"Remove", Remove},
+		{"RemoveAll", RemoveAll},
+	} {
+		if err := tc.remove(""); err == nil || !strings.Contains(err.Error(), "appears to be protected") {
+			t.Errorf("%s(%q) = %v, want the protected-path error", tc.desc, "", err)
 		}
 	}
 }
