@@ -15,6 +15,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"regexp"
 	"slices"
@@ -186,13 +188,29 @@ var releaseNotesCommands = []string{
 	`if [[ $first != "$version"[[:space:]]* ]]; then`,
 }
 
+// releaseWorkflowPath is the release workflow, relative to the package
+// directory that go test runs in.
+const releaseWorkflowPath = ".github/workflows/release.yml"
+
+// skipMissingReleaseWorkflow reports whether a failed read of
+// releaseWorkflowPath should skip the test: only when the file is missing
+// under Bazel or Blaze, which set TEST_SRCDIR (testSrcDir) and may leave
+// dot-directories out of the package. go test never sets TEST_SRCDIR, so a
+// missing workflow still fails there, as does any other read error.
+func skipMissingReleaseWorkflow(err error, testSrcDir string) bool {
+	return testSrcDir != "" && errors.Is(err, fs.ErrNotExist)
+}
+
 // TestGooSpecReleaseNotes checks that release.yml still contains
 // releaseNotesCommands, then reads the release notes from googet.goospec the
 // way those commands do and checks that the entries match the rendered spec,
 // that the first entry is for the version in the version line, and that the
 // entries after it are either indented or for an older version.
 func TestGooSpecReleaseNotes(t *testing.T) {
-	wf, err := os.ReadFile(".github/workflows/release.yml")
+	wf, err := os.ReadFile(releaseWorkflowPath)
+	if skipMissingReleaseWorkflow(err, os.Getenv("TEST_SRCDIR")) {
+		t.Skipf("%s is not in this Bazel/Blaze sandbox: %v", releaseWorkflowPath, err)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,5 +280,29 @@ func TestGooSpecReleaseNotes(t *testing.T) {
 		if !regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+`).MatchString(next) || strings.HasPrefix(next, version) {
 			t.Errorf("releaseNotes entry %q after the %d entries for %s is neither indented nor for an older version", next, len(notes), version)
 		}
+	}
+}
+
+func TestSkipMissingReleaseWorkflow(t *testing.T) {
+	_, notExist := os.ReadFile("no-such-dir/release.yml")
+	if !errors.Is(notExist, fs.ErrNotExist) {
+		t.Fatalf("os.ReadFile of a missing file returned %v, want an error wrapping fs.ErrNotExist", notExist)
+	}
+	for _, tc := range []struct {
+		name       string
+		err        error
+		testSrcDir string
+		want       bool
+	}{
+		{name: "read succeeded under Bazel", err: nil, testSrcDir: "/srcdir", want: false},
+		{name: "missing under go test", err: notExist, testSrcDir: "", want: false},
+		{name: "missing under Bazel", err: notExist, testSrcDir: "/srcdir", want: true},
+		{name: "permission denied under Bazel", err: &fs.PathError{Op: "open", Path: releaseWorkflowPath, Err: fs.ErrPermission}, testSrcDir: "/srcdir", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := skipMissingReleaseWorkflow(tc.err, tc.testSrcDir); got != tc.want {
+				t.Errorf("skipMissingReleaseWorkflow(%v, %q) = %v, want %v", tc.err, tc.testSrcDir, got, tc.want)
+			}
+		})
 	}
 }
