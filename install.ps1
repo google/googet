@@ -1,20 +1,29 @@
 # Sets the owner and permissions of the GooGet root, then adds it to the
 # machine GooGetRoot and Path environment variables.
 #
-# The root is trusted if its owner is Administrators, SYSTEM or
-# TrustedInstaller and its DACL is protected, holds the entries in
-# $rootAccess (canonicalRootACEs in install_script_test.go) and gives no one
-# else more than read access; see Get-GooGetRootDaclProblem. A repair sets
-# an untrusted owner to Administrators and replaces an untrusted DACL with
-# the canonical entries and the earlier ones that give at most read access.
-# The direct entries of the root and of its repos and cache directories are
-# then checked and repaired too; see Invoke-GooGetEntryCheck. Only
-# well-known SIDs are used because account names are localized.
+# Every ancestor directory of the root is checked to be a regular, non-reparse
+# directory before creating or modifying the root, as system.PrepareRoot does.
+# These are point-in-time path checks: they don't check who owns or can write
+# an ancestor. The root is trusted if its
+# owner is Administrators, SYSTEM or TrustedInstaller and its DACL is
+# protected, holds the entries in $rootAccess (canonicalRootACEs in
+# install_script_test.go) and gives no one else more than read access; see
+# Get-GooGetRootDaclProblem. A repair sets an untrusted owner to Administrators
+# and replaces an untrusted DACL with the canonical entries and the earlier
+# ones that give at most read access. The direct entries of the root and of its
+# repos and cache directories are then checked and repaired too (replacing
+# untrusted regular files in the root and repos by copy, removing untrusted
+# regular files in cache, and repairing directories and active self-upgrade
+# backups in place); see Invoke-GooGetEntryCheck. A replace that fails before
+# its copy is promoted puts the original back, unless this run already changed
+# the original's owner or DACL. Directories are repaired in place, so an open
+# handle to a directory keeps the access it had. Only well-known SIDs are used
+# because account names are localized.
 #
 # The script must run under PowerShell Constrained Language Mode, so it uses
-# only cmdlets, operators, core types, CimCmdlets, icacls.exe, fsutil.exe and
-# reg.exe. install_script_test.go checks this statically, and the Windows
-# tests run the script in that mode.
+# only cmdlets, operators, core types, CimCmdlets, icacls.exe, fsutil.exe,
+# fc.exe and reg.exe. install_script_test.go checks this statically, and the
+# Windows tests run the script in that mode.
 param(
   [string]$GooGetRoot = "${env:ProgramData}\GooGet",
   # Leaves the machine GooGetRoot and Path variables unchanged.
@@ -32,6 +41,7 @@ Import-Module -Name (Join-Path (Join-Path $PSHOME 'Modules') 'Microsoft.PowerShe
 # variables.
 $icacls = $null
 $fsutil = $null
+$fc = $null
 $reg = $null
 $programFiles = $null
 $cimImported = $false
@@ -109,13 +119,29 @@ $aclDirectoryAces = @(ConvertTo-GooGetAces $aclDirectoryAccess)
 # creates in Program Files.
 $aclDirectoryPrefix = 'GooGetAcl'
 
-# FILE_ATTRIBUTE_DIRECTORY and FILE_ATTRIBUTE_REPARSE_POINT.
+# FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, and
+# FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM.
 $directoryAttribute = 0x10
 $reparsePointAttribute = 0x400
+$protectedFileAttributes = 0x7
 
-# The subdirectories of the root whose direct entries Repair-GooGetEntries
-# checks, as well as those of the root.
-$entrySubdirectories = @('repos', 'cache')
+# Subdirectories of the root whose direct entries Repair-GooGetEntries checks,
+# mapped to how untrusted regular files inside them are handled: 'Replace'
+# moves the file aside and writes a fresh copy; 'Remove' deletes it.
+$entrySubdirectoryPolicies = @{
+  repos = 'Replace'
+  cache = 'Remove'
+}
+
+# Active self-upgrade backup executables in the root are image-mapped until
+# commit or reboot and are repaired in place rather than renamed or removed.
+$selfUpgradeBackupPattern = '\.googet-bak[0-9]+$'
+# Staging and moved-aside artifacts left behind by an interrupted file repair.
+$repairTmpSuffix = '.googet-tmp-'
+$repairOldSuffix = '.googet-repair-'
+$repairTmpPattern = '\.googet-tmp-[0-9]+$'
+$repairOldPattern = '^(.*)\.googet-repair-[0-9]+$'
+$entryResetWarningReason = 'Explicit entries are replaced with permissions inherited from the parent directory.'
 
 $reservedNamePattern = '^(CON|PRN|AUX|NUL|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3]|CONIN\$|CONOUT\$) *(\..*)?$'
 
@@ -211,15 +237,97 @@ function Assert-RegularDirectory([string]$path) {
   }
 }
 
+# Throws if the directory listing item $item for $path is not a regular,
+# non-reparse file.
+function Assert-RegularFileItem([string]$path, $item) {
+  $attrs = [int]$item.Attributes
+  if ((($attrs -band $directoryAttribute) -ne 0) -or (($attrs -band $reparsePointAttribute) -ne 0)) {
+    throw "Refusing to use $path because it is not a regular file (attributes: $($item.Attributes))."
+  }
+}
+
 function Assert-RegularFileIfPresent([string]$path) {
   $item = Get-ExistingItem $path
   if ($null -eq $item) {
     return
   }
-  $attrs = [int]$item.Attributes
-  if ((($attrs -band $directoryAttribute) -ne 0) -or (($attrs -band $reparsePointAttribute) -ne 0)) {
-    throw "Refusing to use $path because it is not a regular file (attributes: $($item.Attributes))."
+  Assert-RegularFileItem $path $item
+}
+
+# Returns every strict ancestor directory of $path (a canonical path returned
+# by Resolve-GooGetRootPath), from the volume root down to its parent. Throws
+# if $path is not in canonical X:\segment... form.
+function Get-GooGetAncestorDirs([string]$path) {
+  if ($path -notmatch '\A([A-Za-z]:)\\(.+)\z') {
+    throw "Refusing to inspect ancestors of non-canonical path: $path"
   }
+  $prefix = $Matches[1]
+  $rest = $Matches[2]
+  if ($rest -match '\A\\|\\\z|\\\\') {
+    throw "Refusing to inspect ancestors of non-canonical path: $path"
+  }
+  $segments = @($rest -split '\\')
+  foreach ($segment in $segments) {
+    if (-not (Test-PathSegment $segment)) {
+      throw "Refusing to inspect ancestors of non-canonical path: $path"
+    }
+  }
+  $ancestors = @("$prefix\")
+  $current = $prefix
+  for ($i = 0; $i -lt ($segments.Count - 1); $i++) {
+    $current = "$current\$($segments[$i])"
+    $ancestors += $current
+  }
+  return $ancestors
+}
+
+# Verifies that every strict ancestor directory of $path (from the volume root
+# to its parent) is a regular, non-reparse directory. When -AllowMissing is
+# set, stops at the first non-existent intermediate directory so New-Item can
+# create missing parents only under trusted existing ancestors. The volume root
+# itself must always exist.
+function Assert-GooGetAncestors([string]$path, [switch]$AllowMissing) {
+  $ancestors = @(Get-GooGetAncestorDirs $path)
+  for ($i = 0; $i -lt $ancestors.Count; $i++) {
+    $dir = $ancestors[$i]
+    if ($i -eq 0) {
+      $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
+    } else {
+      $item = Get-ExistingItem $dir
+    }
+    if ($null -eq $item) {
+      if ($AllowMissing -and ($i -gt 0)) {
+        break
+      }
+      throw "Refusing to use $path because parent directory $dir does not exist."
+    }
+    $attrs = [int]$item.Attributes
+    if ((($attrs -band $directoryAttribute) -eq 0) -or (($attrs -band $reparsePointAttribute) -ne 0)) {
+      throw "Refusing to use $path because parent directory $dir is not a regular directory (attributes: $($item.Attributes))."
+    }
+  }
+}
+
+# Verifies that $path exists as a regular, non-reparse file, returning its
+# directory item.
+function Assert-RegularFile([string]$path) {
+  $item = Get-ExistingItem $path
+  if ($null -eq $item) {
+    throw "Refusing to use $path because it does not exist."
+  }
+  Assert-RegularFileItem $path $item
+  return $item
+}
+
+# Verifies that $path exists as a regular, non-reparse file with a single hard
+# link, returning its directory item.
+function Assert-RegularSingleLinkFile([string]$path) {
+  $item = Assert-RegularFile $path
+  $links = Get-GooGetLinkCount $path
+  if ($links -ne 1) {
+    throw "Refusing to use $path because it has $links hard links. Remove it and run install.ps1 again."
+  }
+  return $item
 }
 
 # Checks that the existing directory $path is not a volume root and that
@@ -761,6 +869,7 @@ function Set-GooGetRootDacl([string]$root, [string[]]$aces) {
     if (($content.Count -ne 2) -or ($content[0] -cne $lines[0]) -or ($content[1] -cne $lines[1])) {
       throw "Permissions on $root were not applied (unexpected content in $file)."
     }
+    Assert-GooGetAncestors $root
     Assert-RegularDirectory $root
     Invoke-GooGetIcacls $split.Parent @('/restore', $file) $root
     $written = $true
@@ -806,6 +915,8 @@ function Remove-GooGetRootDeny([string]$root, $keep) {
     return
   }
   try {
+    Assert-GooGetAncestors $root
+    Assert-RegularDirectory $root
     Invoke-GooGetIcacls $root @('/remove:d', "*$everyoneSid")
   } catch {
     Write-Host "Could not remove the deny entry for Everyone from ${root}: $($_.Exception.Message)"
@@ -855,24 +966,326 @@ function Get-GooGetEntryProblems([string]$path, $item) {
   return $problems
 }
 
-# Checks the direct entries of $root, then those of its subdirectories named
-# in $entrySubdirectories, which are checked first as entries of $root. If
-# $repair is set, an entry with an untrusted owner or untrusted DACL gets the
-# owner Administrators, an entry with an untrusted DACL then gets only the
-# entries it inherits, and the function returns whether it changed anything;
-# otherwise an entry that is not trusted fails the check. Deeper entries are
-# not checked, and links are refused, never followed.
+# Allocates a non-colliding sibling path in $directory with the given $prefix,
+# retrying a bounded number of times over Get-Random.
+function New-GooGetUniqueSiblingPath([string]$directory, [string]$prefix) {
+  for ($attempt = 0; $attempt -lt 32; $attempt++) {
+    $candidate = "$directory\$prefix$(Get-Random)"
+    if ($null -eq (Get-ExistingItem $candidate)) {
+      return $candidate
+    }
+  }
+  throw "Could not allocate a unique temporary path in $directory for prefix $prefix."
+}
+
+# Repairs an entry's owner and DACL in place without recursion.
+function Repair-GooGetInPlaceEntry([string]$path, $problems, $inheritedKept) {
+  # Taking ownership before /reset gives Administrators implicit
+  # WRITE_DAC even when the entry is owned by SYSTEM or TrustedInstaller
+  # and its DACL omits WRITE_DAC for Administrators.
+  if ($problems.Owner -or $problems.Dacl) {
+    Invoke-GooGetIcacls $path @('/setowner', "*$administratorsSid")
+  }
+  if ($problems.Dacl) {
+    Write-GooGetRemovedAceWarnings $path $problems.Sddl $inheritedKept $entryResetWarningReason
+    Invoke-GooGetIcacls $path @('/reset')
+  }
+}
+
+# Verifies that a newly created staging file at $path has a trusted owner and
+# DACL, repairing it in isolation if needed and throwing if it stays untrusted.
+# Under a token whose default owner is not Administrators, a newly created file
+# can be owned by that user or expand an inherit-only CREATOR OWNER ACE.
+function Repair-GooGetStagedFile([string]$path) {
+  $item = Assert-RegularFile $path
+  $problems = Get-GooGetEntryProblems $path $item
+  if (-not ($problems.Owner -or $problems.Dacl)) {
+    return
+  }
+  Invoke-GooGetIcacls $path @('/setowner', "*$administratorsSid")
+  if ($problems.Dacl) {
+    Invoke-GooGetIcacls $path @('/reset')
+  }
+  $item = Assert-RegularFile $path
+  $problems = Get-GooGetEntryProblems $path $item
+  if ($problems.Owner -or $problems.Dacl) {
+    $problem = if ($problems.Owner) { $problems.Owner } else { $problems.Dacl }
+    throw "Permissions on $path were not applied ($problem)."
+  }
+}
+
+# Reports whether $path (a path with a parent, as accepted by Split-GooGetPath)
+# has a repair-artifact leaf name (*.googet-tmp-N or *.googet-repair-N).
+function Test-GooGetRepairArtifactName([string]$path) {
+  $leaf = (Split-GooGetPath $path).Leaf
+  return ($leaf -match $repairTmpPattern) -or ($leaf -match $repairOldPattern)
+}
+
+# Takes ownership of the file $path and resets its DACL to the inherited
+# entries. Refuses paths that do not have a repair artifact name
+# (*.googet-repair-N or *.googet-tmp-N). $path is checked to be a regular
+# single-link file before and after, because a DACL is shared by every hard
+# link of a file. If $state is provided, $state.Touched is set once the owner
+# has changed, so callers know the file may now look trusted.
+function Reset-GooGetIsolatedFile([string]$path, $state = $null) {
+  if (-not (Test-GooGetRepairArtifactName $path)) {
+    throw "Refusing to reset permissions on non-artifact path $path."
+  }
+  $null = Assert-RegularSingleLinkFile $path
+  Invoke-GooGetIcacls $path @('/setowner', "*$administratorsSid")
+  if ($null -ne $state) {
+    $state.Touched = $true
+  }
+  Invoke-GooGetIcacls $path @('/reset')
+  $null = Assert-RegularSingleLinkFile $path
+}
+
+# Deletes regular file $path (whose directory listing item is $item), verifying
+# via $item that $path is a regular, non-reparse file. Callers deleting
+# untrusted files must first verify single-link status. Omits -Force when none
+# of ReadOnly, Hidden or System are set because Remove-Item -Force writes file
+# attributes before deleting, which fails when Administrators lacks
+# FILE_WRITE_ATTRIBUTES even though parent FILE_DELETE_CHILD allows deletion.
+# When those attributes are set, -AllowReset is passed and $path is at a repair
+# artifact name, a failed delete is retried once after Reset-GooGetIsolatedFile
+# gives Administrators that access. A protected live file (for example in
+# cache) whose delete fails is not reset, so the run fails without making it
+# look trusted. Other failures are rethrown unchanged.
+function Remove-GooGetRegularFile([string]$path, $item, [switch]$AllowReset) {
+  if ($null -eq $item) {
+    throw "Refusing to remove $path because its directory item is missing."
+  }
+  Assert-RegularFileItem $path $item
+  if (([int]$item.Attributes -band $protectedFileAttributes) -eq 0) {
+    Remove-Item -LiteralPath $path -ErrorAction Stop
+    return
+  }
+  try {
+    Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+  } catch {
+    if ((-not $AllowReset) -or (-not (Test-GooGetRepairArtifactName $path))) {
+      throw
+    }
+    Reset-GooGetIsolatedFile $path
+    Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+  }
+}
+
+# Renames the moved-aside original $old back to $name, the leaf of $path, after
+# a replace that did not promote its copy, so a failed repair leaves the file
+# where it was and the next run retries it. It does nothing if $path
+# reappeared or $old is gone. It never restores a file whose owner this run
+# changed ($touched): that file would look trusted while a handle opened before
+# the repair could still write to it, so it is left at $old, which the next run
+# refuses as an orphan (or if a file with different contents is later created at
+# $path). Failures are reported, not thrown, so the error that stopped the
+# repair is the one reported.
+function Restore-GooGetMovedAsideFile([string]$old, [string]$path, [string]$name, $touched) {
+  try {
+    if ($null -ne (Get-ExistingItem $path)) {
+      return
+    }
+    $oldItem = Get-ExistingItem $old
+    if ($null -eq $oldItem) {
+      return
+    }
+    if ($touched) {
+      Write-Host "Left $old in place because its permissions were reset during the failed repair. Close any program that has it open, rename it back to $path and run install.ps1 again."
+      return
+    }
+    Assert-RegularFileItem $old $oldItem
+    Rename-Item -LiteralPath $old -NewName $name -Force -ErrorAction Stop
+  } catch {
+    Write-Host "Could not restore $old to ${path}: $($_.Exception.Message) Rename it back to $path and run install.ps1 again."
+  }
+}
+
+# Replaces an untrusted regular file at $path by moving the original aside,
+# copying its bytes into a fresh file, verifying the new file's owner and DACL
+# before promotion, promoting it to $path, and deleting the moved-aside
+# original. Pre-existing writable handles move with the renamed original or
+# block Rename-Item, so no untrusted handle remains on $path. If the copy fails
+# with PermissionDenied, the moved-aside original is reset with
+# Reset-GooGetIsolatedFile and copied once more; other copy failures (such as a
+# sharing violation or full disk) are rethrown so the original is restored
+# untouched. Any failure after the original is moved aside and before the copy
+# is promoted removes the copy and restores the original with
+# Restore-GooGetMovedAsideFile; a failure after promotion leaves the
+# moved-aside original for the next run to remove once verified to match the
+# live file.
+function Repair-GooGetRegularFile([string]$path, $problems, $fileInherited) {
+  $split = Split-GooGetPath $path
+  $directory = $split.Parent
+  $name = $split.Leaf
+  Write-GooGetRemovedAceWarnings $path $problems.Sddl $fileInherited $entryResetWarningReason
+  $old = New-GooGetUniqueSiblingPath $directory "$name$repairOldSuffix"
+  $oldLeaf = (Split-GooGetPath $old).Leaf
+  Rename-Item -LiteralPath $path -NewName $oldLeaf -Force -ErrorAction Stop
+  $tmp = $null
+  $promoted = $false
+  $oldReset = @{ Touched = $false }
+  try {
+    $null = Assert-RegularSingleLinkFile $old
+    $tmp = New-GooGetUniqueSiblingPath $directory "$name$repairTmpSuffix"
+    try {
+      Copy-Item -LiteralPath $old -Destination $tmp -Force -ErrorAction Stop
+    } catch {
+      if ($_.CategoryInfo.Category -ne 'PermissionDenied') {
+        throw
+      }
+      Write-Host "Could not copy ${old}: $($_.Exception.Message) Resetting its permissions and copying it again."
+      Reset-GooGetIsolatedFile $old $oldReset
+      Copy-Item -LiteralPath $old -Destination $tmp -Force -ErrorAction Stop
+    }
+    Repair-GooGetStagedFile $tmp
+    if ($null -ne (Get-ExistingItem $path)) {
+      throw "Refusing to replace $path because an entry reappeared during repair."
+    }
+    Rename-Item -LiteralPath $tmp -NewName $name -Force -ErrorAction Stop
+    $promoted = $true
+    # Refresh $old's item so attribute changes during copy/staging still select -Force.
+    $oldItem = Get-ExistingItem $old
+    Remove-GooGetRegularFile $old $oldItem -AllowReset
+  } finally {
+    if (-not $promoted) {
+      if ($null -ne $tmp) {
+        try {
+          $tmpItem = Get-ExistingItem $tmp
+          if ($null -ne $tmpItem) {
+            Remove-GooGetRegularFile $tmp $tmpItem -AllowReset
+          }
+        } catch {
+          Write-Host "Could not remove temporary file ${tmp}: $($_.Exception.Message)"
+        }
+      }
+      Restore-GooGetMovedAsideFile $old $path $name $oldReset.Touched
+    }
+  }
+}
+
+# Reports whether $leftPath and $rightPath have identical bytes using fc.exe /B,
+# throwing on any exit code other than 0 (identical) or 1 (different). Uses
+# fc.exe from System32 rather than Get-FileHash (a script function in Windows
+# PowerShell 5.1 that fails under Constrained Language Mode) or bare fc
+# (PowerShell's Format-Custom alias). Output is discarded so large diffs do not
+# flood the host. The inner block sets ErrorActionPreference to Continue
+# (Windows PowerShell 5.1 turns redirected native stderr under Stop into a
+# terminating error) and disables PSNativeCommandUseErrorActionPreference
+# (PowerShell 7.3+ callers with it enabled would otherwise throw on exit code 1
+# or 2). $global:LASTEXITCODE is seeded to -1 rather than 0 so an unupdated exit
+# code fails closed instead of matching identical, and reset to 0 in finally so
+# non-zero results do not leak to the caller.
+function Invoke-GooGetFileCompare([string]$leftPath, [string]$rightPath) {
+  if (-not $fc) {
+    $fc = Get-GooGetSystemTool 'fc.exe'
+    $script:fc = $fc
+  }
+  try {
+    & {
+      $ErrorActionPreference = 'Continue'
+      $PSNativeCommandUseErrorActionPreference = $false
+      $global:LASTEXITCODE = -1
+      & $fc /B $leftPath $rightPath *>$null
+    }
+    $exitCode = $global:LASTEXITCODE
+  } finally {
+    $global:LASTEXITCODE = 0
+  }
+  # Guard with -is [int] because PowerShell coerces $false -eq 0, $true -eq 1
+  # and '0' -eq 0.
+  if ($exitCode -is [int]) {
+    if ($exitCode -eq 0) {
+      return $true
+    }
+    if ($exitCode -eq 1) {
+      return $false
+    }
+  }
+  throw "Could not compare $leftPath and ${rightPath}: fc.exe exited with code $exitCode."
+}
+
+# Reports whether the regular files at $leftPath and $rightPath (with directory
+# listing items $leftItem and $rightItem) have the same length and bytes.
+# Returns $false when either length is $null or differs, and throws if fc.exe
+# cannot compare the files. Always invokes Invoke-GooGetFileCompare when lengths
+# match (including 0) so stale cached directory-entry sizes cannot skip reading.
+function Test-GooGetSameFileContent([string]$leftPath, $leftItem, [string]$rightPath, $rightItem) {
+  if (($null -eq $leftItem.Length) -or ($null -eq $rightItem.Length) -or ($leftItem.Length -ne $rightItem.Length)) {
+    return $false
+  }
+  return Invoke-GooGetFileCompare $leftPath $rightPath
+}
+
+# Handles leftover .googet-tmp-* and .googet-repair-* files in Replace
+# directories. Callers must first verify via Get-GooGetEntryProblems that $item
+# is a regular, non-reparse, single-link file before invoking cleanup. Returns
+# $true if the file was a leftover artifact that was removed, $false if it is
+# not a repair artifact, or throws on verify-mode remnants, orphaned
+# .googet-repair-* files, and .googet-repair-* files whose contents differ from
+# the live regular file.
+function Invoke-GooGetRepairArtifactCheck([string]$directory, $item, $repair) {
+  $name = $item.Name
+  $path = "$directory\$name"
+  if ($name -match $repairTmpPattern) {
+    if (-not $repair) {
+      throw "Refusing to use $path because a temporary repair file remains after repair."
+    }
+    Write-Host "Removing leftover repair file $path."
+    Remove-GooGetRegularFile $path $item -AllowReset
+    return $true
+  }
+  if (-not ($name -match $repairOldPattern)) {
+    return $false
+  }
+  if (-not $repair) {
+    throw "Refusing to use $path because a moved-aside repair file remains after repair."
+  }
+  $liveName = $Matches[1]
+  if (-not (Test-PathSegment $liveName)) {
+    throw "Refusing to continue because orphaned repair file $path has no valid live file. Inspect or remove it and run install.ps1 again."
+  }
+  $livePath = "$directory\$liveName"
+  $liveItem = Get-ExistingItem $livePath
+  if (($null -eq $liveItem) -or (([int]$liveItem.Attributes -band ($directoryAttribute -bor $reparsePointAttribute)) -ne 0)) {
+    throw "Refusing to continue because orphaned repair file $path exists without $livePath. Inspect or restore it and run install.ps1 again."
+  }
+  if (-not (Test-GooGetSameFileContent $path $item $livePath $liveItem)) {
+    throw "Refusing to remove leftover repair file $path because its contents differ from $livePath. Inspect both files, remove or restore $path and run install.ps1 again."
+  }
+  Write-Host "Removing leftover repair file $path."
+  Remove-GooGetRegularFile $path $item -AllowReset
+  return $true
+}
+
+# Checks the direct entries of $root, then those of its subdirectories in
+# $entrySubdirectoryPolicies, which are checked first as entries of $root. If
+# $repair is set, untrusted directories and active self-upgrade backups in the
+# root are repaired in place, untrusted regular files in 'Replace' directories
+# ($root and repos) are replaced by copy, untrusted regular files in 'Remove'
+# directories (cache) are deleted, leftover repair files are cleaned up or
+# refused if orphaned or differing from the live file, and the function returns whether it changed anything;
+# otherwise any untrusted entry or leftover repair file fails the check. Deeper
+# entries are not checked, and links are refused, never followed.
 function Invoke-GooGetEntryCheck([string]$root, $repair) {
   $changed = $false
-  $directories = @($root)
+  $directories = @(@{ Path = $root; Policy = 'Replace'; IsRoot = $true })
   for ($i = 0; $i -lt $directories.Count; $i++) {
-    $directory = $directories[$i]
+    $directory = $directories[$i].Path
+    $policy = $directories[$i].Policy
+    $isRootDir = $directories[$i].IsRoot
     $parentAces = $null
     $fileInherited = $null
     $dirInherited = $null
     foreach ($item in @(Get-ChildItem -LiteralPath $directory -Force)) {
       $path = "$directory\$($item.Name)"
+      $isDirectory = ([int]$item.Attributes -band $directoryAttribute) -ne 0
+      # Always run Get-GooGetEntryProblems before artifact cleanup so reparse
+      # points and multi-hard-link files are rejected before removal runs.
       $problems = Get-GooGetEntryProblems $path $item
+      if ((-not $isDirectory) -and ($policy -ceq 'Replace') -and (Invoke-GooGetRepairArtifactCheck $directory $item $repair)) {
+        $changed = $true
+        continue
+      }
       $problem = $problems.Dacl
       if ($problems.Owner) {
         $problem = $problems.Owner
@@ -881,29 +1294,32 @@ function Invoke-GooGetEntryCheck([string]$root, $repair) {
         throw "Permissions on $path were not applied ($problem)."
       }
       if ($problem) {
-        Write-Host "Setting permissions on $path ($problem)."
-        # Taking ownership before /reset gives Administrators implicit
-        # WRITE_DAC even when the entry is owned by SYSTEM or TrustedInstaller
-        # and its DACL omits WRITE_DAC for Administrators.
-        if ($problems.Owner -or $problems.Dacl) {
-          Invoke-GooGetIcacls $path @('/setowner', "*$administratorsSid")
+        $isSelfUpgradeBackup = $isRootDir -and ($item.Name -match $selfUpgradeBackupPattern)
+        $isRemove = $policy -ceq 'Remove'
+        $replacingFile = (-not $isDirectory) -and (-not $isSelfUpgradeBackup) -and (-not $isRemove)
+        if (($problems.Dacl -or $replacingFile) -and ($null -eq $parentAces) -and ($isDirectory -or (-not $isRemove))) {
+          $parentParsed = ConvertFrom-GooGetSddl (Get-GooGetRootSddl $directory)
+          $parentAces = if ($null -ne $parentParsed) { @($parentParsed.Aces) } else { @() }
+          $fileInherited = @(Get-GooGetInheritedAces $parentAces $false)
+          $dirInherited = @(Get-GooGetInheritedAces $parentAces $true)
         }
-        if ($problems.Dacl) {
-          if ($null -eq $parentAces) {
-            $parentParsed = ConvertFrom-GooGetSddl (Get-GooGetRootSddl $directory)
-            $parentAces = if ($null -ne $parentParsed) { @($parentParsed.Aces) } else { @() }
-            $fileInherited = @(Get-GooGetInheritedAces $parentAces $false)
-            $dirInherited = @(Get-GooGetInheritedAces $parentAces $true)
-          }
-          $isDirectory = ([int]$item.Attributes -band $directoryAttribute) -ne 0
-          $inheritedKept = if ($isDirectory) { $dirInherited } else { $fileInherited }
-          Write-GooGetRemovedAceWarnings $path $problems.Sddl $inheritedKept 'Explicit entries are replaced with permissions inherited from the parent directory.'
-          Invoke-GooGetIcacls $path @('/reset')
+        if ($isDirectory) {
+          Write-Host "Setting permissions on $path ($problem)."
+          Repair-GooGetInPlaceEntry $path $problems $dirInherited
+        } elseif ($isSelfUpgradeBackup) {
+          Write-Host "Setting permissions on $path ($problem)."
+          Repair-GooGetInPlaceEntry $path $problems $fileInherited
+        } elseif ($isRemove) {
+          Write-Host "Removing untrusted cache file $path ($problem)."
+          Remove-GooGetRegularFile $path $item
+        } else {
+          Write-Host "Replacing untrusted file $path ($problem)."
+          Repair-GooGetRegularFile $path $problems $fileInherited
         }
         $changed = $true
       }
-      if (($i -eq 0) -and ($entrySubdirectories -contains $item.Name) -and (([int]$item.Attributes -band $directoryAttribute) -ne 0)) {
-        $directories += $path
+      if ($isRootDir -and $isDirectory -and ($null -ne $entrySubdirectoryPolicies[$item.Name])) {
+        $directories += @{ Path = $path; Policy = $entrySubdirectoryPolicies[$item.Name]; IsRoot = $false }
       }
     }
   }
@@ -929,6 +1345,7 @@ function Assert-GooGetRootAcl([string]$root) {
 
 function Set-GooGetRootPermissions([string]$root) {
   $root = Resolve-GooGetRootPath $root
+  Assert-GooGetAncestors $root -AllowMissing
   $created = $false
   if ($null -eq (Get-ExistingItem $root)) {
     New-Item -ItemType Directory -Path $root | Out-Null
@@ -936,6 +1353,7 @@ function Set-GooGetRootPermissions([string]$root) {
     Write-Host "Created $root."
   }
   $googetExe = "$root\googet.exe"
+  Assert-GooGetAncestors $root
   Assert-RegularDirectory $root
   Assert-RegularFileIfPresent $googetExe
   Assert-ResolvedPath $root
@@ -1003,8 +1421,9 @@ function Set-GooGetRootPermissions([string]$root) {
     throw "Refusing to use $root because entries were added to it before its permissions were set."
   }
   Repair-GooGetEntries $root
-  # The ACL read-back follows a reparse point, so recheck the root and
-  # googet.exe before updating the environment.
+  # The ACL read-back follows a reparse point, so recheck the ancestors, root
+  # and googet.exe before updating the environment.
+  Assert-GooGetAncestors $root
   Assert-RegularDirectory $root
   Assert-RegularFileIfPresent $googetExe
 }

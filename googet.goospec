@@ -1,6 +1,6 @@
 {{/* .github/workflows/release.yml takes the release notes from the first releaseNotes entry, which must start with the version, and the indented entries after it; keep their format. */ -}}
 {{/* .github/workflows/release.yml reads the version from the next line; keep its format. */ -}}
-{{$version := "3.5.1@0" -}}
+{{$version := "3.5.2@0" -}}
 {{/* Pass -var:arch=arm64 to goopack to build the arm64 package; any other arch fails to build. */ -}}
 {{$arch := "x86_64" -}}{{$goarch := "amd64" -}}
 {{if .arch}}{{$arch = .arch}}{{end -}}
@@ -21,6 +21,11 @@
     "path": "install.ps1"
   },
   "releaseNotes": [
+    "3.5.2  - Change: install.ps1 now refuses a GooGetRoot with a reparse point (such as a junction or symbolic link) in any parent directory. For untrusted regular files, it deletes those in cache and replaces those in the root and repos directories (except active self-upgrade backups) by moving them aside and copying into a new file instead of repairing permissions in place, failing closed if a leftover moved-aside file has no live file or differs from the live file.",
+    "       - Change: Package extraction now rejects archives with tar entry types other than directory, regular file or PAX global header (including symlinks, hard links, devices, FIFOs and GNU sparse entries); verification rejects non-regular verify command entries and skips PAX global headers. Extracted regular files always get owner read and write permissions so retries recover from read-only files, goopack normalizes packed file modes, existing non-regular target paths are rejected, and re-extraction replaces existing regular files exclusively instead of truncating them in place (honoring the process umask on Unix; existing ownership, ACLs and hard links are not preserved).",
+    "       - Fix: 'googet verify' now runs the verify command only after the package matches its recorded SHA-256 checksum when one is present (staging next to the target), saves redownloaded packages to the cache, and fails without downloading when a redownload has no recorded checksum.",
+    "       - Fix: 'googet install -sources' no longer fails when a dependency is already satisfied by an installed package or provider absent from the listed sources, and -dry_run and the install prompt no longer list already-satisfied dependencies.",
+    "       - Fix: On Windows, googet now resolves Windows PowerShell from the system directory instead of PATH (failing closed if it cannot be resolved) and resets PSModulePath from the machine registry before launching it for scripts and MSIX installs and uninstalls, so PowerShell 7 module paths and user-scoped modules do not leak into child Windows PowerShell processes.",
     "3.5.1  - Fix: install.ps1 now preserves unexpanded %VAR% entries and the registry value type when adding GooGetRoot to the machine Path, does not add the root again when %GooGetRoot% already expands to it, and fails closed if the machine Path is missing, unreadable or inconsistent.",
     "3.5.0  - Feat: Retry stalled and failed package downloads. The stalltimeout googet.conf option (default 2m) sets how long a download may receive no data before it is retried.",
     "       - Feat: Installers, uninstallers and verify commands run in a Windows Job Object (a process group on Linux and macOS), so a timeout or interrupt also stops the processes they started; on Windows they also stop if googet exits. The installtimeout option (default 4h, 0 disables) stops a command that runs longer.",
