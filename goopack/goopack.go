@@ -230,6 +230,9 @@ func writeFiles(tw *tar.Writer, fm fileMap) error {
 			if err != nil {
 				return err
 			}
+			// Strip special mode bits and ensure owner read+write permissions so
+			// retry extractions do not fail on read-only files across Windows and Unix.
+			fih.Mode = (fih.Mode & 0777) | 0600
 			fih.Name = filepath.ToSlash(fpath)
 			if err := tw.WriteHeader(fih); err != nil {
 				return err

@@ -39,6 +39,15 @@ import (
 	"google.golang.org/api/googleapi"
 )
 
+var (
+	// ErrNonRegularFile indicates that a download or extraction target exists as
+	// a non-regular file or names an empty or directory-like path.
+	ErrNonRegularFile = errors.New("non-regular file")
+	// ErrUnsupportedTarEntry indicates that a package archive contains a
+	// disallowed tar entry type.
+	ErrUnsupportedTarEntry = errors.New("unsupported tar entry")
+)
+
 // maxAttempts is how many times Package tries a download before giving up.
 // The partial file of an HTTP download is kept, so a later run resumes it.
 const maxAttempts = 3
@@ -51,8 +60,8 @@ var retryDelay = func(retry int) time.Duration {
 // Package downloads a package from the given url,
 // the provided SHA256 checksum will be checked during download.
 // A failed or stalled download is tried up to maxAttempts times in all,
-// unless the failure is permanent, such as a 404. An HTTP download resumes
-// from the partial file when the server supports it.
+// unless the failure is permanent (such as a 404) or wraps ErrNonRegularFile.
+// An HTTP download resumes from the partial file when the server supports it.
 func Package(ctx context.Context, pkgURL, dst, chksum string, downloader *client.Downloader) error {
 	isGCSURL, bucket, object := goolib.SplitGCSUrl(pkgURL)
 	try := func() error {
@@ -66,7 +75,7 @@ func Package(ctx context.Context, pkgURL, dst, chksum string, downloader *client
 	}
 	for attempt := 1; ; attempt++ {
 		err := try()
-		if err == nil || ctx.Err() != nil || attempt == maxAttempts || IsPermanent(err) || errors.Is(err, errNotRegularFile) {
+		if err == nil || ctx.Err() != nil || attempt == maxAttempts || IsPermanent(err) || errors.Is(err, ErrNonRegularFile) {
 			return err
 		}
 		d := retryDelay(attempt)
@@ -358,14 +367,10 @@ func download(r io.Reader, size int64, dst, chksum string) (err error) {
 	return nil
 }
 
-// errNotRegularFile is returned when a download destination exists but is not
-// a regular file, so it is left in place rather than replaced.
-var errNotRegularFile = errors.New("not a regular file")
-
 // checkReplaceable reports whether a download may replace dst. It returns nil
 // when dst is missing or is a regular file. When dst is a directory, symlink or
 // anything else other than a regular file, it returns an error wrapping
-// errNotRegularFile. Any other error from Lstat is returned as is.
+// ErrNonRegularFile. Any other error from Lstat is returned as is.
 func checkReplaceable(dst string) error {
 	fi, err := oswrap.Lstat(dst)
 	if errors.Is(err, os.ErrNotExist) {
@@ -375,7 +380,7 @@ func checkReplaceable(dst string) error {
 		return err
 	}
 	if !fi.Mode().IsRegular() {
-		return fmt.Errorf("not replacing download destination %s: %w", dst, errNotRegularFile)
+		return fmt.Errorf("not replacing download destination %s: %w", dst, ErrNonRegularFile)
 	}
 	return nil
 }
@@ -385,7 +390,7 @@ func checkReplaceable(dst string) error {
 // returned, so a mistaken destination is never deleted.
 func removeFile(dst string) error {
 	if err := checkReplaceable(dst); err != nil {
-		if errors.Is(err, errNotRegularFile) {
+		if errors.Is(err, ErrNonRegularFile) {
 			logger.Errorf("Refusing to remove %s: it isn't a regular file", dst)
 		}
 		return err
@@ -402,8 +407,59 @@ func ExtractDir(src string) string {
 	return strings.TrimSuffix(src, filepath.Ext(src))
 }
 
-// ExtractPkg takes a path to a package and extracts it to a directory based on the
-// package name, it returns the path to the extracted directory.
+// ExtractRegularFile writes a regular file from r to path with owner read and
+// write permissions guaranteed (mode.Perm() | 0600). Empty paths, directory-like
+// paths (ending in a path separator or with base "." or ".."), and an existing
+// non-regular final path component (such as a symlink or directory) are
+// refused with an error wrapping ErrNonRegularFile before creating directories,
+// removing existing entries, or opening the target. Only the final path
+// component is checked; existing parent directories are used as they are.
+// Existing regular files are removed before exclusive recreation
+// (O_CREATE|O_EXCL) so retry extractions recover from read-only files (Go's
+// Windows os.Remove clears FILE_ATTRIBUTE_READONLY), enforce creating a new
+// regular file rather than truncating in place (existing ownership, ACLs and
+// hard links are not preserved), honor process umask and drop stale special
+// bits on Unix. On Windows, a file held open with FILE_SHARE_DELETE under
+// legacy delete semantics may remain delete-pending after removal and cause the
+// subsequent exclusive create to fail.
+func ExtractRegularFile(path string, mode os.FileMode, r io.Reader) error {
+	base := filepath.Base(path)
+	if path == "" || os.IsPathSeparator(path[len(path)-1]) || base == "." || base == ".." {
+		return fmt.Errorf("refusing to extract over %q: %w", path, ErrNonRegularFile)
+	}
+	perm := mode.Perm() | 0600
+	fi, err := oswrap.Lstat(path)
+	switch {
+	case err == nil:
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("refusing to extract over %q: %w", path, ErrNonRegularFile)
+		}
+		if err := oswrap.Remove(path); err != nil {
+			return err
+		}
+	case errors.Is(err, os.ErrNotExist):
+		if err := oswrap.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			return err
+		}
+	default:
+		return err
+	}
+	f, err := oswrap.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(f, r); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// ExtractPkg extracts the package at src to a directory based on the package
+// name and returns the path to the extracted directory. PAX global headers,
+// which hold metadata rather than files, are skipped. Other disallowed tar
+// entry types fail with an error wrapping ErrUnsupportedTarEntry, and
+// non-regular extraction targets fail with an error wrapping ErrNonRegularFile.
 func ExtractPkg(src string) (dst string, err error) {
 	dst = ExtractDir(src)
 	if src == "" || dst == "" {
@@ -435,30 +491,30 @@ func ExtractPkg(src string) (dst string, err error) {
 		if err != nil {
 			return "", fmt.Errorf("error opening file: %v", err)
 		}
+		if header.Typeflag == tar.TypeXGlobalHeader {
+			continue
+		}
 
 		path, err := goolib.JoinWithin(dst, header.Name)
 		if err != nil {
 			return "", fmt.Errorf("error unpacking package: %v", err)
 		}
-		if header.FileInfo().IsDir() {
+		switch header.Typeflag {
+		case tar.TypeDir:
 			if err := oswrap.MkdirAll(path, 0755); err != nil {
 				return "", err
 			}
-			continue
-		}
-		if err := oswrap.MkdirAll(filepath.Dir(path), 0755); err != nil {
-			return "", err
-		}
-		f, err := oswrap.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, os.FileMode(header.Mode))
-		if err != nil {
-			return "", err
-		}
-		if _, err := io.Copy(f, tr); err != nil {
-			f.Close()
-			return "", err
-		}
-		if err := f.Close(); err != nil {
-			return "", err
+		// archive/tar's Reader.Next normalizes legacy TypeRegA headers to
+		// TypeReg (or TypeDir for names ending in "/").
+		case tar.TypeReg:
+			if path == filepath.Clean(dst) {
+				return "", fmt.Errorf("unpacking package: entry %q: %w", header.Name, ErrNonRegularFile)
+			}
+			if err := ExtractRegularFile(path, header.FileInfo().Mode(), tr); err != nil {
+				return "", err
+			}
+		default:
+			return "", fmt.Errorf("unpacking package: entry %q of type %q: %w", header.Name, header.Typeflag, ErrUnsupportedTarEntry)
 		}
 	}
 	return dst, nil
