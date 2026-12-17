@@ -308,7 +308,7 @@ func Install(dir string, ps *goolib.PkgSpec) error {
 		// Add-AppxProvisionedPackage will install for all users.
 		installCmd := fmt.Sprintf("Add-AppxProvisionedPackage -online -PackagePath %v -SkipLicense", s)
 		args := append([]string{installCmd}, in.Args...)
-		err = goolib.Run(exec.Command("powershell", args...), ec, out)
+		err = goolib.Run(goolib.PowerShellCommand(args...), ec, out)
 	default:
 		err = goolib.Exec(s, in.Args, in.ExitCodes, out)
 	}
@@ -430,7 +430,7 @@ func Uninstall(dir string, state *client.PackageState) error {
 		s := strings.Split(filepath.Base(filePath), "_")[0]
 		removeCmd := fmt.Sprintf(`Get-AppxProvisionedPackage -online | Where {$_.DisplayName -match "%v*"} | Remove-AppProvisionedPackage -online -AllUsers`, s)
 		args := append([]string{removeCmd}, un.Args...)
-		err = goolib.Run(exec.Command("powershell", args...), ec, out)
+		err = goolib.Run(goolib.PowerShellCommand(args...), ec, out)
 	default:
 		err = goolib.Exec(filePath, un.Args, un.ExitCodes, out)
 	}

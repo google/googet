@@ -874,11 +874,14 @@ func installPkgInner(pkg string, ps *goolib.PkgSpec, dbOnly, force bool, db *goo
 	return insFiles, nil
 }
 
-// listDeps adds pi and, transitively, its dependencies to dl for the install
-// prompt and dry run, depth first and in name order. It lists each package
-// once and doesn't report a dependency cycle, which fromRepo then refuses to
-// install, so the preview of a cyclic install succeeds while the install
-// fails.
+// listDeps adds pi and, transitively, its unsatisfied dependencies to dl for
+// the install prompt and dry run, depth first and in name order. A dependency
+// is skipped if isSatisfied reports it met by db, as installDeps checks it, but
+// against the database as it is before the install: unlike installDeps, the
+// preview doesn't account for an earlier dependency upgrading or replacing the
+// installed package that meets a later one. It lists each package once and
+// doesn't report a dependency cycle, which fromRepo then refuses to install,
+// so the preview of a cyclic install succeeds while the install fails.
 func listDeps(pi goolib.PackageInfo, rm client.RepoMap, repo string, dl []goolib.PackageInfo, archs []string, db *googetdb.GooDB) ([]goolib.PackageInfo, error) {
 	if slices.ContainsFunc(dl, func(d goolib.PackageInfo) bool { return d.Name == pi.Name && d.Arch == pi.Arch }) {
 		return dl, nil
@@ -891,14 +894,22 @@ func listDeps(pi goolib.PackageInfo, rm client.RepoMap, repo string, dl []goolib
 	for _, d := range slices.Sorted(maps.Keys(rs.PackageSpec.PkgDependencies)) {
 		v := rs.PackageSpec.PkgDependencies[d]
 		di := goolib.PkgNameSplit(d)
+		// Pass the required version so that isSatisfied and FindRepoLatest
+		// both check it directly or through a versioned Provides entry, as
+		// installDeps does.
+		di.Ver = v
+		ok, err := isSatisfied(di, db)
+		if err != nil {
+			return nil, fmt.Errorf("checking dependency %s for %s.%s: %w", d, pi.Name, pi.Arch, err)
+		}
+		if ok {
+			logger.Infof("Dependency met: %s.%s with version greater than %s installed or provided", di.Name, di.Arch, v)
+			continue
+		}
 		installedArch, isLocked, _, _, err := db.InstalledLockState(di.Name)
 		if err != nil {
 			logger.Infof("Error fetching installed package state: %v, proceeding without lock", err)
 		}
-		// Pass the required version so that FindRepoLatest only returns a
-		// package that meets it, either directly or through a versioned
-		// Provides entry, as installDeps does.
-		di.Ver = v
 		spec, repo, arch, err := client.FindRepoLatest(di, rm, archs, installedArch, isLocked)
 		if err != nil {
 			return nil, fmt.Errorf("cannot resolve dependency %s version %s or greater for %s.%s: %v", d, v, pi.Name, pi.Arch, err)
@@ -919,7 +930,12 @@ func listDeps(pi goolib.PackageInfo, rm client.RepoMap, repo string, dl []goolib
 	return dl, nil
 }
 
-// ListDeps returns a list of dependencies and subdependancies for a package.
+// ListDeps returns pi followed by its unsatisfied dependencies and
+// subdependencies resolved from rm. Dependencies that db already meets before
+// the install are skipped. Unlike FromRepo, ListDeps evaluates each dependency
+// against the pre-install state of db (so it does not account for an earlier
+// dependency upgrading or replacing a package that satisfies a later one) and
+// does not report dependency cycles. db must not be nil.
 func ListDeps(pi goolib.PackageInfo, rm client.RepoMap, repo string, archs []string, db *googetdb.GooDB) ([]goolib.PackageInfo, error) {
 	logger.Infof("Building dependency list for %s.%s.%s", pi.Name, pi.Arch, pi.Ver)
 	return listDeps(pi, rm, repo, nil, archs, db)
