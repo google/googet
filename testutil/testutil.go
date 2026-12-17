@@ -3,6 +3,7 @@ package testutil
 
 import (
 	"archive/tar"
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -12,7 +13,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -157,4 +161,83 @@ func TreeSnapshot(t *testing.T, root string) map[string]string {
 		t.Fatalf("walking %q: %v", root, err)
 	}
 	return s
+}
+
+// BuildTar writes entries via fn into a raw tar byte slice.
+func BuildTar(t *testing.T, fn func(t *testing.T, tw *tar.Writer)) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	fn(t, tw)
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar.Writer.Close() failed: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// PatchFirstTarTypeflag replaces the typeflag byte of the first tar header
+// block in rawTar and recomputes its octal checksum.
+func PatchFirstTarTypeflag(t *testing.T, rawTar []byte, typeflag byte) []byte {
+	t.Helper()
+	const (
+		tarBlockSize      = 512
+		tarChecksumStart  = 148
+		tarChecksumEnd    = 156
+		tarTypeflagOffset = 156
+	)
+	if len(rawTar) < tarBlockSize {
+		t.Fatalf("rawTar length = %d, want at least %d bytes", len(rawTar), tarBlockSize)
+	}
+	out := bytes.Clone(rawTar)
+	out[tarTypeflagOffset] = typeflag
+	// POSIX tar computes the octal checksum over the 512-byte header with the
+	// 8-byte checksum field filled with ASCII spaces.
+	for i := tarChecksumStart; i < tarChecksumEnd; i++ {
+		out[i] = ' '
+	}
+	var sum int
+	for _, b := range out[:tarBlockSize] {
+		sum += int(b)
+	}
+	copy(out[tarChecksumStart:tarChecksumEnd], fmt.Sprintf("%06o\x00 ", sum))
+	return out
+}
+
+// ServeBytes returns an httptest.Server that serves payload on GET and answers
+// HEAD with Content-Length without incrementing the returned GET counter.
+func ServeBytes(t *testing.T, payload []byte) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var gets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		if r.Method == http.MethodHead {
+			return
+		}
+		gets.Add(1)
+		w.Write(payload)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &gets
+}
+
+// Umask returns the process umask on Unix by creating a probe file with mode
+// 0777 in a temporary directory. On Windows it returns 0.
+func Umask(t *testing.T) os.FileMode {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return 0
+	}
+	probe := filepath.Join(t.TempDir(), "umask-probe")
+	f, err := os.OpenFile(probe, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0777)
+	if err != nil {
+		t.Fatalf("os.OpenFile(%q) failed: %v", probe, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close(%q) failed: %v", probe, err)
+	}
+	fi, err := os.Lstat(probe)
+	if err != nil {
+		t.Fatalf("os.Lstat(%q) failed: %v", probe, err)
+	}
+	return 0777 &^ fi.Mode().Perm()
 }
