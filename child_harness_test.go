@@ -394,12 +394,19 @@ type child struct {
 }
 
 // childEnv returns this process's environment with the variables in set
-// replaced by their values in set. GooGetRoot and every inherited variable
-// whose name starts with childEnvPrefix are dropped unless set has them, so
-// the parent's environment can't change how a child runs. Names are compared
-// without regard to case, as Windows does.
+// replaced by their values in set. GooGetRoot, Bazel/Blaze sharding variables,
+// and every inherited variable whose name starts with childEnvPrefix are
+// dropped unless set has them, so the parent's environment can't change how a
+// child runs. Names are compared without regard to case, as Windows does.
 func childEnv(set map[string]string) []string {
-	skip := map[string]bool{strings.ToUpper(envVar): true}
+	skip := map[string]bool{
+		strings.ToUpper(envVar): true,
+		// Re-exec'd test-binary children (e.g. install_script_test.go) must
+		// not inherit the parent's shard assignment or shard status file.
+		"TEST_SHARD_INDEX":       true,
+		"TEST_TOTAL_SHARDS":      true,
+		"TEST_SHARD_STATUS_FILE": true,
+	}
 	for k := range set {
 		skip[strings.ToUpper(k)] = true
 	}
@@ -532,6 +539,34 @@ func rootArg(args []string) (root string, ok bool) {
 		root, ok = val, true
 	}
 	return root, ok
+}
+
+func TestChildEnvDropsShardVariables(t *testing.T) {
+	t.Setenv("TEST_SHARD_INDEX", "1")
+	t.Setenv("TEST_TOTAL_SHARDS", "4")
+	t.Setenv("TEST_SHARD_STATUS_FILE", filepath.Join(t.TempDir(), "shard-status"))
+	t.Setenv("GOOGET_CHILD_ENV_PROBE", "kept")
+	if runtime.GOOS != "windows" {
+		// Only Windows folds the case of variable names, so check here that a
+		// differently cased name is still dropped.
+		t.Setenv("test_shard_index", "2")
+	}
+
+	env := childEnv(map[string]string{"TEST_TOTAL_SHARDS": "1"})
+
+	var shardEntries []string
+	for _, kv := range env {
+		k, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(strings.ToUpper(k), "TEST_SHARD_") || strings.EqualFold(k, "TEST_TOTAL_SHARDS") {
+			shardEntries = append(shardEntries, kv)
+		}
+	}
+	if want := []string{"TEST_TOTAL_SHARDS=1"}; !slices.Equal(shardEntries, want) {
+		t.Errorf("childEnv() shard entries = %q, want %q", shardEntries, want)
+	}
+	if !slices.Contains(env, "GOOGET_CHILD_ENV_PROBE=kept") {
+		t.Errorf("childEnv() dropped GOOGET_CHILD_ENV_PROBE=kept; other variables must be inherited")
+	}
 }
 
 func TestRootArg(t *testing.T) {
