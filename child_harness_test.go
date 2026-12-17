@@ -547,8 +547,9 @@ func TestChildEnvDropsShardVariables(t *testing.T) {
 	t.Setenv("TEST_SHARD_STATUS_FILE", filepath.Join(t.TempDir(), "shard-status"))
 	t.Setenv("GOOGET_CHILD_ENV_PROBE", "kept")
 	if runtime.GOOS != "windows" {
-		// Only Windows folds the case of variable names, so check here that a
-		// differently cased name is still dropped.
+		// Names are case-sensitive outside Windows, so this is a separate
+		// variable that childEnv must still drop. On Windows it would just
+		// overwrite TEST_SHARD_INDEX.
 		t.Setenv("test_shard_index", "2")
 	}
 
