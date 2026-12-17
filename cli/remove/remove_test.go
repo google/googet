@@ -385,12 +385,20 @@ func TestExecuteRejectsDBOnlyWithSkipUninstaller(t *testing.T) {
 	cmd := &removeCmd{}
 	fs := flag.NewFlagSet("remove", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	// subcommands.Commander sets Usage before it calls Execute, so set it here
+	// too instead of relying on a default Usage, which not every flag package
+	// provides.
+	usageCalls := 0
+	fs.Usage = func() { usageCalls++ }
 	cmd.SetFlags(fs)
 	if err := fs.Parse([]string{"-db_only", "-skip_uninstaller", "foo"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := cmd.Execute(cli.WithPrivileged(t.Context()), fs); got != subcommands.ExitUsageError {
 		t.Errorf("Execute() = %v, want ExitUsageError (%v)", got, subcommands.ExitUsageError)
+	}
+	if usageCalls != 1 {
+		t.Errorf("Execute() called Usage %d times, want 1", usageCalls)
 	}
 	if _, err := os.Stat(settings.DBFile()); !os.IsNotExist(err) {
 		t.Errorf("Execute() created the database %s (stat error: %v)", settings.DBFile(), err)
