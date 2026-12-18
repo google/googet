@@ -44,9 +44,9 @@ type availableCmd struct {
 func (*availableCmd) Name() string     { return "available" }
 func (*availableCmd) Synopsis() string { return "list available packages" }
 func (*availableCmd) Usage() string {
-	return fmt.Sprintf(`%s available [-sources repo1,repo2...] [-info] [<initial>]:
-	List available packages beginning with an initial string,
-	if no initial string is provided all available packages will be listed.
+	return fmt.Sprintf(`%s available [-sources repo1,repo2...] [-info] [<filter>]:
+	List available packages whose name.arch.version contains a filter string,
+	if no filter string is provided all available packages will be listed.
 	available also runs without administrator privileges. An unelevated
 	run never updates the repo index cache, so a stale index is fetched
 	again on every unelevated run until an elevated run refreshes the cache.
@@ -110,24 +110,21 @@ func (cmd *availableCmd) Execute(ctx context.Context, f *flag.FlagSet, _ ...inte
 
 	for u, pl := range m {
 		logger.Infof("Searching %q for packages matching filter %q.", u, filter)
-		sort.Strings(pl)
-		i := sort.SearchStrings(pl, filter)
-		if i >= len(pl) || !strings.Contains(pl[i], filter) {
+		matches := matching(pl, filter)
+		if len(matches) == 0 {
 			continue
 		}
+		exitCode = subcommands.ExitSuccess
 		if !cmd.info {
 			fmt.Println(u)
 		}
-		for _, p := range pl {
-			if strings.Contains(p, filter) {
-				exitCode = subcommands.ExitSuccess
-				pi := goolib.PkgNameSplit(p)
-				if cmd.info {
-					findAndPrintPackageInfo(pi, rm)
-					continue
-				}
-				fmt.Println(" ", pi.Name+"."+pi.Arch+" "+pi.Ver)
+		for _, p := range matches {
+			pi := goolib.PkgNameSplit(p)
+			if cmd.info {
+				findAndPrintPackageInfo(pi, rm)
+				continue
 			}
+			fmt.Println(" ", pi.Name+"."+pi.Arch+" "+pi.Ver)
 		}
 	}
 
@@ -135,6 +132,19 @@ func (cmd *availableCmd) Execute(ctx context.Context, f *flag.FlagSet, _ ...inte
 		fmt.Fprintf(os.Stderr, "No package matching filter %q available in any repo.\n", filter)
 	}
 	return exitCode
+}
+
+// matching returns the entries that contain filter anywhere, not only as a
+// prefix, as a new sorted slice. It doesn't modify entries.
+func matching(entries []string, filter string) []string {
+	var out []string
+	for _, e := range entries {
+		if strings.Contains(e, filter) {
+			out = append(out, e)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // findAndPrintPackageInfo finds the repo and PkgSpec matching the given package
