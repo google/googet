@@ -1039,8 +1039,121 @@ func TestNewDownloaderDoesNotModifyDefaultClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := clients[1].Transport.(*http.Transport).Proxy(req); err != nil || got.String() != proxyURL {
+	if got, err := unwrapTransport(t, clients[1].Transport).Proxy(req); err != nil || got.String() != proxyURL {
 		t.Errorf("Proxy() = %v, %v, want %s, nil", got, err, proxyURL)
+	}
+}
+
+// unwrapTransport follows Unwrap() http.RoundTripper links until it reaches
+// the underlying *http.Transport.
+func unwrapTransport(t *testing.T, rt http.RoundTripper) *http.Transport {
+	t.Helper()
+	for depth := range 16 {
+		if isNilRoundTripper(rt) {
+			t.Fatalf("transport at unwrap depth %d is nil (%T)", depth, rt)
+		}
+		if tr, ok := rt.(*http.Transport); ok {
+			return tr
+		}
+		u, ok := rt.(interface{ Unwrap() http.RoundTripper })
+		if !ok {
+			t.Fatalf("transport at unwrap depth %d has type %T, want *http.Transport or Unwrap() http.RoundTripper", depth, rt)
+		}
+		rt = u.Unwrap()
+	}
+	t.Fatalf("transport unwrap depth exceeded; last type %T", rt)
+	return nil
+}
+
+type wrappingRoundTripper struct {
+	base http.RoundTripper
+}
+
+func (w *wrappingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return w.base.RoundTrip(req)
+}
+
+func (w *wrappingRoundTripper) Unwrap() http.RoundTripper {
+	return w.base
+}
+
+func TestNewDownloaderWrapTransport(t *testing.T) {
+	t.Run("wraps_and_unwraps_nested_transport", func(t *testing.T) {
+		prev := wrapTransport
+		t.Cleanup(func() {
+			wrapTransport = prev
+		})
+		var receivedBase *http.Transport
+		var wantTransport http.RoundTripper
+		wrapTransport = func(base *http.Transport) http.RoundTripper {
+			receivedBase = base
+			wantTransport = &wrappingRoundTripper{base: &wrappingRoundTripper{base: base}}
+			return wantTransport
+		}
+
+		const proxyURL = "http://proxy.example:3128"
+		d, err := NewDownloader(proxyURL)
+		if err != nil {
+			t.Fatalf("NewDownloader(%q) failed: %v", proxyURL, err)
+		}
+		if receivedBase == nil {
+			t.Fatalf("wrapTransport was not called by NewDownloader(%q)", proxyURL)
+		}
+		if d.HTTPClient.Transport != wantTransport {
+			t.Fatalf("NewDownloader(%q).HTTPClient.Transport = %#v, want %#v", proxyURL, d.HTTPClient.Transport, wantTransport)
+		}
+		gotBase := unwrapTransport(t, d.HTTPClient.Transport)
+		if gotBase != receivedBase {
+			t.Errorf("unwrapTransport(d.HTTPClient.Transport) = %p, want %p", gotBase, receivedBase)
+		}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://repo.example/index", nil)
+		if err != nil {
+			t.Fatalf("http.NewRequestWithContext() failed: %v", err)
+		}
+		if got, err := gotBase.Proxy(req); err != nil || got == nil || got.String() != proxyURL {
+			t.Errorf("unwrapped Proxy(%q) = (%v, %v), want (%s, nil)", req.URL, got, err, proxyURL)
+		}
+	})
+
+	nilCases := []struct {
+		name string
+		wrap func(*http.Transport) http.RoundTripper
+	}{
+		{
+			name: "untyped_nil_fails_closed",
+			wrap: func(*http.Transport) http.RoundTripper { return nil },
+		},
+		{
+			name: "typed_nil_transport_fails_closed",
+			wrap: func(*http.Transport) http.RoundTripper {
+				var tr *http.Transport
+				return tr
+			},
+		},
+		{
+			name: "typed_nil_wrapper_fails_closed",
+			wrap: func(*http.Transport) http.RoundTripper {
+				var w *wrappingRoundTripper
+				return w
+			},
+		},
+	}
+	for _, tc := range nilCases {
+		t.Run(tc.name, func(t *testing.T) {
+			prev := wrapTransport
+			t.Cleanup(func() {
+				wrapTransport = prev
+			})
+			wrapTransport = tc.wrap
+
+			d, err := NewDownloader("http://proxy.example:3128")
+			if err == nil {
+				t.Fatalf("NewDownloader() with nil wrapTransport return = (%v, nil), want error", d)
+			}
+			if d != nil {
+				t.Errorf("NewDownloader() with nil wrapTransport return returned non-nil Downloader %v", d)
+			}
+		})
 	}
 }
 
