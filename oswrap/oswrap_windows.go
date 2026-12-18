@@ -192,7 +192,7 @@ func Remove(name string) error {
 	}
 	name, err := normPath(name)
 	if err != nil {
-		return nil
+		return err
 	}
 	return os.Remove(name)
 }
@@ -204,7 +204,7 @@ func RemoveAll(name string) error {
 	}
 	name, err := normPath(name)
 	if err != nil {
-		return nil
+		return err
 	}
 	return os.RemoveAll(name)
 }
