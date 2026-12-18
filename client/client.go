@@ -31,6 +31,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -147,6 +148,27 @@ type Downloader struct {
 	ReadOnlyCache bool
 }
 
+// wrapTransport is an optional package-initialization hook for custom builds in
+// package client to wrap the base *http.Transport created by NewDownloader.
+// When set, it must return a non-nil http.RoundTripper and expose the
+// underlying *http.Transport via Unwrap() http.RoundTripper (or transitively)
+// so package tests can inspect the base transport configuration.
+var wrapTransport func(*http.Transport) http.RoundTripper
+
+// isNilRoundTripper reports whether rt is nil or holds a typed nil value.
+func isNilRoundTripper(rt http.RoundTripper) bool {
+	if rt == nil {
+		return true
+	}
+	v := reflect.ValueOf(rt)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
 // NewDownloader returns a Downloader optionally using a specified proxyServer.
 // The Downloader gets its own http.Client; http.DefaultClient is not modified.
 func NewDownloader(proxyServer string) (*Downloader, error) {
@@ -174,8 +196,15 @@ func NewDownloader(proxyServer string) (*Downloader, error) {
 		// wait for the response headers.
 		ResponseHeaderTimeout: timeout,
 	}
+	var rt http.RoundTripper = transport
+	if wrapTransport != nil {
+		rt = wrapTransport(transport)
+		if isNilRoundTripper(rt) {
+			return nil, errors.New("wrapTransport returned nil RoundTripper")
+		}
+	}
 	return &Downloader{
-		HTTPClient:       &http.Client{Transport: transport},
+		HTTPClient:       &http.Client{Transport: rt},
 		UsingProxyServer: proxyServer != "",
 		StallTimeout:     timeout,
 	}, nil

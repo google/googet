@@ -177,7 +177,7 @@ func TestNewDownloaderResponseHeaderTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatalf(`NewDownloader("") failed: %v`, err)
 	}
-	if got := d.HTTPClient.Transport.(*http.Transport).ResponseHeaderTimeout; got != 5*time.Minute {
+	if got := unwrapTransport(t, d.HTTPClient.Transport).ResponseHeaderTimeout; got != 5*time.Minute {
 		t.Errorf("ResponseHeaderTimeout = %v, want StallTimeout (5m0s)", got)
 	}
 	if d.StallTimeout != 5*time.Minute {
@@ -189,7 +189,7 @@ func TestNewDownloaderResponseHeaderTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatalf(`NewDownloader("") with negative StallTimeout failed: %v`, err)
 	}
-	if got := d.HTTPClient.Transport.(*http.Transport).ResponseHeaderTimeout; got != DefaultStallTimeout {
+	if got := unwrapTransport(t, d.HTTPClient.Transport).ResponseHeaderTimeout; got != DefaultStallTimeout {
 		t.Errorf("ResponseHeaderTimeout with negative StallTimeout = %v, want %v", got, DefaultStallTimeout)
 	}
 	if d.StallTimeout != DefaultStallTimeout {
