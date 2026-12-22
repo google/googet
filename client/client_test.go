@@ -18,6 +18,8 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1553,5 +1555,95 @@ func TestUnmarshalRepoPackagesUnreadableCache(t *testing.T) {
 				t.Errorf("cache directory changed (-before +after):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestNewDownloaderDefaultTLSConfig(t *testing.T) {
+	wantCfg := &tls.Config{ServerName: "example.invalid"}
+	for _, tc := range []struct {
+		name string
+		hook func() (*tls.Config, error)
+		want *tls.Config
+	}{
+		{
+			name: "nil hook",
+			hook: nil,
+			want: nil,
+		},
+		{
+			name: "returns nil config",
+			hook: func() (*tls.Config, error) { return nil, nil },
+			want: nil,
+		},
+		{
+			name: "returns config",
+			hook: func() (*tls.Config, error) { return wantCfg, nil },
+			want: wantCfg,
+		},
+		{
+			name: "returns error falls back to nil",
+			hook: func() (*tls.Config, error) { return wantCfg, errors.New("unavailable") },
+			want: nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := DefaultTLSConfig
+			DefaultTLSConfig = tc.hook
+			t.Cleanup(func() { DefaultTLSConfig = old })
+
+			d, err := NewDownloader("")
+			if err != nil {
+				t.Fatalf(`NewDownloader("") failed: %v`, err)
+			}
+			got := d.HTTPClient.Transport.(*http.Transport).TLSClientConfig
+			if tc.want == nil {
+				if got != nil {
+					t.Errorf("TLSClientConfig = %p, want nil", got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("TLSClientConfig = nil, want non-nil clone")
+			}
+			if got == tc.want {
+				t.Errorf("TLSClientConfig = %p, want a clone distinct from hook config", got)
+			}
+			if got.ServerName != tc.want.ServerName {
+				t.Errorf("TLSClientConfig.ServerName = %q, want %q", got.ServerName, tc.want.ServerName)
+			}
+		})
+	}
+}
+
+func TestNewDownloaderDefaultTLSConfigTransport(t *testing.T) {
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(ts.Close)
+
+	pool := x509.NewCertPool()
+	pool.AddCert(ts.Certificate())
+	sharedCfg := &tls.Config{RootCAs: pool}
+
+	old := DefaultTLSConfig
+	DefaultTLSConfig = func() (*tls.Config, error) { return sharedCfg, nil }
+	t.Cleanup(func() { DefaultTLSConfig = old })
+
+	d, err := NewDownloader("")
+	if err != nil {
+		t.Fatalf(`NewDownloader("") failed: %v`, err)
+	}
+	t.Cleanup(d.HTTPClient.Transport.(*http.Transport).CloseIdleConnections)
+
+	resp, err := d.HTTPClient.Get(ts.URL)
+	if err != nil {
+		t.Fatalf("HTTPClient.Get(%q) with custom RootCAs failed: %v", ts.URL, err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("HTTPClient.Get(%q) status = %d, want %d", ts.URL, resp.StatusCode, http.StatusOK)
+	}
+	if len(sharedCfg.NextProtos) != 0 {
+		t.Errorf("shared *tls.Config was mutated: NextProtos = %v, want empty", sharedCfg.NextProtos)
 	}
 }
