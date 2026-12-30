@@ -16,6 +16,7 @@ package remove
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,5 +58,63 @@ func TestUninstallPkgSkipUninstallerRemovesUninstallEntry(t *testing.T) {
 		t.Errorf("HKLM\\%s still exists, want it removed", key)
 	} else if !errors.Is(err, registry.ErrNotExist) {
 		t.Errorf("opening HKLM\\%s: %v, want it not to exist", key, err)
+	}
+}
+
+// TestUninstallPkgSkipUninstallerPreservesOtherCaseOwner checks that
+// SkipUninstaller leaves an uninstall registry entry intact when its
+// DisplayName names a different-cased package.
+func TestUninstallPkgSkipUninstallerPreservesOtherCaseOwner(t *testing.T) {
+	if err := system.IsAdmin(); err != nil {
+		t.Skipf("skipping HKLM uninstall-entry test without elevation: %v", err)
+	}
+	ownerName := fmt.Sprintf("GooGetTestSkipOwner-%d", time.Now().UnixNano())
+	otherName := strings.ToLower(ownerName)
+	key := `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\GooGet - ` + ownerName
+	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, key, registry.SET_VALUE)
+	if err != nil {
+		t.Fatalf("creating HKLM\\%s: %v", key, err)
+	}
+	t.Cleanup(func() {
+		if err := registry.DeleteKey(registry.LOCAL_MACHINE, key); err != nil && !errors.Is(err, registry.ErrNotExist) {
+			t.Errorf("deleting HKLM\\%s: %v", key, err)
+		}
+	})
+	wantDisplayName := "GooGet - " + ownerName
+	if err := k.SetStringValue("DisplayName", wantDisplayName); err != nil {
+		k.Close()
+		t.Fatalf("SetStringValue(DisplayName): %v", err)
+	}
+	if err := k.SetStringValue("DisplayVersion", "1.0.0@1"); err != nil {
+		k.Close()
+		t.Fatalf("SetStringValue(DisplayVersion): %v", err)
+	}
+	k.Close()
+
+	f := newRemoveFixture(t, goolib.PkgSpec{Name: otherName, Install: goolib.ExecFile{Path: "setup.exe"}, Uninstall: goolib.ExecFile{Path: "uninstall.exe"}})
+	if err := f.uninstall(t.Context(), SkipUninstaller); err != nil {
+		t.Fatalf("uninstallPkg: %v", err)
+	}
+	f.checkNoRequests(t)
+	f.checkRemoved(t)
+
+	k, err = registry.OpenKey(registry.LOCAL_MACHINE, key, registry.QUERY_VALUE)
+	if err != nil {
+		t.Fatalf("opening HKLM\\%s after SkipUninstaller for %q: %v, want key preserved", key, otherName, err)
+	}
+	defer k.Close()
+	gotDisplayName, _, err := k.GetStringValue("DisplayName")
+	if err != nil {
+		t.Fatalf("reading DisplayName from HKLM\\%s: %v", key, err)
+	}
+	if gotDisplayName != wantDisplayName {
+		t.Errorf("HKLM\\%s DisplayName = %q, want %q", key, gotDisplayName, wantDisplayName)
+	}
+	gotVersion, _, err := k.GetStringValue("DisplayVersion")
+	if err != nil {
+		t.Fatalf("reading DisplayVersion from HKLM\\%s: %v", key, err)
+	}
+	if gotVersion != "1.0.0@1" {
+		t.Errorf("HKLM\\%s DisplayVersion = %q, want %q", key, gotVersion, "1.0.0@1")
 	}
 }
