@@ -81,9 +81,16 @@ func startContained(c *exec.Cmd, sigs *signalRelay) (*contained, error) {
 	if jobErr != nil {
 		logger.Warningf("Running %s without a job object, so only it will be killed on timeout or Ctrl-C and inactivity is not watched: %v", c.Path, jobErr)
 	} else {
+		serviceWarnOnce := onceWarn(logger.Warningf)
 		p.kill = func() error { return windows.TerminateJobObject(job, 1) }
-		p.activity = addActivity(func() (uint64, uint64, error) { return jobActivity(job) }, newServiceActivity(c.Path))
-		p.dialog = func(unattended bool) (string, bool) { return jobDialog(job, unattended) }
+		p.activity = addActivity(
+			func() (uint64, uint64, error) { return jobActivity(job) },
+			func() (uint64, uint64, error) { return serviceActivity(c.Path, serviceWarnOnce) },
+		)
+		p.dialog = func(unattended bool) (dialogInfo, bool) { return jobDialog(job, unattended) }
+		p.dialogActivity = func(owner uint32) (dialogSample, error) {
+			return jobDialogActivity(job, c.Path, serviceWarnOnce, owner)
+		}
 		closeJob = func() {
 			if err := setJobLimits(job, windows.JOB_OBJECT_LIMIT_BREAKAWAY_OK); err != nil {
 				logger.Warningf("Failed to clear the kill-on-close limit for %s; its remaining descendants will be killed: %v", c.Path, err)
@@ -140,109 +147,260 @@ var (
 	_ [unsafe.Sizeof(jobAccounting{}) - 96]byte
 )
 
+var (
+	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
+	// procQueryInformationJobObject is called through LazyProc.Call (which
+	// carries //go:uintptrescapes) rather than windows.QueryInformationJobObject
+	// so pointer-derived uintptr buffers always stay live across the syscall.
+	procQueryInformationJobObject = kernel32.NewProc("QueryInformationJobObject")
+	// procGetProcessIoCounters is loaded by hand because x/sys/windows has no
+	// wrapper for GetProcessIoCounters.
+	procGetProcessIoCounters = kernel32.NewProc("GetProcessIoCounters")
+)
+
+// winCallErr converts a failed LazyProc.Call error into a non-nil error,
+// falling back to a named failure when syscall returns ERROR_SUCCESS.
+func winCallErr(proc string, err error) error {
+	if err == nil || errors.Is(err, windows.ERROR_SUCCESS) {
+		return fmt.Errorf("%s failed", proc)
+	}
+	return err
+}
+
+// queryJobAccounting reads JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION for job.
+func queryJobAccounting(job windows.Handle) (jobAccounting, error) {
+	var a jobAccounting
+	r, _, err := procQueryInformationJobObject.Call(
+		uintptr(job),
+		windows.JobObjectBasicAndIoAccountingInformation,
+		uintptr(unsafe.Pointer(&a)),
+		unsafe.Sizeof(a),
+		0,
+	)
+	if r == 0 {
+		return jobAccounting{}, winCallErr("QueryInformationJobObject", err)
+	}
+	return a, nil
+}
+
 // jobActivity returns the CPU time of job and the sum of its I/O operation and
 // transfer counts and number of processes ever started. Each only grows, so
 // the sum changes whenever any of them does.
 func jobActivity(job windows.Handle) (cpu, io uint64, err error) {
-	var a jobAccounting
-	if err := windows.QueryInformationJobObject(job, windows.JobObjectBasicAndIoAccountingInformation,
-		uintptr(unsafe.Pointer(&a)), uint32(unsafe.Sizeof(a)), nil); err != nil {
+	a, err := queryJobAccounting(job)
+	if err != nil {
 		return 0, 0, err
 	}
 	return uint64(a.TotalUserTime + a.TotalKernelTime), uint64(a.TotalProcesses) + ioTotal(a.IoInfo), nil
 }
 
-// ioTotal returns the sum of the I/O operation and transfer counts in c.
-func ioTotal(c windows.IO_COUNTERS) uint64 {
-	return c.ReadOperationCount + c.WriteOperationCount + c.OtherOperationCount +
-		c.ReadTransferCount + c.WriteTransferCount + c.OtherTransferCount
+// ioOpsAndBytes returns the separate I/O operation and transfer byte totals in c.
+func ioOpsAndBytes(c windows.IO_COUNTERS) (ops, bytes uint64) {
+	ops = c.ReadOperationCount + c.WriteOperationCount + c.OtherOperationCount
+	bytes = c.ReadTransferCount + c.WriteTransferCount + c.OtherTransferCount
+	return ops, bytes
 }
 
-// procGetProcessIoCounters is loaded by hand because x/sys/windows has no
-// wrapper for GetProcessIoCounters.
-var procGetProcessIoCounters = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetProcessIoCounters")
+// ioTotal returns the sum of the I/O operation and transfer counts in c.
+func ioTotal(c windows.IO_COUNTERS) uint64 {
+	ops, bytes := ioOpsAndBytes(c)
+	return ops + bytes
+}
+
+// jobPIDListHeader mirrors the fixed header of JOBOBJECT_BASIC_PROCESS_ID_LIST.
+type jobPIDListHeader struct {
+	Assigned uint32
+	Listed   uint32
+}
+
+// The fixed header is 8 bytes on both 32-bit and 64-bit Windows; these fail to
+// compile otherwise.
+var (
+	_ [8 - unsafe.Sizeof(jobPIDListHeader{})]byte
+	_ [unsafe.Sizeof(jobPIDListHeader{}) - 8]byte
+)
+
+// maxJobPIDs caps the dynamic buffer grown by jobPIDs so a pathological job
+// cannot cause unbounded allocation.
+const maxJobPIDs = 4096
+
+// jobPIDs lists the process IDs assigned to job and reports whether the list
+// is complete. It grows its buffer up to maxJobPIDs when ERROR_MORE_DATA is
+// returned.
+func jobPIDs(job windows.Handle) (pids []uint32, complete bool, err error) {
+	return jobPIDsWith(64, func(buf []uintptr) (uintptr, error) {
+		r, _, qerr := procQueryInformationJobObject.Call(
+			uintptr(job),
+			windows.JobObjectBasicProcessIdList,
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(len(buf))*unsafe.Sizeof(uintptr(0)),
+			0,
+		)
+		return r, qerr
+	})
+}
+
+// jobPIDsWith implements jobPIDs's buffer-growth and truncation loop over
+// query so tests can exercise ERROR_MORE_DATA growth, retry limits, and the
+// maxJobPIDs cap deterministically.
+func jobPIDsWith(initialCap int, query func(buf []uintptr) (uintptr, error)) (pids []uint32, complete bool, err error) {
+	const headerWords = int(unsafe.Sizeof(jobPIDListHeader{}) / unsafe.Sizeof(uintptr(0)))
+	capacity := initialCap
+	for attempt := 0; ; attempt++ {
+		buf := make([]uintptr, headerWords+capacity)
+		r, qerr := query(buf)
+		if r == 0 && !errors.Is(qerr, windows.ERROR_MORE_DATA) {
+			return nil, false, winCallErr("QueryInformationJobObject", qerr)
+		}
+		hdr := (*jobPIDListHeader)(unsafe.Pointer(&buf[0]))
+		slots := buf[headerWords:]
+		listed := min(int(hdr.Listed), len(slots))
+		complete = r != 0 && hdr.Listed >= hdr.Assigned && int(hdr.Listed) <= len(slots)
+		if complete || attempt == 2 || int(hdr.Assigned) > maxJobPIDs {
+			out := make([]uint32, listed)
+			for i := range listed {
+				out[i] = uint32(slots[i])
+			}
+			return out, complete, nil
+		}
+		capacity = min(max(int(hdr.Assigned)+16, capacity*2), maxJobPIDs)
+	}
+}
 
 // windowsDir returns the Windows directory of the system, which unlike
 // GetWindowsDirectory and %SystemRoot% is the same for every user and session.
 // Tests replace it.
 var windowsDir = windows.GetSystemWindowsDirectory
 
-// newServiceActivity returns an activity func that reads the CPU time of the
-// Windows Installer and servicing processes that isServiceImage accepts and of
-// the processes they start, transitively, and the sum of their I/O counts and
-// their number, while Run runs the command name. It skips googet itself, stale
-// parent links, processes created after the snapshot, exited processes and
-// processes it cannot open. A process named like one of those service
-// processes counts as one only if its image path, read from the same handle as
-// its times, is in the right directory; if that path cannot be read, it does
-// not, and the first such failure is logged. Processes come and go, so the
-// sums can also shrink.
-func newServiceActivity(name string) func() (cpu, io uint64, err error) {
-	return newServiceActivityWithWarn(name, logger.Warningf)
+// procSnapshot holds the process parent/child graph and service root
+// candidates read from one Toolhelp snapshot, along with the system time right
+// after the snapshot so processes created later can be skipped.
+type procSnapshot struct {
+	parent     map[uint32]uint32
+	children   map[uint32][]uint32
+	candidates []uint32
+	taken      uint64
 }
 
-// newServiceActivityWithWarn is newServiceActivity with a replaceable warning
-// logger for tests.
-func newServiceActivityWithWarn(name string, warn func(format string, v ...any)) func() (cpu, io uint64, err error) {
-	warnOnce := onceWarn(warn)
-	return func() (uint64, uint64, error) {
-		return serviceActivity(name, warnOnce)
-	}
-}
-
-// serviceActivity is the activity func of newServiceActivity, which logs with
-// warnOnce.
-func serviceActivity(name string, warnOnce func(format string, v ...any)) (cpu, io uint64, err error) {
+// snapshotProcesses captures one Toolhelp process snapshot and the timestamp
+// right after it.
+func snapshotProcesses() (procSnapshot, error) {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
-		return 0, 0, err
+		return procSnapshot{}, err
 	}
 	defer windows.CloseHandle(snap)
 	// Every process in the snapshot was created before this.
 	var now windows.Filetime
 	windows.GetSystemTimeAsFileTime(&now)
-	self := windows.GetCurrentProcessId()
-	var candidates []uint32
-	children := map[uint32][]uint32{}
+	s := procSnapshot{
+		parent:   map[uint32]uint32{},
+		children: map[uint32][]uint32{},
+		taken:    filetimeTicks(now),
+	}
 	e := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
 	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
-		children[e.ParentProcessID] = append(children[e.ParentProcessID], e.ProcessID)
+		s.parent[e.ProcessID] = e.ParentProcessID
+		s.children[e.ParentProcessID] = append(s.children[e.ParentProcessID], e.ProcessID)
 		if _, ok := serviceImages[strings.ToLower(windows.UTF16ToString(e.ExeFile[:]))]; ok {
-			candidates = append(candidates, e.ProcessID)
+			s.candidates = append(s.candidates, e.ProcessID)
 		}
 	}
 	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
-		return 0, 0, err
+		return procSnapshot{}, err
 	}
-	if len(candidates) == 0 {
-		return 0, 0, nil
+	return s, nil
+}
+
+// serviceActivityFromSnapshot evaluates Windows Installer and servicing
+// activity from an already-captured process snapshot, sharing warnOnce across
+// callers.
+func serviceActivityFromSnapshot(name string, snap procSnapshot, warnOnce func(format string, v ...any)) (cpu, io uint64) {
+	if len(snap.candidates) == 0 {
+		return 0, 0
 	}
 	windir, werr := windowsDir()
 	if werr != nil {
 		warnOnce("Cannot read the Windows directory, so no Windows Installer or servicing work counts as activity of %s: %v", name, werr)
-		return 0, 0, nil
+		return 0, 0
 	}
 	isRoot := serviceRootMatcher(name, windir, serviceImages, warnOnce)
-	cpu, io = walkServiceTree(candidates, children, self, filetimeTicks(now), processActivity, isRoot)
+	return walkServiceTree(snap.candidates, snap.children, windows.GetCurrentProcessId(), snap.taken, processActivity, isRoot)
+}
+
+// serviceActivity reads the CPU time of the Windows Installer and servicing
+// processes that isServiceImage accepts and of the processes they start,
+// transitively, and the sum of their I/O counts and their number, while Run
+// runs the command name. It skips googet itself, stale parent links, processes
+// created after the snapshot, exited processes, and processes it cannot open.
+// A process named like one of those service processes counts as one only if
+// its image path, read from the same handle as its times, is in the right
+// directory; if that path cannot be read, it does not, and the first such
+// failure is logged through warnOnce. Processes come and go, so the sums can
+// also shrink.
+func serviceActivity(name string, warnOnce func(format string, v ...any)) (cpu, io uint64, err error) {
+	snap, err := snapshotProcesses()
+	if err != nil {
+		return 0, 0, err
+	}
+	cpu, io = serviceActivityFromSnapshot(name, snap, warnOnce)
 	return cpu, io, nil
 }
 
-// processActivity returns the creation time, CPU time, I/O count and image
+// jobDialogActivity samples the I/O of the dialog owner's in-job subtree plus
+// the strict counters (TotalProcesses and Windows Installer/servicing activity)
+// from one shared Toolhelp snapshot. It fails closed whenever the job PID list
+// is incomplete or the owner or a needed job member cannot be read.
+func jobDialogActivity(job windows.Handle, name string, serviceWarnOnce func(format string, v ...any), owner uint32) (dialogSample, error) {
+	pids, complete, err := jobPIDs(job)
+	if err != nil {
+		return dialogSample{}, fmt.Errorf("listing job processes: %w", err)
+	}
+	snap, err := snapshotProcesses()
+	if err != nil {
+		return dialogSample{}, fmt.Errorf("capturing process snapshot: %w", err)
+	}
+	a, err := queryJobAccounting(job)
+	if err != nil {
+		return dialogSample{}, fmt.Errorf("querying job accounting: %w", err)
+	}
+	members := make(map[uint32]bool, len(pids))
+	for _, pid := range pids {
+		members[pid] = true
+	}
+	ops, bytes, err := subtreeIO(owner, members, complete, snap.parent, snap.children, snap.taken, processActivity)
+	if err != nil {
+		return dialogSample{}, err
+	}
+	_, svcIO := serviceActivityFromSnapshot(name, snap, serviceWarnOnce)
+	return dialogSample{
+		subtreeOps:   ops,
+		subtreeBytes: bytes,
+		strict:       uint64(a.TotalProcesses) + svcIO,
+	}, nil
+}
+
+// processActivity returns the creation time, CPU time, I/O counts and image
 // path of process pid, all read from one handle, and whether it is still
-// running and its times could be read.
+// running and its times could be read. When ok is false, exited distinguishes
+// a process known to have exited from one whose handle, times or exit code
+// could not be read (recorded in readErr). When ok is true, ioErr records a
+// GetProcessIoCounters failure without clearing ok so walkServiceTree still
+// bridges descendants.
 func processActivity(pid uint32) procSample {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
 		// A process that no longer exists fails with ERROR_INVALID_PARAMETER.
 		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
-			return procSample{}
+			return procSample{exited: true}
 		}
-		return procSample{imageErr: err}
+		// Populate imageErr for serviceRootMatcher and readErr for subtreeIO.
+		return procSample{imageErr: err, readErr: err}
 	}
 	defer windows.CloseHandle(h)
 	var ctime, exited, kernel, user windows.Filetime
-	if windows.GetProcessTimes(h, &ctime, &exited, &kernel, &user) != nil {
-		return procSample{}
+	if err := windows.GetProcessTimes(h, &ctime, &exited, &kernel, &user); err != nil {
+		return procSample{readErr: err}
 	}
 	// OpenProcess and GetProcessTimes still succeed on an exited process while
 	// any handle to it remains open, and exited is undefined while running.
@@ -250,8 +408,11 @@ func processActivity(pid uint32) procSample {
 	// WaitForSingleObject which requires SYNCHRONIZE (denied on some service
 	// processes); an exit code of STATUS_PENDING (259) only errs toward active.
 	var code uint32
-	if windows.GetExitCodeProcess(h, &code) != nil || code != uint32(windows.STATUS_PENDING) {
-		return procSample{}
+	if err := windows.GetExitCodeProcess(h, &code); err != nil {
+		return procSample{readErr: err}
+	}
+	if code != uint32(windows.STATUS_PENDING) {
+		return procSample{exited: true}
 	}
 	var s procSample
 	s.image, s.imageErr = processImage(h)
@@ -259,9 +420,11 @@ func processActivity(pid uint32) procSample {
 	var c windows.IO_COUNTERS
 	// ok depends only on GetProcessTimes and GetExitCodeProcess so a running
 	// process whose I/O counters or image cannot be read still bridges its
-	// descendants and counts CPU and PID.
-	if r, _, _ := procGetProcessIoCounters.Call(uintptr(h), uintptr(unsafe.Pointer(&c))); r != 0 {
-		s.io = ioTotal(c)
+	// descendants and counts CPU and PID for walkServiceTree.
+	if r, _, ioErr := procGetProcessIoCounters.Call(uintptr(h), uintptr(unsafe.Pointer(&c))); r != 0 {
+		s.ioOps, s.ioBytes = ioOpsAndBytes(c)
+	} else {
+		s.ioErr = winCallErr("GetProcessIoCounters", ioErr)
 	}
 	s.created, s.ok = filetimeTicks(ctime), true
 	return s
@@ -295,75 +458,161 @@ var (
 	procGetWindow                 = user32.NewProc("GetWindow")
 	procGetWindowLongW            = user32.NewProc("GetWindowLongW")
 	procGetWindowTextW            = user32.NewProc("GetWindowTextW")
+	procInternalGetWindowText     = user32.NewProc("InternalGetWindowText")
 	procGetProcessWindowStation   = user32.NewProc("GetProcessWindowStation")
 	procGetUserObjectInformationW = user32.NewProc("GetUserObjectInformationW")
 )
 
+// hasInternalGetWindowText reports whether user32.dll exports
+// InternalGetWindowText, checked once outside enum callbacks so Call never
+// panics across C frames.
+var hasInternalGetWindowText = sync.OnceValue(func() bool {
+	return procInternalGetWindowText.Find() == nil
+})
+
 const (
-	gwOwner    = 4                // GW_OWNER.
-	uoiFlags   = 1                // UOI_FLAGS.
-	wsfVisible = 1                // WSF_VISIBLE.
-	gwlExStyle = ^uintptr(20 - 1) // GWL_EXSTYLE (-20), sign-extended.
+	gwOwner            = 4                // GW_OWNER.
+	uoiFlags           = 1                // UOI_FLAGS.
+	wsfVisible         = 1                // WSF_VISIBLE.
+	gwlExStyle         = ^uintptr(20 - 1) // GWL_EXSTYLE (-20), sign-extended.
+	maxDialogTextParts = 16               // Maximum Static child controls read per dialog.
+	maxDialogTextRaw   = 1024             // Raw UTF-16 code units collected before stopping.
 )
+
+// dialogEnumState holds the mutable state shared with the two package-level
+// window enumeration callbacks while enumMu is held.
+type dialogEnumState struct {
+	pids       map[uint32]bool
+	hwnd       windows.HWND
+	owner      uint32
+	title      string
+	found      bool
+	unattended bool
+	textParts  []string
+	textLen    int
+}
+
+// reset clears all scalar fields and releases retained slices and strings.
+func (s *dialogEnumState) reset() {
+	clear(s.pids)
+	clear(s.textParts)
+	*s = dialogEnumState{pids: s.pids, textParts: s.textParts[:0]}
+}
 
 // Callbacks made by windows.NewCallback are never freed and only a limited
-// number can be made, so one package-level callback serves all calls and gets
-// its state from these variables. EnumWindows calls it synchronously, so
-// jobDialog holds enumMu throughout.
+// number can be made, so two package-level callbacks serve all calls and get
+// their state from enumState. EnumWindows and EnumChildWindows call them
+// synchronously and sequentially, and findJobDialog holds enumMu throughout.
 var (
-	enumMu         sync.Mutex
-	enumPIDs       = map[uint32]bool{}
-	enumTitle      string
-	enumFound      bool
-	enumUnattended bool
-	enumCallback   = windows.NewCallback(enumWindow)
+	enumMu            sync.Mutex
+	enumState         = dialogEnumState{pids: map[uint32]bool{}}
+	enumCallback      = windows.NewCallback(enumWindow)
+	enumChildCallback = windows.NewCallback(enumDialogChild)
 )
 
-// jobDialog returns the title of a dialog of a process in job, and whether
-// there is one, given whether nobody can answer it. If the processes cannot be
-// listed, it reports no dialog.
-func jobDialog(job windows.Handle, unattended bool) (string, bool) {
-	// JOBOBJECT_BASIC_PROCESS_ID_LIST. With ERROR_MORE_DATA, processes past
-	// the first 64 are not looked at.
-	var l struct {
-		Assigned, Listed uint32
-		PIDs             [64]uintptr
+// jobDialog returns the title, best-effort Static child text, and owning PID
+// of a dialog of a process in job, and whether there is one, given whether
+// nobody can answer it. If the processes cannot be listed, it reports no
+// dialog.
+func jobDialog(job windows.Handle, unattended bool) (dialogInfo, bool) {
+	// A truncated PID list still detects dialogs of the listed processes.
+	pids, _, err := jobPIDs(job)
+	if err != nil {
+		return dialogInfo{}, false
 	}
-	if err := windows.QueryInformationJobObject(job, windows.JobObjectBasicProcessIdList,
-		uintptr(unsafe.Pointer(&l)), uint32(unsafe.Sizeof(l)), nil); err != nil && !errors.Is(err, windows.ERROR_MORE_DATA) {
-		return "", false
+	readText := hasInternalGetWindowText()
+	found, owner, title, rawParts := findJobDialog(pids, unattended, readText)
+	if !found {
+		return dialogInfo{}, false
 	}
+	return dialogInfo{
+		title: title,
+		text:  normalizeDialogText(rawParts),
+		owner: owner,
+	}, true
+}
+
+// findJobDialog runs EnumWindows and, if a dialog is found and readText is
+// true, EnumChildWindows under enumMu without nesting callbacks.
+func findJobDialog(pids []uint32, unattended, readText bool) (found bool, owner uint32, title string, rawParts []string) {
 	enumMu.Lock()
-	defer enumMu.Unlock()
-	clear(enumPIDs)
-	for _, pid := range l.PIDs[:min(l.Listed, uint32(len(l.PIDs)))] {
-		enumPIDs[uint32(pid)] = true
+	defer func() {
+		enumState.reset()
+		enumMu.Unlock()
+	}()
+	for _, pid := range pids {
+		enumState.pids[pid] = true
 	}
-	enumTitle, enumFound, enumUnattended = "", false, unattended
+	enumState.unattended = unattended
 	// EnumWindows returns an error when enumWindow stops it early, on
 	// finding a dialog, so its error says nothing.
 	windows.EnumWindows(enumCallback, nil)
-	return enumTitle, enumFound
+	if !enumState.found {
+		return false, 0, "", nil
+	}
+	if readText {
+		windows.EnumChildWindows(enumState.hwnd, enumChildCallback, nil)
+		if len(enumState.textParts) > 0 {
+			rawParts = append([]string(nil), enumState.textParts...)
+		}
+	}
+	return true, enumState.owner, enumState.title, rawParts
 }
 
 // enumWindow is the EnumWindows callback. It stops at the first dialog of a
-// process in enumPIDs and records its title.
+// process in enumState.pids and records its handle, owner PID, and title.
 func enumWindow(h windows.HWND, _ uintptr) uintptr {
 	var pid uint32
-	if _, err := windows.GetWindowThreadProcessId(h, &pid); err != nil || !enumPIDs[pid] {
+	if _, err := windows.GetWindowThreadProcessId(h, &pid); err != nil || !enumState.pids[pid] {
 		return 1
 	}
 	var class [16]uint16
 	n, _ := windows.GetClassName(h, &class[0], int32(len(class)))
+	if n < 0 || int(n) > len(class) {
+		n = 0
+	}
 	owner, _, _ := procGetWindow.Call(uintptr(h), gwOwner)
 	exStyle, _, _ := procGetWindowLongW.Call(uintptr(h), gwlExStyle)
-	if !isDialogWindow(windows.UTF16ToString(class[:n]), windows.IsWindowVisible(h), owner != 0, enumUnattended, uint32(exStyle)) {
+	if !isDialogWindow(windows.UTF16ToString(class[:n]), windows.IsWindowVisible(h), owner != 0, enumState.unattended, uint32(exStyle)) {
 		return 1
 	}
 	var title [128]uint16
 	m, _, _ := procGetWindowTextW.Call(uintptr(h), uintptr(unsafe.Pointer(&title[0])), uintptr(len(title)))
-	enumTitle, enumFound = windows.UTF16ToString(title[:m]), true
+	if m > uintptr(len(title)) {
+		m = uintptr(len(title))
+	}
+	enumState.hwnd, enumState.owner, enumState.title, enumState.found = h, pid, windows.UTF16ToString(title[:m]), true
 	return 0
+}
+
+// enumDialogChild is the EnumChildWindows callback. It collects text from
+// Static child controls owned by enumState.owner using InternalGetWindowText
+// (which reads cross-process control text without sending window messages) up
+// to maxDialogTextParts and maxDialogTextRaw.
+func enumDialogChild(h windows.HWND, _ uintptr) uintptr {
+	if len(enumState.textParts) >= maxDialogTextParts || enumState.textLen >= maxDialogTextRaw {
+		return 0
+	}
+	var pid uint32
+	if _, err := windows.GetWindowThreadProcessId(h, &pid); err != nil || pid != enumState.owner {
+		return 1
+	}
+	var class [16]uint16
+	n, _ := windows.GetClassName(h, &class[0], int32(len(class)))
+	if n <= 0 || int(n) > len(class) || !strings.EqualFold(windows.UTF16ToString(class[:n]), staticClass) {
+		return 1
+	}
+	var buf [512]uint16
+	m, _, _ := procInternalGetWindowText.Call(uintptr(h), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if m == 0 {
+		return 1
+	}
+	if m > uintptr(len(buf)) {
+		m = uintptr(len(buf))
+	}
+	enumState.textParts = append(enumState.textParts, windows.UTF16ToString(buf[:m]))
+	enumState.textLen += int(m)
+	return 1
 }
 
 // unattended reports whether nobody can answer a dialog because googet runs
