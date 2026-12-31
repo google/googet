@@ -86,14 +86,60 @@ var (
 	msiSuccessCodes = []int{1641, 3010}
 )
 
+// readUninstallDisplayName reads the DisplayName string value from an open
+// uninstall registry key, mapping Windows registry sentinel errors to the
+// OS-independent sentinels used by uninstallKeyAction.
+func readUninstallDisplayName(k registry.Key) (string, error) {
+	val, _, err := k.GetStringValue("DisplayName")
+	if err != nil {
+		switch {
+		case errors.Is(err, registry.ErrNotExist):
+			return "", errUninstallValueNotExist
+		case errors.Is(err, registry.ErrUnexpectedType):
+			return "", errUninstallValueUnexpectedType
+		default:
+			return "", err
+		}
+	}
+	return val, nil
+}
+
+// logUninstallOwnershipFallback logs when an existing uninstall entry's
+// DisplayName cannot be verified as belonging to another package and GooGet
+// falls back to overwriting or removing it. Non-missing read errors log as
+// warnings to match OpenKey failures.
+func logUninstallOwnershipFallback(verb, reg, pkg, reason string, readErr error) {
+	if readErr != nil && !errors.Is(readErr, errUninstallValueNotExist) {
+		logger.Warningf("%s uninstall entry %q for %q: %s.", verb, reg, pkg, reason)
+		return
+	}
+	logger.Infof("%s uninstall entry %q for %q: %s.", verb, reg, pkg, reason)
+}
+
 func addUninstallEntry(dir string, ps *goolib.PkgSpec) error {
-	reg := uninstallBase + "GooGet - " + ps.Name
-	logger.Infof("Adding uninstall entry %q to registry.", reg)
-	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, reg, registry.WRITE)
+	reg := uninstallBase + uninstallDisplayNamePrefix + ps.Name
+	k, existed, err := registry.CreateKey(registry.LOCAL_MACHINE, reg, registry.QUERY_VALUE|registry.SET_VALUE)
 	if err != nil {
 		return err
 	}
 	defer k.Close()
+
+	logged := false
+	if existed {
+		displayName, readErr := readUninstallDisplayName(k)
+		action, owner, reason := uninstallKeyAction(ps.Name, displayName, readErr)
+		if action == uninstallActionKeep {
+			logger.Warningf("Uninstall entry %q belongs to package %q; not overwriting it for %q.", reg, owner, ps.Name)
+			return nil
+		}
+		if reason != "" {
+			logUninstallOwnershipFallback("Overwriting", reg, ps.Name, reason, readErr)
+			logged = true
+		}
+	}
+	if !logged {
+		logger.Infof("Adding uninstall entry %q to registry.", reg)
+	}
 
 	exe := filepath.Join(os.Getenv("GooGetRoot"), "googet.exe")
 
@@ -103,7 +149,7 @@ func addUninstallEntry(dir string, ps *goolib.PkgSpec) error {
 		{"UninstallString", fmt.Sprintf("%s -noconfirm remove %s", exe, ps.Name)},
 		{"InstallLocation", dir},
 		{"DisplayVersion", ps.Version},
-		{"DisplayName", "GooGet - " + ps.Name},
+		{"DisplayName", uninstallDisplayNamePrefix + ps.Name},
 		{"InstallDate", time.Now().Format("20060102")},
 	}
 	for _, re := range table {
@@ -115,10 +161,36 @@ func addUninstallEntry(dir string, ps *goolib.PkgSpec) error {
 }
 
 // RemoveUninstallEntry removes the "Add or remove programs" entry googet adds
-// for a package with an install command. A missing entry is not an error.
+// for a package with an install command. A missing entry is not an error. If
+// the entry's DisplayName identifies a different GooGet package (for example,
+// one differing only in case), the entry is left intact.
 func RemoveUninstallEntry(name string) error {
-	reg := uninstallBase + "GooGet - " + name
-	logger.Infof("Removing uninstall entry %q from registry.", reg)
+	reg := uninstallBase + uninstallDisplayNamePrefix + name
+	logged := false
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, reg, registry.QUERY_VALUE)
+	if err != nil {
+		if errors.Is(err, registry.ErrNotExist) {
+			return nil
+		}
+		logger.Warningf("Could not open uninstall entry %q to check ownership for %q (%v); attempting removal.", reg, name, err)
+		logged = true
+	} else {
+		displayName, readErr := readUninstallDisplayName(k)
+		// Close the handle before DeleteKey so Windows removes the key immediately.
+		k.Close()
+		action, owner, reason := uninstallKeyAction(name, displayName, readErr)
+		if action == uninstallActionKeep {
+			logger.Infof("Uninstall entry %q belongs to package %q; not removing it for %q.", reg, owner, name)
+			return nil
+		}
+		if reason != "" {
+			logUninstallOwnershipFallback("Removing", reg, name, reason, readErr)
+			logged = true
+		}
+	}
+	if !logged {
+		logger.Infof("Removing uninstall entry %q from registry.", reg)
+	}
 	if err := registry.DeleteKey(registry.LOCAL_MACHINE, reg); err != nil && !errors.Is(err, registry.ErrNotExist) {
 		return err
 	}
