@@ -13,12 +13,22 @@ limitations under the License.
 
 package goolib
 
+import (
+	"fmt"
+	"strings"
+	"unicode"
+)
+
 // This file has no build tag, unlike the Windows code that uses it, so that
-// isDialogWindow is tested on every OS.
+// dialog classification and message formatting are tested on every OS.
 
 const (
 	dialogClass       = "#32770" // The window class of standard dialogs.
+	staticClass       = "Static" // The window class of standard dialog text controls.
 	wsExDlgModalFrame = 0x1      // WS_EX_DLGMODALFRAME.
+	// maxDialogTextRunes bounds the normalized static-control text included in
+	// dialog warnings and errors.
+	maxDialogTextRunes = 300
 )
 
 // isDialogWindow reports whether a top-level window with the given class,
@@ -35,4 +45,45 @@ func isDialogWindow(class string, visible, owned, unattended bool, exStyle uint3
 		return false
 	}
 	return class == dialogClass || owned && exStyle&wsExDlgModalFrame != 0
+}
+
+// normalizeDialogText joins raw text read from a dialog's Static child
+// controls into a single printable line, collapsing whitespace and control
+// characters and capping the result at maxDialogTextRunes runes.
+func normalizeDialogText(parts []string) string {
+	var b strings.Builder
+	needSpace := false
+	for _, part := range parts {
+		for _, r := range part {
+			if unicode.IsControl(r) || unicode.IsSpace(r) {
+				if b.Len() > 0 {
+					needSpace = true
+				}
+				continue
+			}
+			if needSpace {
+				b.WriteByte(' ')
+				needSpace = false
+			}
+			b.WriteRune(r)
+		}
+		if b.Len() > 0 {
+			needSpace = true
+		}
+	}
+	s := b.String()
+	runes := []rune(s)
+	if len(runes) <= maxDialogTextRunes {
+		return s
+	}
+	return strings.TrimRight(string(runes[:maxDialogTextRunes-3]), " ") + "..."
+}
+
+// describeDialog formats a dialog's title and optional normalized body text
+// for log messages and errors. Without text it matches fmt.Sprintf("%q", title).
+func describeDialog(title, text string) string {
+	if text == "" {
+		return fmt.Sprintf("%q", title)
+	}
+	return fmt.Sprintf("%q (%q)", title, text)
 }
