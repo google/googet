@@ -180,6 +180,18 @@ parent a waiting parent. Ticks that show a dialog, or on which the processes
 cannot all be read, do not count toward this, and a warning is followed by
 another one when work resumes.
 
+While the inactivity watch runs, googet also logs, every 15 minutes, how long
+each command has run against `installtimeout` and whether it shows a dialog,
+has had no activity, has had only waiting parent processes active, or is
+active. The same line gives the number of processes running in its job and
+the ones that did the most I/O since the last such line, with CPU time
+breaking ties and the one that used the most CPU time always included. A
+command that something outside googet kills, such as a supervisor with a
+shorter limit than `installtimeout`, therefore still leaves a trace in the
+log. When googet runs its first command, it logs the `installtimeout`,
+`inactivitytimeout` and `inactivitymode` in effect and, where it detects
+dialogs, whether a user can answer them.
+
 ## Repo file
 
 GooGet has the ability to use a repo file to change some repo specific settings.

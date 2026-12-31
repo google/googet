@@ -67,7 +67,8 @@ type workKey struct {
 	created uint64
 }
 
-// workCounters are a process's CPU time and I/O operation and byte counts.
+// workCounters are a process's CPU time, in 100ns units, and I/O operation and
+// byte counts.
 type workCounters struct {
 	cpu, ops, bytes uint64
 }
@@ -89,12 +90,24 @@ type workObs struct {
 
 // workTracker tells work from waiting across ticks. It keeps the counters of
 // each live job member from the last good tick, keyed by workKey, and the sum
-// of the counters whose smallest change always counts as work.
+// of the counters whose smallest change always counts as work, and feeds every
+// readable snapshot to period for heartbeats.
 type workTracker struct {
 	leaf, parent workFloors
 	last         map[workKey]workCounters
 	lastStrict   uint64
 	valid        bool
+	period       periodTracker
+}
+
+// runningAt reports whether the process sampled in s was running when the
+// snapshot taken at taken was: readable and created by then, or unreadable
+// and not known to have exited.
+func (s procSample) runningAt(taken uint64) bool {
+	if s.ok {
+		return s.created <= taken
+	}
+	return !s.exited
 }
 
 // liveSamples returns the samples of the members of snap that are running,
@@ -113,14 +126,13 @@ func liveSamples(snap jobSnapshot) (map[uint32]procSample, error) {
 	for _, pid := range pids {
 		s := snap.samples[pid]
 		switch {
-		case !s.ok && s.exited:
-			// The process exited.
+		case !s.runningAt(snap.taken):
+			// The process exited, or a process started or reused the PID
+			// after the snapshot.
 		case !s.ok:
 			if err == nil {
 				err = procReadError("job", pid, s)
 			}
-		case s.created > snap.taken:
-			// A process started, or reused the PID, after the snapshot.
 		case s.ioErr != nil:
 			if err == nil {
 				err = fmt.Errorf("reading I/O counters of job process %d: %w", pid, s.ioErr)
@@ -152,6 +164,7 @@ func (t *workTracker) observe(snap jobSnapshot, err error, output uint64) workOb
 		return fail(errors.New("job process list was truncated"))
 	}
 	live, err := liveSamples(snap)
+	t.period.account(snap, live)
 	if err != nil {
 		return fail(err)
 	}

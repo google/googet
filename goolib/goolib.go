@@ -685,6 +685,8 @@ func runContained(c *exec.Cmd, timeout time.Duration) (err error) {
 	if w != nil {
 		w.work = p.work
 	}
+	dialogs := w != nil && p.dialog != nil
+	runLimits.log(describeLimits(timeout, w, dialogs, dialogs && w.unattended()))
 	return supervise(c.Path, done, &supervised, timeout, w)
 }
 
@@ -701,13 +703,19 @@ func supervise(name string, done <-chan error, p *contained, timeout time.Durati
 	}
 	var s *watchState
 	var tracker *workTracker
+	// start is when supervision began, and lastBeat how long the command had
+	// run at the last heartbeat. Each tick carries the time it fired, which
+	// tells how long the command has run at it.
+	var start time.Time
+	var lastBeat time.Duration
 	// Without a watch, ticks stays nil and never fires.
 	if w != nil {
+		start = w.now()
 		// The baseline is taken before the first tick can arrive. If it cannot
 		// be read, the first tick either reports the error or sees a change,
 		// and counts as active either way.
 		cpu, io, _ := w.sample()
-		s = &watchState{w: w, name: name, lastCPU: cpu, lastIO: io}
+		s = &watchState{w: w, name: name, lastCPU: cpu, lastIO: io, timeout: timeout}
 		if w.work != nil {
 			tracker = &workTracker{leaf: w.leafFloor, parent: w.parentFloor}
 			snap, err := w.work()
@@ -738,8 +746,8 @@ func supervise(name string, done <-chan error, p *contained, timeout time.Durati
 			return err
 		case <-deadline:
 			return stop(fmt.Errorf("%w: %s was killed after %v", ErrTimeout, name, timeout))
-		case <-ticks:
-			o := observation{unattended: w.unattended()}
+		case now := <-ticks:
+			o := observation{unattended: w.unattended(), elapsed: now.Sub(start)}
 			o.cpu, o.io, o.err = w.sample()
 			if tracker != nil {
 				snap, err := w.work()
@@ -767,6 +775,13 @@ func supervise(name string, done <-chan error, p *contained, timeout time.Durati
 					w.info(d.format, d.args...)
 				case actWarn, actResume:
 					w.warn(d.format, d.args...)
+				case actHeartbeat:
+					var procs string
+					if tracker != nil {
+						procs = tracker.period.report(o.elapsed - lastBeat)
+					}
+					w.info("%s%s", fmt.Sprintf(d.format, d.args...), procs)
+					lastBeat = o.elapsed
 				}
 			}
 		}
@@ -787,8 +802,8 @@ type dialogObs struct {
 // observation is what supervise sees on one tick of a watch: the activity
 // samples or the error reading them, any dialog observed together with its
 // owner-subtree sample, whether nobody can answer a dialog, whether the
-// command itself has exited, and what the job's processes did apart from
-// waiting for their children.
+// command itself has exited, what the job's processes did apart from waiting
+// for their children, and how long the command has run.
 type observation struct {
 	cpu, io    uint64
 	err        error
@@ -796,6 +811,7 @@ type observation struct {
 	unattended bool
 	exited     bool
 	work       workObs
+	elapsed    time.Duration
 }
 
 // action is what a decision asks supervise to do.
@@ -811,6 +827,9 @@ const (
 	actResume
 	// actKill kills the command, which then fails with the decision's error.
 	actKill
+	// actHeartbeat logs an informational message about a long-running command,
+	// to which supervise adds what the processes in its job did.
+	actHeartbeat
 )
 
 // decision is one thing supervise does after a tick. format and args describe
@@ -840,8 +859,9 @@ type dialogBase struct {
 // command name: the last samples, the number of ticks since they changed,
 // whether that stretch of inactivity was warned about, whether a failure to
 // read the activity, the dialog owner's I/O or the job's processes was warned
-// about, the last valid dialog owner baseline, the current dialog stretch, and
-// the current stretch in which only waiting parent processes were active.
+// about, the last valid dialog owner baseline, the current dialog stretch,
+// the current stretch in which only waiting parent processes were active, the
+// number of ticks since the last heartbeat, and the command's installtimeout.
 type watchState struct {
 	w                  *watch
 	name               string
@@ -852,6 +872,8 @@ type watchState struct {
 	workUnreadable     bool
 	dialogBase         dialogBase
 	wait               waitStretch
+	sinceBeat          int
+	timeout            time.Duration
 	dialogStretch
 }
 
@@ -986,6 +1008,14 @@ func (s *watchState) step(o observation) []decision {
 	// The waiting-parent check runs on every tick, including active ones, and
 	// a kill always comes last.
 	ds = append(ds, s.waitStep(o, kill != nil, resumed)...)
+	// A heartbeat comes every heartbeatTicks ticks, whatever the tick shows.
+	if s.w.heartbeatTicks > 0 {
+		s.sinceBeat++
+		if s.sinceBeat >= s.w.heartbeatTicks {
+			s.sinceBeat = 0
+			ds = append(ds, s.heartbeatDecision(o))
+		}
+	}
 	if kill != nil {
 		ds = append(ds, *kill)
 	}
@@ -1044,9 +1074,15 @@ func (b *byteCounter) Write(p []byte) (int, error) {
 // one per interval, and the command is inactive once neither has changed for
 // limit. monitor makes inactivity call warn instead of killing the command.
 // grace is how long the command may meet the stuck-dialog condition of
-// ErrDialog before it is acted on. info logs dialogs that a user can answer.
+// ErrDialog before it is acted on. info logs dialogs that a user can answer
+// and heartbeats, which come every heartbeatTicks ticks unless it is 0.
 // unattended reports whether nobody can answer a dialog; supervise calls it
 // once per tick.
+//
+// A heartbeat tells how long the command has run at its tick: the time the
+// tick carries less the time now returned when supervise started. Ticks
+// injected in place of a ticker must therefore carry their firing times on
+// the clock of now.
 type watch struct {
 	sample                 func() (cpu, io uint64, err error)
 	dialogSample           func(owner uint32) (dialogSample, error)
@@ -1054,6 +1090,8 @@ type watch struct {
 	output                 func() uint64
 	leafFloor, parentFloor workFloors
 	limit, interval, grace time.Duration
+	heartbeatTicks         int
+	now                    func() time.Time
 	ticks                  <-chan time.Time
 	monitor                bool
 	warn, info             func(format string, v ...any)
@@ -1113,6 +1151,10 @@ func newWatch(activity func() (cpu, io uint64, err error), dialogActivity func(o
 	// Sampling about six times per limit keeps the overshoot small.
 	interval := max(min(maxInterval, limit/6), minInterval)
 	leaf, parent := newWorkFloors(interval)
+	var heartbeatTicks int
+	if heartbeatInterval > 0 {
+		heartbeatTicks = max(1, int(heartbeatInterval/interval))
+	}
 	return &watch{
 		// Service processes exiting can shrink n while out grows, though exact
 		// cancellation on the same tick is negligible.
@@ -1120,13 +1162,15 @@ func newWatch(activity func() (cpu, io uint64, err error), dialogActivity func(o
 			cpu, n, err := activity()
 			return cpu, n + out.n.Load(), err
 		},
-		dialogSample: ds,
-		output:       out.n.Load,
-		leafFloor:    leaf,
-		parentFloor:  parent,
-		limit:        limit,
-		grace:        grace,
-		interval:     interval,
+		dialogSample:   ds,
+		output:         out.n.Load,
+		leafFloor:      leaf,
+		parentFloor:    parent,
+		limit:          limit,
+		grace:          grace,
+		interval:       interval,
+		heartbeatTicks: heartbeatTicks,
+		now:            time.Now,
 		// Only an explicit enforce kills; anything else, such as a typo, monitors.
 		monitor:    mode != InactivityEnforce,
 		warn:       logger.Warningf,

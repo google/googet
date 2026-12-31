@@ -61,6 +61,10 @@ type fakeCmd struct {
 	dialogStrict      atomic.Uint64
 	dialogUnreadable  atomic.Bool
 	dialogOwnerGone   atomic.Bool
+	// sent counts the ticks sent, interval apart; only the test goroutine
+	// uses them.
+	sent     int
+	interval time.Duration
 	// mu guards dialogTitle, dialogText, warnMsgs and infoMsgs.
 	mu          sync.Mutex
 	dialogTitle string
@@ -160,6 +164,10 @@ func startSuperviseFake(t *testing.T, mode string, timeout time.Duration, withDi
 		t.Fatalf("newWatch(mode %q) = nil, want a watch", mode)
 	}
 	w.ticks = f.ticks
+	// The command starts at the zero time, and tick n comes n intervals
+	// later.
+	w.now = func() time.Time { return time.Time{} }
+	f.interval = w.interval
 	w.warn = func(format string, v ...any) {
 		msg := fmt.Sprintf(format, v...)
 		f.mu.Lock()
@@ -195,13 +203,20 @@ func (f *fakeCmd) tick(t *testing.T, n int) {
 	t.Helper()
 	for i := range n {
 		select {
-		case f.ticks <- time.Time{}:
+		case f.ticks <- f.nextTick():
 		case err := <-f.result:
 			t.Fatalf("supervise() = %v after %d ticks, want it still running", err, i)
 		case <-time.After(10 * time.Second):
 			t.Fatalf("supervise() blocked after %d ticks, want it handling ticks", i)
 		}
 	}
+}
+
+// nextTick returns the time of the next tick, one interval after the one
+// before.
+func (f *fakeCmd) nextTick() time.Time {
+	f.sent++
+	return time.Time{}.Add(time.Duration(f.sent) * f.interval)
 }
 
 // wait returns what supervise returned.
@@ -225,7 +240,7 @@ func (f *fakeCmd) tickWithUntilReturn(t *testing.T, n int, work func(tick int)) 
 			work(i)
 		}
 		select {
-		case f.ticks <- time.Time{}:
+		case f.ticks <- f.nextTick():
 		case err := <-f.result:
 			return err
 		case <-time.After(10 * time.Second):
@@ -460,6 +475,8 @@ func render(ds []decision) []string {
 			got = append(got, "info: "+fmt.Sprintf(d.format, d.args...))
 		case actResume:
 			got = append(got, "resume: "+fmt.Sprintf(d.format, d.args...))
+		case actHeartbeat:
+			got = append(got, "heartbeat: "+fmt.Sprintf(d.format, d.args...))
 		default:
 			got = append(got, "warn: "+fmt.Sprintf(d.format, d.args...))
 		}
