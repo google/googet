@@ -91,6 +91,7 @@ func startContained(c *exec.Cmd, sigs *signalRelay) (*contained, error) {
 		p.dialogActivity = func(owner uint32) (dialogSample, error) {
 			return jobDialogActivity(job, c.Path, serviceWarnOnce, owner)
 		}
+		p.work = func() (jobSnapshot, error) { return gatherJob(job, c.Path, serviceWarnOnce) }
 		closeJob = func() {
 			if err := setJobLimits(job, windows.JOB_OBJECT_LIMIT_BREAKAWAY_OK); err != nil {
 				logger.Warningf("Failed to clear the kill-on-close limit for %s; its remaining descendants will be killed: %v", c.Path, err)
@@ -272,12 +273,13 @@ func jobPIDsWith(initialCap int, query func(buf []uintptr) (uintptr, error)) (pi
 // Tests replace it.
 var windowsDir = windows.GetSystemWindowsDirectory
 
-// procSnapshot holds the process parent/child graph and service root
-// candidates read from one Toolhelp snapshot, along with the system time right
-// after the snapshot so processes created later can be skipped.
+// procSnapshot holds the process parent/child graph, image names and service
+// root candidates read from one Toolhelp snapshot, along with the system time
+// right after the snapshot so processes created later can be skipped.
 type procSnapshot struct {
 	parent     map[uint32]uint32
 	children   map[uint32][]uint32
+	names      map[uint32]string
 	candidates []uint32
 	taken      uint64
 }
@@ -296,13 +298,16 @@ func snapshotProcesses() (procSnapshot, error) {
 	s := procSnapshot{
 		parent:   map[uint32]uint32{},
 		children: map[uint32][]uint32{},
+		names:    map[uint32]string{},
 		taken:    filetimeTicks(now),
 	}
 	e := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
 	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
+		name := windows.UTF16ToString(e.ExeFile[:])
 		s.parent[e.ProcessID] = e.ParentProcessID
 		s.children[e.ParentProcessID] = append(s.children[e.ParentProcessID], e.ProcessID)
-		if _, ok := serviceImages[strings.ToLower(windows.UTF16ToString(e.ExeFile[:]))]; ok {
+		s.names[e.ProcessID] = name
+		if _, ok := serviceImages[strings.ToLower(name)]; ok {
 			s.candidates = append(s.candidates, e.ProcessID)
 		}
 	}
@@ -347,36 +352,62 @@ func serviceActivity(name string, warnOnce func(format string, v ...any)) (cpu, 
 	return cpu, io, nil
 }
 
-// jobDialogActivity samples the I/O of the dialog owner's in-job subtree plus
-// the strict counters (TotalProcesses and Windows Installer/servicing activity)
-// from one shared Toolhelp snapshot. It fails closed whenever the job PID list
-// is incomplete or the owner or a needed job member cannot be read.
-func jobDialogActivity(job windows.Handle, name string, serviceWarnOnce func(format string, v ...any), owner uint32) (dialogSample, error) {
+// gatherJob reads, for the command name, the PIDs listed in job and whether
+// that list is complete, one Toolhelp snapshot, the job's accounting, a sample
+// of every listed member when the list is complete, and the Windows Installer
+// and servicing activity from the same snapshot, logging the first failure to
+// read a service process through serviceWarnOnce.
+func gatherJob(job windows.Handle, name string, serviceWarnOnce func(format string, v ...any)) (jobSnapshot, error) {
 	pids, complete, err := jobPIDs(job)
 	if err != nil {
-		return dialogSample{}, fmt.Errorf("listing job processes: %w", err)
+		return jobSnapshot{}, fmt.Errorf("listing job processes: %w", err)
 	}
 	snap, err := snapshotProcesses()
 	if err != nil {
-		return dialogSample{}, fmt.Errorf("capturing process snapshot: %w", err)
+		return jobSnapshot{}, fmt.Errorf("capturing process snapshot: %w", err)
 	}
 	a, err := queryJobAccounting(job)
 	if err != nil {
-		return dialogSample{}, fmt.Errorf("querying job accounting: %w", err)
+		return jobSnapshot{}, fmt.Errorf("querying job accounting: %w", err)
 	}
-	members := make(map[uint32]bool, len(pids))
+	j := jobSnapshot{
+		members:        make(map[uint32]bool, len(pids)),
+		complete:       complete,
+		parent:         snap.parent,
+		children:       snap.children,
+		names:          snap.names,
+		taken:          snap.taken,
+		samples:        make(map[uint32]procSample, len(pids)),
+		totalProcesses: uint64(a.TotalProcesses),
+	}
 	for _, pid := range pids {
-		members[pid] = true
+		j.members[pid] = true
+		// Consumers reject an incomplete list before reading any sample.
+		if complete {
+			j.samples[pid] = processActivity(pid)
+		}
 	}
-	ops, bytes, err := subtreeIO(owner, members, complete, snap.parent, snap.children, snap.taken, processActivity)
+	j.serviceCPU, j.serviceIO = serviceActivityFromSnapshot(name, snap, serviceWarnOnce)
+	return j, nil
+}
+
+// jobDialogActivity samples the I/O of the dialog owner's in-job subtree plus
+// the strict counters (TotalProcesses and Windows Installer/servicing activity)
+// from one gatherJob snapshot. It fails closed whenever the job PID list is
+// incomplete or the owner or a needed job member cannot be read.
+func jobDialogActivity(job windows.Handle, name string, serviceWarnOnce func(format string, v ...any), owner uint32) (dialogSample, error) {
+	snap, err := gatherJob(job, name, serviceWarnOnce)
 	if err != nil {
 		return dialogSample{}, err
 	}
-	_, svcIO := serviceActivityFromSnapshot(name, snap, serviceWarnOnce)
+	ops, bytes, err := subtreeIO(owner, snap.members, snap.complete, snap.parent, snap.children, snap.taken, func(pid uint32) procSample { return snap.samples[pid] })
+	if err != nil {
+		return dialogSample{}, err
+	}
 	return dialogSample{
 		subtreeOps:   ops,
 		subtreeBytes: bytes,
-		strict:       uint64(a.TotalProcesses) + svcIO,
+		strict:       snap.totalProcesses + snap.serviceIO,
 	}, nil
 }
 

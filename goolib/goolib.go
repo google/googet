@@ -125,7 +125,10 @@ const (
 // descendants that break away from the job, and by other services, WMI or
 // scheduled tasks the command hands work to, is not seen as activity.
 // InactivityEnforce can then kill the command while that work carries on,
-// which is why InactivityMonitor is the default. googet sets it from the
+// which is why InactivityMonitor is the default. In either of those modes, a
+// stretch of InactivityTimeout in which the only processes in the job that
+// show activity are parent processes waiting for their children is logged as
+// a warning but never acted on. googet sets it from the
 // inactivitymode key in googet.conf, and goopack sets it to InactivityOff.
 var InactivityMode = InactivityMonitor
 
@@ -328,6 +331,11 @@ type contained struct {
 	// process owning a detected dialog, or an error if they cannot be read
 	// reliably. It is nil where per-subtree counters are unavailable.
 	dialogActivity func(owner uint32) (dialogSample, error)
+	// work returns a snapshot of the processes in the command's job, which
+	// tells parent processes that only wait for their children from working
+	// ones, or an error if it cannot be read. It is nil where the processes of
+	// the command cannot be listed.
+	work func() (jobSnapshot, error)
 }
 
 // addActivity returns an activity func that sums the counters of a and b and
@@ -512,24 +520,14 @@ func subtreeIO(owner uint32, members map[uint32]bool, complete bool, parent map[
 		samples[pid] = ms
 	}
 
-	liveJobParent := func(pid uint32, created uint64) (uint32, bool) {
-		ppid, ok := parent[pid]
-		if !ok {
-			return 0, false
-		}
-		ps, ok := samples[ppid]
-		if !ok || ps.created > taken || ps.created > created {
-			return 0, false
-		}
-		return ppid, true
-	}
+	g := jobGraph{parent: parent, samples: samples, taken: taken}
 
 	// Exclude live in-job ancestors of owner from the orphan check so a
 	// waiting wrapper created within the same clock tick as owner is never
 	// mistaken for an orphaned descendant.
 	ancestors := map[uint32]bool{owner: true}
 	for cur := owner; ; {
-		ppid, ok := liveJobParent(cur, samples[cur].created)
+		ppid, ok := g.liveParent(cur, samples[cur].created)
 		if !ok || ancestors[ppid] {
 			break
 		}
@@ -546,7 +544,7 @@ func subtreeIO(owner uint32, members map[uint32]bool, complete bool, parent map[
 		if !ok || ms.created > taken || ms.created < ownerSample.created {
 			continue
 		}
-		if _, alive := liveJobParent(pid, ms.created); !alive {
+		if _, alive := g.liveParent(pid, ms.created); !alive {
 			roots = append(roots, pid)
 		}
 	}
@@ -683,7 +681,11 @@ func runContained(c *exec.Cmd, timeout time.Duration) (err error) {
 	supervised.kill = func() error { return killTree(p.kill, c.Process.Kill, p.exited) }
 	done := make(chan error, 1)
 	go func() { done <- c.Wait() }()
-	return supervise(c.Path, done, &supervised, timeout, newWatch(p.activity, p.dialogActivity, &out, InactivityTimeout, InactivityMode))
+	w := newWatch(p.activity, p.dialogActivity, &out, InactivityTimeout, InactivityMode)
+	if w != nil {
+		w.work = p.work
+	}
+	return supervise(c.Path, done, &supervised, timeout, w)
 }
 
 // supervise returns the result of waiting for the command, received from done.
@@ -698,6 +700,7 @@ func supervise(name string, done <-chan error, p *contained, timeout time.Durati
 		deadline = t.C
 	}
 	var s *watchState
+	var tracker *workTracker
 	// Without a watch, ticks stays nil and never fires.
 	if w != nil {
 		// The baseline is taken before the first tick can arrive. If it cannot
@@ -705,6 +708,11 @@ func supervise(name string, done <-chan error, p *contained, timeout time.Durati
 		// and counts as active either way.
 		cpu, io, _ := w.sample()
 		s = &watchState{w: w, name: name, lastCPU: cpu, lastIO: io}
+		if w.work != nil {
+			tracker = &workTracker{leaf: w.leafFloor, parent: w.parentFloor}
+			snap, err := w.work()
+			tracker.observe(snap, err, w.outputBytes())
+		}
 		ticks = w.ticks
 		if ticks == nil {
 			t := time.NewTicker(w.interval)
@@ -733,6 +741,10 @@ func supervise(name string, done <-chan error, p *contained, timeout time.Durati
 		case <-ticks:
 			o := observation{unattended: w.unattended()}
 			o.cpu, o.io, o.err = w.sample()
+			if tracker != nil {
+				snap, err := w.work()
+				o.work = tracker.observe(snap, err, w.outputBytes())
+			}
 			if p.dialog != nil {
 				if info, ok := p.dialog(o.unattended); ok {
 					o.dlg = dialogObs{shown: true, title: info.title, text: info.text, owner: info.owner}
@@ -774,14 +786,16 @@ type dialogObs struct {
 
 // observation is what supervise sees on one tick of a watch: the activity
 // samples or the error reading them, any dialog observed together with its
-// owner-subtree sample, whether nobody can answer a dialog, and whether the
-// command itself has exited.
+// owner-subtree sample, whether nobody can answer a dialog, whether the
+// command itself has exited, and what the job's processes did apart from
+// waiting for their children.
 type observation struct {
 	cpu, io    uint64
 	err        error
 	dlg        dialogObs
 	unattended bool
 	exited     bool
+	work       workObs
 }
 
 // action is what a decision asks supervise to do.
@@ -825,8 +839,9 @@ type dialogBase struct {
 // watchState is what supervise remembers between ticks of the watch w of the
 // command name: the last samples, the number of ticks since they changed,
 // whether that stretch of inactivity was warned about, whether a failure to
-// read the activity or the dialog owner's I/O was warned about, the last valid
-// dialog owner baseline, and the current dialog stretch.
+// read the activity, the dialog owner's I/O or the job's processes was warned
+// about, the last valid dialog owner baseline, the current dialog stretch, and
+// the current stretch in which only waiting parent processes were active.
 type watchState struct {
 	w                  *watch
 	name               string
@@ -834,7 +849,9 @@ type watchState struct {
 	idle               int
 	warned, unreadable bool
 	dialogUnreadable   bool
+	workUnreadable     bool
 	dialogBase         dialogBase
+	wait               waitStretch
 	dialogStretch
 }
 
@@ -945,6 +962,7 @@ func (s *watchState) step(o observation) []decision {
 		}
 		s.dialogStretch = dialogStretch{wasAnswerable: s.wasAnswerable}
 	}
+	var kill *decision
 	if !s.dialogHandled && time.Duration(s.dialogSeen)*s.w.interval >= s.w.grace && !o.exited {
 		s.dialogHandled = true
 		desc := describeDialog(o.dlg.title, o.dlg.text)
@@ -952,28 +970,49 @@ func (s *watchState) step(o observation) []decision {
 		case answerable:
 			ds = append(ds, decision{action: actInfo, format: "%s shows %s, which a user can answer", args: []any{s.name, desc}})
 		case !s.w.monitor:
-			return append(ds, decision{action: actKill, err: ErrDialog, format: "%s was killed after showing a dialog for %v: %s", args: []any{s.name, s.w.grace, desc}})
+			kill = &decision{action: actKill, err: ErrDialog, format: "%s was killed after showing a dialog for %v: %s", args: []any{s.name, s.w.grace, desc}}
 		default:
 			ds = append(ds, decision{action: actWarn, format: "%s has shown %s for %v with nobody to answer it; it would have been killed with inactivitymode %s", args: []any{s.name, desc, s.w.grace, InactivityEnforce}})
 			s.dialogWarned, s.warnedTitle = true, o.dlg.title
 		}
 	}
+	// A dialog kill ends the tick before the regular check runs.
+	var resumed bool
+	if kill == nil {
+		var rds []decision
+		rds, kill, resumed = s.regularStep(o, active, answerable)
+		ds = append(ds, rds...)
+	}
+	// The waiting-parent check runs on every tick, including active ones, and
+	// a kill always comes last.
+	ds = append(ds, s.waitStep(o, kill != nil, resumed)...)
+	if kill != nil {
+		ds = append(ds, *kill)
+	}
+	return ds
+}
+
+// regularStep applies the inactivity limit to the job-wide activity of one
+// tick. It returns its messages, the kill decision, if any, and whether it
+// logged that activity resumed.
+func (s *watchState) regularStep(o observation, active, answerable bool) (ds []decision, kill *decision, resumed bool) {
 	if active {
 		// Telling a slow command from a hung one needs both ends of a stretch
 		// that was warned about. A failed sample is not known to be activity.
 		if s.warned && o.err == nil {
 			ds = append(ds, decision{action: actResume, format: "%s is active again after %v without activity", args: []any{s.name, time.Duration(s.idle) * s.w.interval}})
+			resumed = true
 		}
 		s.idle, s.warned = 0, false
-		return ds
+		return ds, nil, resumed
 	}
 	s.idle++
 	if time.Duration(s.idle)*s.w.interval < s.w.limit || o.exited {
-		return ds
+		return nil, nil, false
 	}
 	// A user may take their time to answer a dialog.
 	if !s.w.monitor && !answerable {
-		return append(ds, decision{action: actKill, err: ErrInactive, format: "%s was killed after %v without activity", args: []any{s.name, s.w.limit}})
+		return nil, &decision{action: actKill, err: ErrInactive, format: "%s was killed after %v without activity", args: []any{s.name, s.w.limit}}, false
 	}
 	if !s.warned {
 		if answerable {
@@ -983,7 +1022,7 @@ func (s *watchState) step(o observation) []decision {
 		}
 		s.warned = true
 	}
-	return ds
+	return ds, nil, false
 }
 
 // byteCounter is an io.Writer that counts the bytes written to it.
@@ -998,15 +1037,22 @@ func (b *byteCounter) Write(p []byte) (int, error) {
 // that change with the command's CPU time and with its other activity, or an
 // error if they could not be read. dialogSample, when non-nil, samples the
 // dialog owner's in-job subtree I/O and strict counters on ticks that see a
-// dialog. sample is called on each tick of ticks, one per interval, and the
-// command is inactive once neither has changed for limit. monitor makes
-// inactivity call warn instead of killing the command. grace is how long the
-// command may meet the stuck-dialog condition of ErrDialog before it is acted
-// on. info logs dialogs that a user can answer. unattended reports whether
-// nobody can answer a dialog; supervise calls it once per tick.
+// dialog. work, when non-nil, snapshots the job's processes on each tick so
+// that parent processes that only wait for their children can be told from
+// working ones, using leafFloor and parentFloor, and output returns the number
+// of bytes the command has written. sample is called on each tick of ticks,
+// one per interval, and the command is inactive once neither has changed for
+// limit. monitor makes inactivity call warn instead of killing the command.
+// grace is how long the command may meet the stuck-dialog condition of
+// ErrDialog before it is acted on. info logs dialogs that a user can answer.
+// unattended reports whether nobody can answer a dialog; supervise calls it
+// once per tick.
 type watch struct {
 	sample                 func() (cpu, io uint64, err error)
 	dialogSample           func(owner uint32) (dialogSample, error)
+	work                   func() (jobSnapshot, error)
+	output                 func() uint64
+	leafFloor, parentFloor workFloors
 	limit, interval, grace time.Duration
 	ticks                  <-chan time.Time
 	monitor                bool
@@ -1014,11 +1060,24 @@ type watch struct {
 	unattended             func() bool
 }
 
+// outputBytes returns the number of bytes the command has written, or 0 if
+// w does not count them.
+func (w *watch) outputBytes() uint64 {
+	if w.output == nil {
+		return 0
+	}
+	return w.output()
+}
+
 // minInactivity and minInterval bound the inactivity limit and the sampling
 // interval from below. Windows charges CPU time in clock ticks of about 15.6ms,
 // so a busy command can show no change over very short periods. Tests lower
 // them.
 var minInactivity, minInterval = time.Minute, time.Second
+
+// maxInterval is the longest sampling interval newWatch uses; limits of
+// 6*maxInterval or more are sampled at it.
+const maxInterval = 10 * time.Second
 
 // raiseLimitWarning makes newWatch warn only once about raising a short limit.
 var raiseLimitWarning sync.Once
@@ -1051,6 +1110,9 @@ func newWatch(activity func() (cpu, io uint64, err error), dialogActivity func(o
 			return s, err
 		}
 	}
+	// Sampling about six times per limit keeps the overshoot small.
+	interval := max(min(maxInterval, limit/6), minInterval)
+	leaf, parent := newWorkFloors(interval)
 	return &watch{
 		// Service processes exiting can shrink n while out grows, though exact
 		// cancellation on the same tick is negligible.
@@ -1059,10 +1121,12 @@ func newWatch(activity func() (cpu, io uint64, err error), dialogActivity func(o
 			return cpu, n + out.n.Load(), err
 		},
 		dialogSample: ds,
+		output:       out.n.Load,
+		leafFloor:    leaf,
+		parentFloor:  parent,
 		limit:        limit,
 		grace:        grace,
-		// Sampling about six times per limit keeps the overshoot small.
-		interval: max(min(10*time.Second, limit/6), minInterval),
+		interval:     interval,
 		// Only an explicit enforce kills; anything else, such as a typo, monitors.
 		monitor:    mode != InactivityEnforce,
 		warn:       logger.Warningf,

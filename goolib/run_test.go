@@ -42,8 +42,9 @@ import (
 // "sleep-hup" are the grandchild; "true" exits at once; "spin" uses CPU
 // without output for spinFor and exits; "breakaway", "dialog", "io-worker",
 // "poll-dialog", "dialog-io", "dialog-child-io", "spawn-io-and-exit",
-// "dialog-orphan-io", "hidden-helper-window", "hidden-modal-dialog" and
-// "spawn-spin" are Windows-only (see platformHelper).
+// "dialog-orphan-io", "hidden-helper-window", "hidden-modal-dialog",
+// "spawn-spin", "run-waiting", "poll-wait", "parent-io" and "child-io" are
+// Windows-only (see platformHelper).
 const helperEnv = "GOOLIB_TEST_HELPER"
 
 // runReturned is printed to stderr by actAsGooget once Run has behaved as

@@ -167,6 +167,19 @@ since their CPU time counts, it may only end at `installtimeout`. `monitor`
 also logs when a dialog it warned about goes away or its owner subtree does I/O
 again.
 
+A parent process waiting for a child, such as a script blocked in
+`Start-Process -Wait`, keeps the job's counters moving even while that child is
+stuck. So `monitor` and `enforce` both log a warning, but never kill, when for
+`inactivitytimeout` no process starts or exits, the command writes no output,
+the Windows Installer and servicing processes are idle, and the only activity
+in the job comes from processes with a live child in the job that each stay
+within 100ms of CPU time, 200 I/O operations and 64 KiB per 10s. Any other
+process counts as working on any CPU time or on more than a couple of I/O
+operations or 4 KiB per 10s, and a `conhost.exe` child does not make its
+parent a waiting parent. Ticks that show a dialog, or on which the processes
+cannot all be read, do not count toward this, and a warning is followed by
+another one when work resumes.
+
 ## Repo file
 
 GooGet has the ability to use a repo file to change some repo specific settings.

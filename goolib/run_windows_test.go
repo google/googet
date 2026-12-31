@@ -370,6 +370,10 @@ func platformHelper(mode string) {
 		// so the worker becomes an orphan in the job.
 		_ = startIOWorker()
 		os.Exit(0)
+	case "run-waiting":
+		actAsWaitingGooget()
+	case "poll-wait", "parent-io", "child-io":
+		pollWait(mode)
 	case "dialog-orphan-io":
 		// Wait for the intermediate process to exit before showing the dialog
 		// so the io-worker is a live orphan created after the dialog owner.
@@ -927,5 +931,293 @@ func TestProcessActivityExited(t *testing.T) {
 	// the last handle to pid.
 	if s := processActivity(0); s.ok || !s.exited || s.imageErr != nil || s.readErr != nil || s.ioErr != nil {
 		t.Errorf("processActivity(0) = %+v for non-openable PID 0, want ok=false, exited=true, and nil errors", s)
+	}
+}
+
+// waitCtrlEnv names the file that the waiting-parent installers poll; they
+// exit once it holds "stop".
+const waitCtrlEnv = "GOOLIB_TEST_WAIT_CTRL"
+
+// waitInstallerEnv and waitModeEnv name the installer that the "run-waiting"
+// helper runs and the inactivity mode it runs it with.
+const (
+	waitInstallerEnv = "GOOLIB_TEST_WAIT_INSTALLER"
+	waitModeEnv      = "GOOLIB_TEST_WAIT_MODE"
+)
+
+// waitLimit is the inactivity limit of the "run-waiting" helper, which samples
+// it every 2s, so that the parent CPU floor of 20ms per interval is above the
+// clock tick of about 15.6ms in which Windows charges CPU time.
+const waitLimit = 12 * time.Second
+
+// waitTimeout is the installtimeout of the "run-waiting" helper, which tests
+// stop long before.
+const waitTimeout = 3 * time.Minute
+
+// waitResult prefixes the line on which the "run-waiting" helper reports
+// what Run returned.
+const waitResult = "run-waiting: Run() = "
+
+// waitingWarning is part of the warning about a command whose only activity
+// comes from parent processes waiting for their children.
+const waitingWarning = "except parent processes waiting for their children ("
+
+// actAsWaitingGooget plays googet running the installer named by
+// waitInstallerEnv with the inactivity mode named by waitModeEnv, ignoring
+// service processes, so that its warnings reach its stderr. It reports what
+// Run returned on stderr and exits.
+func actAsWaitingGooget() {
+	serviceImages = nil
+	// An idle Go helper may be charged a clock tick of CPU time now and then.
+	minInactivity, minLeafCPU = 0, 50*time.Millisecond
+	Timeout, InactivityTimeout, InactivityMode = waitTimeout, waitLimit, os.Getenv(waitModeEnv)
+	err := Run(helperCmd(os.Getenv(waitInstallerEnv)), nil, io.Discard)
+	fmt.Fprintf(os.Stderr, "%s%v\n", waitResult, err)
+	os.Exit(0)
+}
+
+// pollWait plays an installer script that starts a child and waits for it by
+// reading the few bytes of the file named by waitCtrlEnv twice a second,
+// which moves the job's I/O counters on every tick but stays within the
+// parent floors. The child sleeps, except for "child-io", where it writes
+// more than the leaf floors. For "parent-io", the parent also writes more
+// than the parent floors. Once the file holds "stop", it kills the child and
+// exits.
+func pollWait(mode string) {
+	var child *exec.Cmd
+	if mode == "child-io" {
+		child = startIOWorker()
+	} else {
+		child = helperCmd("sleep")
+		if err := child.Start(); err != nil {
+			fmt.Fprintf(os.Stderr, "starting sleep child: %v\n", err)
+			os.Exit(2)
+		}
+	}
+	ctrl := os.Getenv(waitCtrlEnv)
+	payload := bytes.Repeat([]byte("x"), 64<<10)
+	for {
+		// A read that fails while the test rewrites the file is retried.
+		if b, err := os.ReadFile(ctrl); err == nil && string(b) == "stop" {
+			child.Process.Kill()
+			child.Wait()
+			os.Exit(0)
+		}
+		if mode == "parent-io" {
+			_ = os.WriteFile(ctrl+".out", payload, 0644)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+func TestRunWaitingParents(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable() error = %v", err)
+	}
+	for _, tt := range []struct {
+		name, installer, mode string
+		wantWarning           bool
+	}{
+		// The parent only polls while its child sleeps, so the job's counters
+		// keep moving but only a waiting parent moves them.
+		{"poll-wait monitor", "poll-wait", InactivityMonitor, true},
+		{"poll-wait enforce", "poll-wait", InactivityEnforce, true},
+		{"parent-io", "parent-io", InactivityEnforce, false},
+		{"child-io", "child-io", InactivityEnforce, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// Each helper plays googet in its own process, with its own
+			// settings, so the cases can run at the same time.
+			t.Parallel()
+			dir := t.TempDir()
+			ctrl := filepath.Join(dir, "ctrl")
+			if err := os.WriteFile(ctrl, []byte("run"), 0644); err != nil {
+				t.Fatalf("os.WriteFile(%q) error = %v", ctrl, err)
+			}
+			var stderr syncBuffer
+			h := helperCmd("run-waiting")
+			h.Env = append(h.Env, waitInstallerEnv+"="+tt.installer, waitModeEnv+"="+tt.mode, waitCtrlEnv+"="+ctrl, dialogIOFileEnv+"="+filepath.Join(dir, "io.dat"))
+			h.Stderr = &stderr
+			if err := h.Start(); err != nil {
+				t.Fatalf("starting run-waiting helper: %v", err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- h.Wait() }()
+			t.Cleanup(func() {
+				h.Process.Kill()
+				<-done
+				// Let the killed installers release the files in dir.
+				time.Sleep(500 * time.Millisecond)
+			})
+			// Wait for the warning, which needs the limit after the child
+			// started and may be delayed if an idle helper is charged a clock
+			// tick, or for three times the limit if none is expected.
+			wait := 3 * waitLimit
+			if tt.wantWarning {
+				wait = 6 * waitLimit
+			}
+			for deadline := time.Now().Add(wait); time.Now().Before(deadline) && !(tt.wantWarning && strings.Contains(stderr.String(), waitingWarning)); {
+				select {
+				case err := <-done:
+					done <- err
+					t.Fatalf("run-waiting helper exited early (%v)\nstderr:\n%s", err, stderr.String())
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+			if err := os.WriteFile(ctrl, []byte("stop"), 0644); err != nil {
+				t.Fatalf("os.WriteFile(%q) error = %v", ctrl, err)
+			}
+			select {
+			case err := <-done:
+				done <- err
+				if err != nil {
+					t.Fatalf("run-waiting helper error = %v\nstderr:\n%s", err, stderr.String())
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatalf("run-waiting helper still running 30s after being stopped\nstderr:\n%s", stderr.String())
+			}
+			out := stderr.String()
+			if !strings.Contains(out, waitResult+"<nil>") {
+				t.Errorf("run-waiting helper stderr = %q, want %q", out, waitResult+"<nil>")
+			}
+			want := 0
+			if tt.wantWarning {
+				want = 1
+			}
+			if got := strings.Count(out, waitingWarning); got != want {
+				t.Errorf("run-waiting helper logged %d warnings about waiting parents, want %d\nstderr:\n%s", got, want, out)
+			}
+			// The real gather names the waiting parent by its image name.
+			if tt.wantWarning && !strings.Contains(strings.ToLower(out), strings.ToLower(waitingWarning+filepath.Base(exe)+" ")) {
+				t.Errorf("run-waiting helper stderr = %q, want the waiting parent named %q", out, filepath.Base(exe))
+			}
+			for _, unwanted := range []string{"Cannot tell parent processes", "it would have been killed"} {
+				if strings.Contains(out, unwanted) {
+					t.Errorf("run-waiting helper stderr = %q, want nothing containing %q", out, unwanted)
+				}
+			}
+		})
+	}
+}
+
+// procGetProcessHandleCount reads the number of open handles of a process.
+var procGetProcessHandleCount = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetProcessHandleCount")
+
+// handleCount returns the number of handles this process has open.
+func handleCount(t *testing.T) uint32 {
+	t.Helper()
+	var n uint32
+	if r, _, err := procGetProcessHandleCount.Call(uintptr(windows.CurrentProcess()), uintptr(unsafe.Pointer(&n))); r == 0 {
+		t.Fatalf("GetProcessHandleCount() error = %v", err)
+	}
+	return n
+}
+
+func TestGatherJob(t *testing.T) {
+	// The installer starts a grandchild in its job, prints its PID and hangs.
+	c := helperCmd("hang")
+	out, err := c.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe() error = %v", err)
+	}
+	sigs := catchSignals()
+	p, err := startContained(c, sigs)
+	if err != nil {
+		sigs.stop()
+		t.Fatalf("startContained() error = %v", err)
+	}
+	t.Cleanup(func() {
+		p.kill()
+		c.Wait()
+		sigs.stop()
+		p.release()
+	})
+	line, rerr := bufio.NewReader(out).ReadString('\n')
+	gc, perr := strconv.Atoi(strings.TrimSpace(line))
+	if rerr != nil || perr != nil {
+		t.Fatalf("hang helper printed %q (read error: %v), want a grandchild PID", line, rerr)
+	}
+	if p.work == nil {
+		t.Fatal("startContained() work = nil with a job, want a gatherer")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable() error = %v", err)
+	}
+	installer, grandchild := uint32(c.Process.Pid), uint32(gc)
+	snap, err := p.work()
+	if err != nil {
+		t.Fatalf("work() error = %v", err)
+	}
+	if !snap.complete || !snap.members[installer] || !snap.members[grandchild] {
+		t.Errorf("work() complete = %v, members = %v, want a complete list with %d and %d", snap.complete, snap.members, installer, grandchild)
+	}
+	if got := snap.parent[grandchild]; got != installer || !slices.Contains(snap.children[installer], grandchild) {
+		t.Errorf("work() parent of %d = %d, children of %d = %v, want each linked to the other", grandchild, got, installer, snap.children[installer])
+	}
+	for _, pid := range []uint32{installer, grandchild} {
+		if got := snap.names[pid]; !strings.EqualFold(got, filepath.Base(exe)) {
+			t.Errorf("work() name of %d = %q, want %q", pid, got, filepath.Base(exe))
+		}
+	}
+	for pid := range snap.members {
+		if s := snap.samples[pid]; !s.ok || s.created == 0 || s.created > snap.taken || s.ioErr != nil {
+			t.Errorf("work() sample of %d = %+v, taken = %d, want a readable process created no later than taken", pid, s, snap.taken)
+		}
+	}
+	if snap.totalProcesses < 2 {
+		t.Errorf("work() totalProcesses = %d, want at least 2", snap.totalProcesses)
+	}
+	g := jobGraph{parent: snap.parent, children: snap.children, names: snap.names, samples: snap.samples, taken: snap.taken}
+	if !g.hasLiveChild(installer, notWaitedChild) || g.hasLiveChild(grandchild, notWaitedChild) {
+		t.Errorf("hasLiveChild(installer %d, grandchild %d) = %v, %v, want true, false", installer, grandchild, g.hasLiveChild(installer, notWaitedChild), g.hasLiveChild(grandchild, notWaitedChild))
+	}
+	// Counters never go down, and no handle outlives a gather.
+	const calls = 300
+	before := handleCount(t)
+	prev := snap
+	for i := range calls {
+		cur, err := p.work()
+		if err != nil {
+			t.Fatalf("work() call %d error = %v", i+1, err)
+		}
+		if cur.totalProcesses < prev.totalProcesses {
+			t.Fatalf("work() call %d totalProcesses = %d, was %d", i+1, cur.totalProcesses, prev.totalProcesses)
+		}
+		for _, pid := range []uint32{installer, grandchild} {
+			s, ps := cur.samples[pid], prev.samples[pid]
+			if s.created != ps.created || s.cpu < ps.cpu || s.ioOps < ps.ioOps || s.ioBytes < ps.ioBytes {
+				t.Fatalf("work() call %d sample of %d = %+v, was %+v, want the same process with counters that never go down", i+1, pid, s, ps)
+			}
+		}
+		prev = cur
+	}
+	// The Go runtime may open a few handles of its own, such as for new
+	// threads, but a leak in every gather would add hundreds.
+	if after := handleCount(t); after > before+calls/6 {
+		t.Errorf("handle count after %d gathers = %d, was %d, want no growth with the number of gathers", calls, after, before)
+	}
+}
+
+func TestStartContainedWorkWithoutJob(t *testing.T) {
+	// Not parallel, since it replaces newJobFunc for the whole package.
+	orig := newJobFunc
+	t.Cleanup(func() { newJobFunc = orig })
+	newJobFunc = func(windows.Handle) (windows.Handle, error) {
+		return 0, errors.New("job objects unavailable")
+	}
+	c := helperCmd("true")
+	sigs := catchSignals()
+	p, err := startContained(c, sigs)
+	if err != nil {
+		sigs.stop()
+		t.Fatalf("startContained() error = %v", err)
+	}
+	c.Wait()
+	sigs.stop()
+	p.release()
+	if p.work != nil {
+		t.Error("startContained() work set without a job, want nil")
 	}
 }
