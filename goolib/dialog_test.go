@@ -15,8 +15,11 @@ package goolib
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // dialogTicks is how many ticks that see a dialog use up the default dialog
@@ -75,15 +78,29 @@ func TestSuperviseDialogCustomGrace(t *testing.T) {
 func TestSuperviseDialogWithIO(t *testing.T) {
 	for _, tt := range []struct {
 		name         string
+		withDialogIO bool
 		work         func(f *fakeCmd)
 		wantWarnings int32
 	}{
-		{"io", func(f *fakeCmd) { f.io.Add(1) }, 0},
-		{"output", func(f *fakeCmd) { f.out.Write([]byte("x")) }, 0},
-		{"unreadable activity", func(f *fakeCmd) { f.unreadable.Store(true) }, 1},
+		{name: "io_without_owner_sample", work: func(f *fakeCmd) { f.io.Add(1) }},
+		{name: "owner_subtree_io", withDialogIO: true, work: func(f *fakeCmd) {
+			f.dialogOps.Add(dialogIOFloorOps + 1)
+			f.io.Add(10)
+		}},
+		{name: "owner_subtree_bytes", withDialogIO: true, work: func(f *fakeCmd) {
+			f.dialogBytes.Add(dialogIOFloorBytes + 1)
+			f.io.Add(5000)
+		}},
+		{name: "output", withDialogIO: true, work: func(f *fakeCmd) { f.out.Write([]byte("x")) }},
+		{name: "strict_counter", withDialogIO: true, work: func(f *fakeCmd) {
+			f.dialogStrict.Add(1)
+			f.io.Add(1)
+		}},
+		{name: "unreadable_activity", withDialogIO: true, work: func(f *fakeCmd) { f.unreadable.Store(true) }, wantWarnings: 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			f := superviseFake(t, InactivityEnforce, 0)
+			f := startSuperviseFake(t, InactivityEnforce, 0, tt.withDialogIO)
+			f.setDialogInfo("Setup - WinSCP", "Already installed.", 100)
 			f.dialog.Store(true)
 			// As with cpuTick, at most one tick in a row sees no change.
 			for range 3 * dialogTicks {
@@ -296,5 +313,180 @@ func TestSuperviseProbesDialogsForUnattended(t *testing.T) {
 	}
 	if err := f.finish(t); err != nil {
 		t.Errorf("supervise() = %v, want nil", err)
+	}
+}
+
+func TestSuperviseDialogOwnerSubtree(t *testing.T) {
+	t.Run("job_only_io_kills_in_enforce_with_title_and_text", func(t *testing.T) {
+		f := superviseFakeWithDialogIO(t, InactivityEnforce, 0)
+		f.setDialogInfo("Setup - WinSCP", "Already installed.", 100)
+		f.dialog.Store(true)
+		err := f.tickWithUntilReturn(t, dialogTicks+2, func(int) { f.io.Add(10) })
+		if !errors.Is(err, ErrDialog) {
+			t.Errorf("supervise() = %v, want %v", err, ErrDialog)
+		}
+		if err == nil || !strings.Contains(err.Error(), `"Setup - WinSCP" ("Already installed.")`) {
+			t.Errorf("supervise() error = %v, want dialog title and text", err)
+		}
+		if !f.killed.Load() {
+			t.Error("supervise() killed = false for job-only I/O, want true")
+		}
+		if got := f.probedDialogOwner.Load(); got != 100 {
+			t.Errorf("dialogActivity owner = %d, want 100", got)
+		}
+	})
+
+	t.Run("monitor_warns_once_with_text_and_resumes_with_title_only", func(t *testing.T) {
+		f := superviseFakeWithDialogIO(t, InactivityMonitor, 0)
+		f.setDialogInfo("Setup - WinSCP", "WinSCP is already installed.", 100)
+		f.dialog.Store(true)
+		// Job-wide I/O rises every tick while owner subtree stays flat.
+		for range 2 * dialogTicks {
+			f.io.Add(25)
+			f.tick(t, 1)
+		}
+		if f.killed.Load() {
+			t.Error("supervise() killed = true in monitor mode, want false")
+		}
+		if got := f.probedDialogOwner.Load(); got != 100 {
+			t.Errorf("dialogActivity owner = %d, want 100", got)
+		}
+		if got := f.warnings.Load(); got != 1 {
+			t.Fatalf("supervise() warnings = %d, want 1", got)
+		}
+		msgs := f.warnMessages()
+		wantDesc := `"Setup - WinSCP" ("WinSCP is already installed.")`
+		if len(msgs) != 1 || !strings.Contains(msgs[0], wantDesc) {
+			t.Errorf("monitor warning = %q, want substring %q", msgs, wantDesc)
+		}
+		// Increment dialogOps before io so any tick whose w.sample() sees the
+		// io jump is guaranteed to see the dialogOps jump in w.dialogSample().
+		f.dialogOps.Add(dialogIOFloorOps + 1)
+		f.io.Add(5000)
+		f.tick(t, 2)
+		msgs = f.warnMessages()
+		if len(msgs) != 2 {
+			t.Fatalf("supervise() warnings after resume = %q (len %d), want 2", msgs, len(msgs))
+		}
+		if !strings.Contains(msgs[1], `did I/O again after showing "Setup - WinSCP"`) || strings.Contains(msgs[1], "already installed") {
+			t.Errorf("resume warning = %q, want title-only resume message", msgs[1])
+		}
+		if err := f.finish(t); err != nil {
+			t.Errorf("supervise() = %v, want nil", err)
+		}
+	})
+
+	t.Run("owner_gone_between_dialog_and_sample_clears_dialog", func(t *testing.T) {
+		// In enforce mode, if the owner exits between p.dialog() and
+		// w.dialogSample() while job I/O is flat, supervise clears o.dlg
+		// instead of burning dialogUnreadable or killing with ErrDialog.
+		f := superviseFakeWithDialogIO(t, InactivityEnforce, 0)
+		f.setDialogInfo("Setup", "Closing.", 100)
+		f.dialog.Store(true)
+		f.dialogOwnerGone.Store(true)
+		f.cpuTick(t, dialogTicks+2)
+		if f.killed.Load() {
+			t.Error("supervise() killed = true when dialog owner exited before sampling, want false")
+		}
+		if got := f.warnings.Load(); got != 0 {
+			t.Errorf("supervise() warnings = %d, want 0 (must not burn dialogUnreadable)", got)
+		}
+		// A later real dialogUnreadable error still logs its warning.
+		f.dialogOwnerGone.Store(false)
+		f.dialogUnreadable.Store(true)
+		f.io.Add(25)
+		f.cpuTick(t, 2)
+		if err := f.finish(t); err != nil {
+			t.Errorf("supervise() = %v, want nil", err)
+		}
+		if got := f.warnings.Load(); got != 1 {
+			t.Errorf("supervise() warnings after real unreadable error = %d, want 1", got)
+		}
+
+		// In monitor mode, errDialogOwnerGone after a warned stretch logs
+		// "no longer shows" rather than dropping the resume line.
+		fm := superviseFakeWithDialogIO(t, InactivityMonitor, 0)
+		fm.setDialogInfo("Setup", "Closing.", 100)
+		fm.dialog.Store(true)
+		fm.cpuTick(t, dialogTicks+1)
+		if got := fm.warnings.Load(); got != 1 {
+			t.Fatalf("monitor warnings before exit = %d, want 1", got)
+		}
+		fm.dialogOwnerGone.Store(true)
+		fm.io.Add(25)
+		fm.cpuTick(t, 2)
+		if err := fm.finish(t); err != nil {
+			t.Errorf("monitor supervise() = %v, want nil", err)
+		}
+		msgs := fm.warnMessages()
+		if len(msgs) != 2 || !strings.Contains(msgs[1], `no longer shows "Setup"`) {
+			t.Errorf("monitor warnings after owner gone = %q, want 2 with 'no longer shows'", msgs)
+		}
+	})
+}
+
+func TestNormalizeDialogText(t *testing.T) {
+	invalidUTF16 := string(utf16.Decode([]uint16{'O', 'K', 0xD800, '\t', 0xDC00, '!', 0x0007}))
+	ascii299 := strings.Repeat("a", 299)
+	ascii300 := strings.Repeat("a", 300)
+	ascii301 := strings.Repeat("a", 301)
+	multi299 := strings.Repeat("é", 299)
+	multi300 := strings.Repeat("é", 300)
+	multi301 := strings.Repeat("é", 301)
+	spaceAt297 := strings.Repeat("a", 296) + " " + strings.Repeat("b", 10)
+
+	for _, tt := range []struct {
+		name  string
+		parts []string
+		want  string
+	}{
+		{name: "nil_parts", parts: nil, want: ""},
+		{name: "empty_parts", parts: []string{"", ""}, want: ""},
+		{name: "whitespace_and_control_only", parts: []string{" \t\r\n\x00\x1f ", "\x7f"}, want: ""},
+		{name: "collapse_control_and_spaces", parts: []string{"  Line 1\r\n\tLine 2\x00  Line   3 \x1b "}, want: "Line 1 Line 2 Line 3"},
+		{name: "join_multiple_parts_skipping_blank", parts: []string{"First", "   ", "\r\n", "Second\tpart"}, want: "First Second part"},
+		{name: "ascii_299_runes", parts: []string{ascii299}, want: ascii299},
+		{name: "ascii_300_runes", parts: []string{ascii300}, want: ascii300},
+		{name: "ascii_301_runes_truncated", parts: []string{ascii301}, want: strings.Repeat("a", 297) + "..."},
+		{name: "multibyte_299_runes", parts: []string{multi299}, want: multi299},
+		{name: "multibyte_300_runes", parts: []string{multi300}, want: multi300},
+		{name: "multibyte_301_runes_truncated", parts: []string{multi301}, want: strings.Repeat("é", 297) + "..."},
+		{name: "truncation_trims_trailing_space_before_ellipsis", parts: []string{spaceAt297}, want: strings.Repeat("a", 296) + "..."},
+		{name: "invalid_utf16_surrogates", parts: []string{invalidUTF16}, want: "OK\uFFFD \uFFFD!"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := normalizeDialogText(tt.parts)
+			if got != tt.want {
+				t.Errorf("normalizeDialogText(%q) = %q (runes=%d), want %q (runes=%d)",
+					tt.parts, got, utf8.RuneCountInString(got), tt.want, utf8.RuneCountInString(tt.want))
+			}
+			if !utf8.ValidString(got) {
+				t.Errorf("normalizeDialogText(%q) produced invalid UTF-8: %x", tt.parts, got)
+			}
+			if n := utf8.RuneCountInString(got); n > maxDialogTextRunes {
+				t.Errorf("normalizeDialogText(%q) rune count = %d, want <= %d", tt.parts, n, maxDialogTextRunes)
+			}
+		})
+	}
+}
+
+func TestDescribeDialog(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		title string
+		text  string
+		want  string
+	}{
+		{name: "title_only_plain", title: "Setup", text: "", want: `"Setup"`},
+		{name: "title_only_with_quotes_and_newline", title: "Setup \"v1\"\n", text: "", want: `"Setup \"v1\"\n"`},
+		{name: "title_only_empty", title: "", text: "", want: `""`},
+		{name: "title_and_text", title: "Setup - WinSCP", text: "WinSCP is already installed.", want: `"Setup - WinSCP" ("WinSCP is already installed.")`},
+		{name: "title_and_text_with_quotes", title: `Setup "App"`, text: `Uninstall "Old" first.`, want: `"Setup \"App\"" ("Uninstall \"Old\" first.")`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := describeDialog(tt.title, tt.text); got != tt.want {
+				t.Errorf("describeDialog(%q, %q) = %s, want %s", tt.title, tt.text, got, tt.want)
+			}
+		})
 	}
 }

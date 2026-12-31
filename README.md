@@ -155,11 +155,17 @@ locked console or a disconnected RDP session; it logs the dialog and warns
 about the inactivity instead. A command that shows a dialog nobody can answer,
 as when googet runs as a service, is handled the same way as inactivity, even
 if it uses CPU time, once for `inactivitytimeout` it writes no output, starts
-no processes, and neither it nor those service processes do I/O or change in
-number. A dialog of the Windows Installer or servicing processes themselves, or
-processes they started, is outside the job and not detected; since their CPU
-time counts, it may only end at `installtimeout`. `monitor` also logs when a
-dialog it warned about goes away or the command does I/O again.
+no processes, sees no I/O or count change among those service processes, and
+the dialog owner's own in-job process subtree does no meaningful I/O (I/O by a
+waiting wrapper or sibling process in the job does not keep resetting the
+dialog timer, nor does occasional tiny housekeeping I/O of at most a couple of
+operations and 4 KiB per polling interval, every 10s by default). Dialog
+warnings and errors include text from the dialog's `Static` child controls on a
+best-effort basis. A dialog of the Windows Installer or servicing processes
+themselves, or processes they started, is outside the job and not detected;
+since their CPU time counts, it may only end at `installtimeout`. `monitor`
+also logs when a dialog it warned about goes away or its owner subtree does I/O
+again.
 
 ## Repo file
 

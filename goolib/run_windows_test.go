@@ -17,6 +17,7 @@ package goolib
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +25,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -165,8 +167,9 @@ func TestRunWithoutJob(t *testing.T) {
 	c.Wait()
 	sigs.stop()
 	p.release()
-	if p.activity != nil || p.dialog != nil {
-		t.Errorf("startContained() activity, dialog set = %v, %v without a job, want neither", p.activity != nil, p.dialog != nil)
+	if p.activity != nil || p.dialog != nil || p.dialogActivity != nil {
+		t.Errorf("startContained() activity, dialog, dialogActivity set = %v, %v, %v without a job, want none",
+			p.activity != nil, p.dialog != nil, p.dialogActivity != nil)
 	}
 }
 
@@ -250,17 +253,56 @@ func TestRunCtrlBreakAfterExit(t *testing.T) {
 	}
 }
 
-// dialogTitle is the title of the windows the "dialog", "hidden-helper-window"
-// and "hidden-modal-dialog" helpers create.
+// dialogTitle is the title of the windows the dialog helpers create.
 const dialogTitle = "googet test dialog"
+
+// dialogText is the distinct body text shown by the MessageBox helpers so
+// tests verify Static child text extraction independently of dialogTitle.
+const dialogText = "googet test dialog body text"
 
 // childEnv names the binary the "spawn-spin" helper runs a "spin" helper from.
 const childEnv = "GOOLIB_TEST_CHILD"
 
+// dialogIOFileEnv names the temp file path that dialog I/O helpers write to.
+const dialogIOFileEnv = "GOOLIB_TEST_IO_FILE"
+
+// writeLoop periodically writes more than dialogIOFloorBytes to path so the
+// process's I/O counters exceed the per-tick dialog I/O floor.
+func writeLoop(path string) {
+	payload := bytes.Repeat([]byte("x"), 8192)
+	for {
+		_ = os.WriteFile(path, payload, 0644)
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// startIOWorker starts an io-worker helper, waits for its readiness byte on
+// StderrPipe so the first write is guaranteed to have completed before the
+// caller proceeds, and closes the pipe.
+func startIOWorker() *exec.Cmd {
+	worker := helperCmd("io-worker")
+	ready, err := worker.StderrPipe()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "StderrPipe: %v\n", err)
+		os.Exit(2)
+	}
+	if err := worker.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "starting io-worker: %v\n", err)
+		os.Exit(2)
+	}
+	if _, err := io.ReadFull(ready, make([]byte, 1)); err != nil {
+		fmt.Fprintf(os.Stderr, "waiting for io-worker: %v\n", err)
+		os.Exit(2)
+	}
+	ready.Close()
+	return worker
+}
+
 // platformHelper runs the Windows-only helperEnv modes, which exit; it returns
 // for any other mode.
 func platformHelper(mode string) {
-	s, _ := windows.UTF16PtrFromString(dialogTitle)
+	titlePtr, _ := windows.UTF16PtrFromString(dialogTitle)
+	textPtr, _ := windows.UTF16PtrFromString(dialogText)
 	switch mode {
 	case "breakaway":
 		// Start a grandchild that leaves the job, as some bootstrappers do,
@@ -292,7 +334,51 @@ func platformHelper(mode string) {
 				runtime.Gosched()
 			}
 		}()
-		windows.MessageBox(0, s, s, windows.MB_OK)
+		windows.MessageBox(0, textPtr, titlePtr, windows.MB_OK)
+		os.Exit(0)
+	case "io-worker":
+		path := os.Getenv(dialogIOFileEnv)
+		payload := bytes.Repeat([]byte("x"), 8192)
+		_ = os.WriteFile(path, payload, 0644)
+		// Signal readiness to a parent reading StderrPipe without touching
+		// Run's captured stderr.
+		_, _ = os.Stderr.Write([]byte{'\n'})
+		writeLoop(path)
+	case "poll-dialog":
+		// Parent writes a temp file every 100ms while its child shows a dialog
+		// without doing I/O, matching a waiting wrapper script.
+		child := helperCmd("dialog")
+		if err := child.Start(); err != nil {
+			fmt.Fprintf(os.Stderr, "starting dialog child: %v\n", err)
+			os.Exit(2)
+		}
+		go child.Wait()
+		writeLoop(os.Getenv(dialogIOFileEnv))
+	case "dialog-io":
+		// Dialog owner itself writes >4 KiB every 100ms while showing a dialog.
+		go writeLoop(os.Getenv(dialogIOFileEnv))
+		windows.MessageBox(0, textPtr, titlePtr, windows.MB_OK)
+		os.Exit(0)
+	case "dialog-child-io":
+		// Dialog owner shows a dialog while its own child does periodic I/O.
+		child := startIOWorker()
+		go child.Wait()
+		windows.MessageBox(0, textPtr, titlePtr, windows.MB_OK)
+		os.Exit(0)
+	case "spawn-io-and-exit":
+		// Intermediate process that starts an io-worker and exits immediately
+		// so the worker becomes an orphan in the job.
+		_ = startIOWorker()
+		os.Exit(0)
+	case "dialog-orphan-io":
+		// Wait for the intermediate process to exit before showing the dialog
+		// so the io-worker is a live orphan created after the dialog owner.
+		mid := helperCmd("spawn-io-and-exit")
+		if err := mid.Run(); err != nil {
+			fmt.Fprintf(os.Stderr, "spawn-io-and-exit failed: %v\n", err)
+			os.Exit(2)
+		}
+		windows.MessageBox(0, textPtr, titlePtr, windows.MB_OK)
 		os.Exit(0)
 	case "hidden-helper-window", "hidden-modal-dialog":
 		// Create a standard dialog window without WS_VISIBLE and keep it,
@@ -307,7 +393,7 @@ func platformHelper(mode string) {
 		}
 		class, _ := windows.UTF16PtrFromString(dialogClass)
 		hwnd, _, err := windows.NewLazySystemDLL("user32.dll").NewProc("CreateWindowExW").Call(
-			exStyle, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(s)), 0, 0, 0, 0, 0, 0, 0, 0, 0)
+			exStyle, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(titlePtr)), 0, 0, 0, 0, 0, 0, 0, 0, 0)
 		if hwnd == 0 {
 			fmt.Fprintf(os.Stderr, "CreateWindowExW failed: %v\n", err)
 			os.Exit(1)
@@ -354,15 +440,17 @@ func TestRunDialog(t *testing.T) {
 	Timeout, InactivityTimeout, InactivityMode, dialogGrace = 30*time.Second, 6*time.Second, InactivityEnforce, 2*time.Second
 	minInactivity, isUnattended = 0, func() bool { return true }
 	for _, tt := range []struct {
-		mode    string
-		wantErr error
+		mode     string
+		wantErr  error
+		wantText bool
 	}{
-		{"dialog", ErrDialog},
+		{"dialog", ErrDialog, true},
 		// A hidden helper window is not a dialog, so six idle ticks after
 		// CreateWindowExW reach InactivityTimeout instead.
-		{"hidden-helper-window", ErrInactive},
-		// A hidden one with WS_EX_DLGMODALFRAME is, since nobody can answer.
-		{"hidden-modal-dialog", ErrDialog},
+		{"hidden-helper-window", ErrInactive, false},
+		// A hidden one with WS_EX_DLGMODALFRAME is, since nobody can answer;
+		// it has no Static children, so the error carries the title only.
+		{"hidden-modal-dialog", ErrDialog, false},
 	} {
 		t.Run(tt.mode, func(t *testing.T) {
 			err := Run(helperCmd(tt.mode), nil, io.Discard)
@@ -372,8 +460,215 @@ func TestRunDialog(t *testing.T) {
 			if tt.wantErr == ErrDialog && (err == nil || !strings.Contains(err.Error(), dialogTitle)) {
 				t.Errorf("Run(%s helper) error = %v, want the title %q", tt.mode, err, dialogTitle)
 			}
+			if tt.wantText && (err == nil || !strings.Contains(err.Error(), dialogText)) {
+				t.Errorf("Run(%s helper) error = %v, want the body text %q", tt.mode, err, dialogText)
+			}
 		})
 	}
+}
+
+// dialogIOFile returns a temp file path in t.TempDir and waits briefly for
+// terminated job processes to release it before t.TempDir removes the dir.
+func dialogIOFile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "io.dat")
+	t.Cleanup(func() {
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			err := os.Remove(path)
+			if err == nil || errors.Is(err, os.ErrNotExist) {
+				return
+			}
+		}
+	})
+	return path
+}
+
+func TestRunDialogOwnerIO(t *testing.T) {
+	ignoreServices(t)
+	origTimeout, origLimit, origMode, origGrace := Timeout, InactivityTimeout, InactivityMode, dialogGrace
+	origMinInactivity, origIsUnattended := minInactivity, isUnattended
+	t.Cleanup(func() {
+		Timeout, InactivityTimeout, InactivityMode, dialogGrace = origTimeout, origLimit, origMode, origGrace
+		minInactivity, isUnattended = origMinInactivity, origIsUnattended
+	})
+	// Dialogs are sampled every 1s (6s/6) and acted on at 2s.
+	InactivityTimeout, InactivityMode, dialogGrace = 6*time.Second, InactivityEnforce, 2*time.Second
+	minInactivity, isUnattended = 0, func() bool { return true }
+
+	for _, tt := range []struct {
+		name     string
+		mode     string
+		timeout  time.Duration
+		wantErr  error
+		wantDesc bool
+	}{
+		// A parent polling a file every 100ms must not hide its child's dialog.
+		{name: "poll_dialog", mode: "poll-dialog", timeout: 20 * time.Second, wantErr: ErrDialog, wantDesc: true},
+		// A dialog owner itself doing >4 KiB I/O every 100ms is busy.
+		{name: "dialog_io", mode: "dialog-io", timeout: 7 * time.Second, wantErr: ErrTimeout},
+		// A child of the dialog owner doing >4 KiB I/O every 100ms is busy.
+		{name: "dialog_child_io", mode: "dialog-child-io", timeout: 7 * time.Second, wantErr: ErrTimeout},
+		// An orphaned worker started by the owner doing >4 KiB I/O is busy.
+		{name: "dialog_orphan_io", mode: "dialog-orphan-io", timeout: 7 * time.Second, wantErr: ErrTimeout},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			origSubTimeout := Timeout
+			t.Cleanup(func() { Timeout = origSubTimeout })
+			Timeout = tt.timeout
+			c := helperCmd(tt.mode)
+			c.Env = append(c.Env, dialogIOFileEnv+"="+dialogIOFile(t))
+			err := Run(c, nil, io.Discard)
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("Run(%s helper) error = %v, want %v", tt.mode, err, tt.wantErr)
+			}
+			if tt.wantDesc {
+				if err == nil || !strings.Contains(err.Error(), dialogTitle) || !strings.Contains(err.Error(), dialogText) {
+					t.Errorf("Run(%s helper) error = %v, want title %q and text %q", tt.mode, err, dialogTitle, dialogText)
+				}
+			}
+		})
+	}
+}
+
+func TestJobDialogRepeated(t *testing.T) {
+	c := helperCmd("dialog")
+	if err := c.Start(); err != nil {
+		t.Fatalf("starting dialog helper: %v", err)
+	}
+	t.Cleanup(func() {
+		c.Process.Kill()
+		c.Wait()
+	})
+	pid := uint32(c.Process.Pid)
+	proc, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, pid)
+	if err != nil {
+		t.Fatalf("OpenProcess(%d) error = %v", pid, err)
+	}
+	t.Cleanup(func() { windows.CloseHandle(proc) })
+	job, err := newJob(proc)
+	if err != nil {
+		t.Fatalf("newJob(%d) error = %v", pid, err)
+	}
+	t.Cleanup(func() {
+		windows.TerminateJobObject(job, 1)
+		windows.CloseHandle(job)
+	})
+	var first, last dialogInfo
+	var found, lastOK bool
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		info, ok := jobDialog(job, true)
+		last, lastOK = info, ok
+		if ok && info.title == dialogTitle && info.text == dialogText {
+			first, found = info, true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("jobDialog() did not find dialog %q (%q) within 10s (last = %+v, ok = %v)", dialogTitle, dialogText, last, lastOK)
+	}
+	if first.owner != pid {
+		t.Fatalf("jobDialog() owner = %d, want %d", first.owner, pid)
+	}
+	// Exceed the ~2000-entry windows.NewCallback limit to verify callbacks are
+	// allocated once at package init rather than per call.
+	const calls = 2150
+	for i := range calls {
+		got, ok := jobDialog(job, true)
+		if !ok || got != first {
+			t.Fatalf("jobDialog() call %d = (%+v, %v), want (%+v, true)", i+1, got, ok, first)
+		}
+	}
+	sample, err := jobDialogActivity(job, "dialog", onceWarn(func(string, ...any) {}), first.owner)
+	if err != nil {
+		t.Fatalf("jobDialogActivity() error = %v, want nil", err)
+	}
+	if sample.strict < 1 {
+		t.Errorf("jobDialogActivity() strict = %d, want >= 1 (TotalProcesses)", sample.strict)
+	}
+}
+
+func TestJobPIDsWith(t *testing.T) {
+	const headerWords = int(unsafe.Sizeof(jobPIDListHeader{}) / unsafe.Sizeof(uintptr(0)))
+	fill := func(buf []uintptr, assigned uint32, pids []uint32) (r uintptr, err error) {
+		slots := buf[headerWords:]
+		hdr := (*jobPIDListHeader)(unsafe.Pointer(&buf[0]))
+		hdr.Assigned = assigned
+		listed := min(len(pids), len(slots))
+		hdr.Listed = uint32(listed)
+		for i := range listed {
+			slots[i] = uintptr(pids[i])
+		}
+		if int(assigned) > len(slots) {
+			return 0, windows.ERROR_MORE_DATA
+		}
+		return 1, nil
+	}
+
+	t.Run("grows_on_error_more_data_to_complete", func(t *testing.T) {
+		want := []uint32{11, 22, 33, 44, 55}
+		calls := 0
+		pids, complete, err := jobPIDsWith(2, func(buf []uintptr) (uintptr, error) {
+			calls++
+			return fill(buf, uint32(len(want)), want)
+		})
+		if err != nil || !complete {
+			t.Fatalf("jobPIDsWith() = (%v, complete=%v, err=%v), want complete=true, err=nil", pids, complete, err)
+		}
+		if calls != 2 {
+			t.Errorf("jobPIDsWith() calls = %d, want 2", calls)
+		}
+		if !slices.Equal(pids, want) {
+			t.Errorf("jobPIDsWith() pids = %v, want %v", pids, want)
+		}
+	})
+
+	t.Run("truncates_when_assigned_exceeds_max_job_pids", func(t *testing.T) {
+		calls := 0
+		pids, complete, err := jobPIDsWith(2, func(buf []uintptr) (uintptr, error) {
+			calls++
+			return fill(buf, maxJobPIDs+10, []uint32{101, 202, 303})
+		})
+		if err != nil || complete {
+			t.Fatalf("jobPIDsWith() = (%v, complete=%v, err=%v), want complete=false, err=nil", pids, complete, err)
+		}
+		if calls != 1 {
+			t.Errorf("jobPIDsWith() calls = %d, want 1", calls)
+		}
+		if !slices.Equal(pids, []uint32{101, 202}) {
+			t.Errorf("jobPIDsWith() pids = %v, want [101 202]", pids)
+		}
+	})
+
+	t.Run("truncates_after_retry_limit", func(t *testing.T) {
+		calls := 0
+		pids, complete, err := jobPIDsWith(2, func(buf []uintptr) (uintptr, error) {
+			calls++
+			slots := len(buf) - headerWords
+			return fill(buf, uint32(slots+5), []uint32{7, 8})
+		})
+		if err != nil || complete {
+			t.Fatalf("jobPIDsWith() = (%v, complete=%v, err=%v), want complete=false, err=nil", pids, complete, err)
+		}
+		if calls != 3 {
+			t.Errorf("jobPIDsWith() calls = %d, want 3 (attempts 0..2)", calls)
+		}
+		if !slices.Equal(pids, []uint32{7, 8}) {
+			t.Errorf("jobPIDsWith() pids = %v, want [7 8]", pids)
+		}
+	})
+
+	t.Run("error_returned_and_error_success_normalized", func(t *testing.T) {
+		if _, _, err := jobPIDsWith(2, func([]uintptr) (uintptr, error) {
+			return 0, windows.ERROR_ACCESS_DENIED
+		}); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			t.Errorf("jobPIDsWith(ERROR_ACCESS_DENIED) err = %v, want ERROR_ACCESS_DENIED", err)
+		}
+		if _, _, err := jobPIDsWith(2, func([]uintptr) (uintptr, error) {
+			return 0, windows.ERROR_SUCCESS
+		}); err == nil || errors.Is(err, windows.ERROR_SUCCESS) {
+			t.Errorf("jobPIDsWith(ERROR_SUCCESS) err = %v, want non-nil normalized error", err)
+		}
+	})
 }
 
 // helperCopyCmd is like helperCmd but runs a copy of the test binary exe at
@@ -499,6 +794,9 @@ func TestFiletimeTicksAndIOTotal(t *testing.T) {
 		WriteTransferCount:  16,
 		OtherTransferCount:  32,
 	}
+	if gotOps, gotBytes := ioOpsAndBytes(ioc); gotOps != 7 || gotBytes != 56 {
+		t.Errorf("ioOpsAndBytes(%+v) = (%d, %d), want (7, 56)", ioc, gotOps, gotBytes)
+	}
 	if got, want := ioTotal(ioc), uint64(63); got != want {
 		t.Errorf("ioTotal(%+v) = %d, want %d", ioc, got, want)
 	}
@@ -509,6 +807,9 @@ func TestProcessActivity(t *testing.T) {
 	s1 := processActivity(pid)
 	if !s1.ok || s1.created == 0 {
 		t.Fatalf("processActivity(%d) = %+v, want ok and a non-zero creation time", pid, s1)
+	}
+	if s1.exited || s1.readErr != nil || s1.ioErr != nil {
+		t.Errorf("processActivity(%d) exited=%v readErr=%v ioErr=%v, want false, nil, nil", pid, s1.exited, s1.readErr, s1.ioErr)
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -521,8 +822,15 @@ func TestProcessActivity(t *testing.T) {
 		t.Fatalf("os.WriteFile() error = %v", err)
 	}
 	s2 := processActivity(pid)
-	if !s2.ok || s2.io == 0 || s2.io <= s1.io {
-		t.Errorf("processActivity(%d) io before/after write = %d -> %d (ok=%v), want positive and growing", pid, s1.io, s2.io, s2.ok)
+	if !s2.ok {
+		t.Fatalf("processActivity(%d) after write ok = false, want true", pid)
+	}
+	if s2.exited || s2.readErr != nil || s2.ioErr != nil {
+		t.Errorf("processActivity(%d) after write exited=%v readErr=%v ioErr=%v, want false, nil, nil", pid, s2.exited, s2.readErr, s2.ioErr)
+	}
+	if s2.ioOps <= s1.ioOps || s2.ioBytes <= s1.ioBytes {
+		t.Errorf("processActivity(%d) ioOps/ioBytes before/after write = (%d,%d) -> (%d,%d), want both growing",
+			pid, s1.ioOps, s1.ioBytes, s2.ioOps, s2.ioBytes)
 	}
 }
 
@@ -565,15 +873,15 @@ func TestServiceActivityWindowsDirError(t *testing.T) {
 	t.Cleanup(func() { windowsDir = orig })
 	windowsDir = func() (string, error) { return "", errors.New("windows directory unavailable") }
 	warns := 0
-	sample := newServiceActivityWithWarn("setup.exe", func(string, ...any) { warns++ })
+	warnOnce := onceWarn(func(string, ...any) { warns++ })
 	for i := 0; i < 2; i++ {
-		cpu, ioCount, err := sample()
+		cpu, ioCount, err := serviceActivity("setup.exe", warnOnce)
 		if cpu != 0 || ioCount != 0 || err != nil {
-			t.Errorf("call %d: newServiceActivityWithWarn() = %d, %d, %v, want 0, 0, nil", i+1, cpu, ioCount, err)
+			t.Errorf("call %d: serviceActivity() = %d, %d, %v, want 0, 0, nil", i+1, cpu, ioCount, err)
 		}
 	}
 	if warns != 1 {
-		t.Errorf("newServiceActivityWithWarn() warnings = %d, want 1", warns)
+		t.Errorf("serviceActivity() warnings = %d, want 1", warns)
 	}
 }
 
@@ -611,12 +919,13 @@ func TestProcessActivityExited(t *testing.T) {
 	if err := c.Wait(); err != nil {
 		t.Fatalf("waiting for true helper: %v", err)
 	}
-	if s := processActivity(pid); s.ok || s.imageErr != nil {
-		t.Errorf("processActivity(%d) = %+v with open handle to exited process, want ok=false and imageErr=nil", pid, s)
+	if s := processActivity(pid); s.ok || !s.exited || s.imageErr != nil || s.readErr != nil || s.ioErr != nil {
+		t.Errorf("processActivity(%d) = %+v with open handle to exited process, want ok=false, exited=true, and nil errors", pid, s)
 	}
-	// PID 0 (System Idle Process) deterministically fails OpenProcess without
-	// risking kernel PID reuse after closing the last handle to pid.
-	if s := processActivity(0); s.ok {
-		t.Errorf("processActivity(0) ok = true for non-openable PID 0, want false")
+	// PID 0 (System Idle Process) deterministically fails OpenProcess with
+	// ERROR_INVALID_PARAMETER without risking kernel PID reuse after closing
+	// the last handle to pid.
+	if s := processActivity(0); s.ok || !s.exited || s.imageErr != nil || s.readErr != nil || s.ioErr != nil {
+		t.Errorf("processActivity(0) = %+v for non-openable PID 0, want ok=false, exited=true, and nil errors", s)
 	}
 }
